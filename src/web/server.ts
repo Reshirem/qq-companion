@@ -1,0 +1,364 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import {
+  buildSystemPrompt,
+  listRoleCards,
+  normalizeEffort,
+  saveConfig,
+  type CompanionConfig,
+} from '../config.ts';
+import type { EvalStore } from '../runtime/eval-store.ts';
+import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
+
+export interface WebServerDeps {
+  rootDir: string;
+  getConfig: () => CompanionConfig;
+  setConfig: (next: CompanionConfig) => void;
+  consoleToken: string;
+  runtime: GrokAcpRuntime;
+  evalStore: EvalStore;
+}
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackHost(hostHeader: string | undefined): boolean {
+  const host = String(hostHeader ?? '').trim().toLowerCase();
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(host);
+}
+
+function isAllowedOrigin(originHeader: string | undefined, expectedPort: number): boolean {
+  if (!originHeader) return true;
+  try {
+    const u = new URL(originHeader);
+    const h = u.hostname.toLowerCase();
+    const p = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]') && p === expectedPort;
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    req.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('JSON 请求体必须是对象'));
+          return;
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new Error('无效的 JSON 请求体'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function createWebServer(deps: WebServerDeps): http.Server {
+  const publicDir = path.join(deps.rootDir, 'src', 'web', 'public');
+  const vendorFiles: Record<string, string> = {
+    '/vendor/preact.mjs': path.join(deps.rootDir, 'node_modules', 'preact', 'dist', 'preact.mjs'),
+    '/vendor/hooks.mjs': path.join(deps.rootDir, 'node_modules', 'preact', 'hooks', 'dist', 'hooks.mjs'),
+    '/vendor/htm.mjs': path.join(deps.rootDir, 'node_modules', 'htm', 'dist', 'htm.mjs'),
+  };
+
+  const sseClients = new Set<ServerResponse>();
+  const broadcast = (event: string, data: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(frame); } catch { sseClients.delete(res); }
+    }
+  };
+
+  for (const evName of ['status', 'turn_start', 'text_delta', 'thought_delta', 'tool_call', 'tool_update', 'turn_end']) {
+    deps.runtime.on(evName, (payload: unknown) => broadcast(evName, payload));
+  }
+
+  const keepalive = setInterval(() => {
+    for (const res of sseClients) {
+      try { res.write(': ping\n\n'); } catch { sseClients.delete(res); }
+    }
+  }, 20_000);
+  keepalive.unref();
+
+  const server = http.createServer(async (req, res) => {
+    const cfg = deps.getConfig();
+    if (!isLoopbackHost(req.headers.host)) {
+      sendJson(res, 403, { error: '仅允许本机回环访问' });
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${cfg.port}`);
+    const pathname = url.pathname;
+
+    // Static vendor ESM & UI assets (no auth required for HTML/CSS/JS shell; all /api/* require token)
+    if (req.method === 'GET' && !pathname.startsWith('/api/')) {
+      const vendorPath = vendorFiles[pathname];
+      if (vendorPath && fs.existsSync(vendorPath)) {
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+        fs.createReadStream(vendorPath).pipe(res);
+        return;
+      }
+      const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      const target = path.resolve(publicDir, rel);
+      if (!target.startsWith(publicDir + path.sep) || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      const ext = path.extname(target).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(target).pipe(res);
+      return;
+    }
+
+    // Security baseline #1: loopback Origin check + single consoleToken auth for all /api/*
+    if (!isAllowedOrigin(req.headers.origin, cfg.port)) {
+      sendJson(res, 403, { error: 'Origin 不匹配' });
+      return;
+    }
+    const headerToken = String(req.headers['x-console-token'] ?? '').trim();
+    const queryToken = (pathname === '/api/events' || pathname === '/api/eval/export.jsonl')
+      ? String(url.searchParams.get('token') ?? '').trim()
+      : '';
+    const supplied = headerToken || queryToken;
+    if (!supplied || !safeTokenEquals(supplied, deps.consoleToken)) {
+      sendJson(res, 401, { error: '未提供有效的 consoleToken' });
+      return;
+    }
+
+    try {
+      if (req.method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: status\ndata: ${JSON.stringify(deps.runtime.getStatus())}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/status') {
+        const roles = listRoleCards(deps.rootDir, cfg);
+        const promptInfo = buildSystemPrompt(deps.rootDir, cfg);
+        sendJson(res, 200, {
+          runtime: deps.runtime.getStatus(),
+          config: {
+            port: cfg.port,
+            activeRole: cfg.activeRole,
+            rolesDir: cfg.rolesDir,
+            grok: cfg.grok,
+          },
+          roles,
+          promptMeta: {
+            coreBytes: promptInfo.coreBytes,
+            roleBytes: promptInfo.roleBytes,
+            coreOverBudget: promptInfo.coreOverBudget,
+          },
+          stats: deps.evalStore.getStats(),
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/prompt') {
+        sendJson(res, 200, buildSystemPrompt(deps.rootDir, cfg));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/chat') {
+        const body = await readJsonBody(req);
+        const text = String(body.text ?? '').trim();
+        if (!text) {
+          sendJson(res, 400, { error: '消息内容不能为空' });
+          return;
+        }
+        const out = await deps.runtime.sendPrompt(text, { trigger: 'webui' });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/chat/cancel') {
+        const canceled = await deps.runtime.cancelTurn();
+        sendJson(res, 200, { canceled });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/chat/compact') {
+        const body = await readJsonBody(req);
+        const guidance = typeof body.guidance === 'string' && body.guidance.trim()
+          ? body.guidance.trim()
+          : cfg.grok.compactPrompt;
+        const record = await deps.runtime.compact(guidance);
+        sendJson(res, 200, { ok: true, record });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/runtime/model') {
+        const body = await readJsonBody(req);
+        const model = String(body.model ?? cfg.grok.model).trim();
+        const effort = normalizeEffort(body.reasoningEffort, cfg.grok.reasoningEffort);
+        if (!model) {
+          sendJson(res, 400, { error: '模型名不能为空' });
+          return;
+        }
+        const status = await deps.runtime.setModel(model, effort);
+        const nextCfg: CompanionConfig = {
+          ...cfg,
+          grok: { ...cfg.grok, model, reasoningEffort: effort },
+        };
+        deps.setConfig(nextCfg);
+        saveConfig(deps.rootDir, nextCfg);
+        sendJson(res, 200, { ok: true, runtime: status });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/runtime/role') {
+        const body = await readJsonBody(req);
+        const activeRole = String(body.activeRole ?? '').trim();
+        const resetSession = body.resetSession === true;
+        const nextCfg: CompanionConfig = { ...cfg, activeRole };
+        const built = buildSystemPrompt(deps.rootDir, nextCfg);
+        const status = await deps.runtime.reloadSystemPrompt(
+          {
+            systemPrompt: built.prompt,
+            roleName: built.roleName,
+            coreBytes: built.coreBytes,
+            roleBytes: built.roleBytes,
+            coreOverBudget: built.coreOverBudget,
+          },
+          { resetSession },
+        );
+        deps.setConfig(nextCfg);
+        saveConfig(deps.rootDir, nextCfg);
+        sendJson(res, 200, { ok: true, runtime: status });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/runtime/session/reset') {
+        const built = buildSystemPrompt(deps.rootDir, cfg);
+        const status = await deps.runtime.reloadSystemPrompt(
+          {
+            systemPrompt: built.prompt,
+            roleName: built.roleName,
+            coreBytes: built.coreBytes,
+            roleBytes: built.roleBytes,
+            coreOverBudget: built.coreOverBudget,
+          },
+          { resetSession: true },
+        );
+        sendJson(res, 200, { ok: true, runtime: status });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/eval/turns') {
+        const result = deps.evalStore.listTurns({
+          model: url.searchParams.get('model') || undefined,
+          effort: url.searchParams.get('effort') || undefined,
+          trigger: url.searchParams.get('trigger') || undefined,
+          flag: url.searchParams.get('flag') || undefined,
+          reviewTag: url.searchParams.get('reviewTag') || undefined,
+          q: url.searchParams.get('q') || undefined,
+          limit: Number(url.searchParams.get('limit')) || 60,
+          offset: Number(url.searchParams.get('offset')) || 0,
+        });
+        sendJson(res, 200, { ...result, stats: deps.evalStore.getStats() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/eval/review') {
+        const body = await readJsonBody(req);
+        const id = Number(body.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          sendJson(res, 400, { error: '无效的记录 ID' });
+          return;
+        }
+        const updated = deps.evalStore.updateReview(id, {
+          reviewTag: typeof body.reviewTag === 'string' ? body.reviewTag : undefined,
+          reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: '找不到该留底记录' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, item: updated, stats: deps.evalStore.getStats() });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/eval/export.jsonl') {
+        const content = deps.evalStore.exportJsonl({
+          model: url.searchParams.get('model') || undefined,
+          flag: url.searchParams.get('flag') || undefined,
+          reviewTag: url.searchParams.get('reviewTag') || undefined,
+          q: url.searchParams.get('q') || undefined,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="eval-baseline.jsonl"',
+          'Cache-Control': 'no-store',
+        });
+        res.end(content);
+        return;
+      }
+
+      sendJson(res, 404, { error: '接口不存在' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: msg });
+    }
+  });
+
+  server.on('close', () => {
+    clearInterval(keepalive);
+    for (const res of sseClients) {
+      try { res.end(); } catch {}
+    }
+    sseClients.clear();
+  });
+
+  return server;
+}

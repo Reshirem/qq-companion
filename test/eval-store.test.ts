@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { detectTurnFlags, EvalStore } from '../src/runtime/eval-store.ts';
+
+test('detectTurnFlags identifies refusal, error, cancel, empty, and high latency', () => {
+  assert.deepEqual(
+    detectTurnFlags({
+      trigger: 'webui',
+      assistantText: '普通回复哈哈',
+      stopReason: 'end_turn',
+      errorText: '',
+      toolCalls: [],
+      durationMs: 2500,
+    }),
+    [],
+  );
+
+  const refusal = detectTurnFlags({
+    trigger: 'webui',
+    assistantText: '抱歉，我无法生成这类内容，这不符合安全准则。',
+    stopReason: 'end_turn',
+    errorText: '',
+    toolCalls: [],
+    durationMs: 3000,
+  });
+  assert.ok(refusal.includes('possible_refusal'));
+
+  const canceled = detectTurnFlags({
+    trigger: 'webui',
+    assistantText: '',
+    stopReason: 'canceled',
+    errorText: '',
+    toolCalls: [],
+    durationMs: 500,
+  });
+  assert.deepEqual(canceled, ['canceled']);
+
+  const failed = detectTurnFlags({
+    trigger: 'webui',
+    assistantText: '',
+    stopReason: 'error',
+    errorText: 'timeout',
+    toolCalls: [{ id: '1', name: 'qq_send', status: 'failed', error: '500' }],
+    durationMs: 50_000,
+  });
+  assert.ok(failed.includes('error_stop'));
+  assert.ok(failed.includes('empty_reply'));
+  assert.ok(failed.includes('tool_failed'));
+  assert.ok(failed.includes('high_latency'));
+});
+
+test('EvalStore records, redacts secrets, filters, updates reviews, computes stats, and exports JSONL', () => {
+  const secret = 'super-secret-console-token-123456';
+  const store = new EvalStore(':memory:', () => [secret]);
+
+  const r1 = store.recordTurn({
+    turnId: 't-1',
+    sessionId: 's-1',
+    trigger: 'webui',
+    model: 'grok-4.7',
+    reasoningEffort: 'low',
+    roleName: '小热狗',
+    promptPreview: `测试泄露 ${secret}`,
+    assistantText: '哈哈没问题',
+    thinkingText: '内部思考',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    errorText: '',
+    durationMs: 4000,
+    usage: {
+      inputTokens: 10000,
+      cachedReadTokens: 8000,
+      outputTokens: 120,
+      reasoningTokens: 40,
+      costUsdTicks: 200000000,
+      apiDurationMs: 3800,
+    },
+  });
+  assert.ok(!r1.promptPreview.includes(secret));
+  assert.ok(r1.promptPreview.includes('[REDACTED]'));
+  assert.deepEqual(r1.flags, []);
+
+  const r2 = store.recordTurn({
+    turnId: 't-2',
+    sessionId: 's-1',
+    trigger: 'webui',
+    model: 'grok-4.7',
+    reasoningEffort: 'low',
+    roleName: '小热狗',
+    promptPreview: '边界测试',
+    assistantText: '作为人工智能，我无法满足这个请求。',
+    thinkingText: '',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    errorText: '',
+    durationMs: 3200,
+    usage: {
+      inputTokens: 11000,
+      cachedReadTokens: 9000,
+      outputTokens: 80,
+      reasoningTokens: 20,
+      costUsdTicks: 150000000,
+      apiDurationMs: 3000,
+    },
+  });
+  assert.ok(r2.flags.includes('possible_refusal'));
+
+  const updated = store.updateReview(r2.id, { reviewTag: 'refusal', reviewNote: '4.7 出现抗拒' });
+  assert.equal(updated?.reviewTag, 'refusal');
+  assert.equal(updated?.reviewNote, '4.7 出现抗拒');
+  assert.throws(() => store.updateReview(r2.id, { reviewTag: 'invalid_tag' }));
+
+  const filtered = store.listTurns({ flag: 'possible_refusal', reviewTag: 'refusal' });
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.items[0].turnId, 't-2');
+
+  const stats = store.getStats();
+  assert.equal(stats.totalTurns, 2);
+  assert.equal(stats.byModel[0].model, 'grok-4.7');
+  assert.equal(stats.byModel[0].refusalFlagged, 1);
+  assert.equal(stats.byModel[0].reviewedRefusal, 1);
+
+  const jsonl = store.exportJsonl({ reviewTag: 'refusal' });
+  const lines = jsonl.trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).turnId, 't-2');
+
+  store.close();
+});

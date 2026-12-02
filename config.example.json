@@ -1,0 +1,16 @@
+{
+  "port": 3200,
+  "consoleToken": "",
+  "rolesDir": "../qq-bridge/roles",
+  "activeRole": "",
+  "grok": {
+    "cli": "grok",
+    "model": "grok-4.7",
+    "reasoningEffort": "low",
+    "readOnlyGuard": true,
+    "compactPrompt": "请用轻松自然的生活与聊天回忆视角总结近期对话、人物互动和未完话题，保留关键事实与气氛，不要写成软件工程任务报告。"
+  },
+  "eval": {
+    "enabled": true
+  }
+}

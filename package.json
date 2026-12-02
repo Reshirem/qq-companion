@@ -1,0 +1,25 @@
+{
+  "name": "qq-companion",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Lean desktop digital companion runtime built on Grok CLI (ACP), Node 24 native TypeScript, and SQLite evaluation logging.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/app.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "smoke:acp": "node scripts/smoke-acp.ts"
+  },
+  "dependencies": {
+    "htm": "^3.1.1",
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}
