@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "node src/app.ts",
+    "memory": "node scripts/a-memorix.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "smoke:acp": "node scripts/smoke-acp.ts"

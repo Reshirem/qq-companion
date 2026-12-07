@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, FLAG_LABELS, fmtCost, fmtTime, getToken, REVIEW_TAGS } from '../api.js';
+import { apiFetch, FLAG_LABELS, fmtCost, fmtTime, GATE_STOP_LABELS, getToken, REVIEW_TAGS, TRIGGER_LABELS } from '../api.js';
 
 const html = htm.bind(h);
 
@@ -9,13 +9,14 @@ export function EvalPanel({ onError }) {
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState({ totalTurns: 0, byModel: [] });
   const [selectedId, setSelectedId] = useState(null);
-  const [filter, setFilter] = useState({ model: '', flag: '', reviewTag: '', q: '' });
+  const [filter, setFilter] = useState({ model: '', trigger: '', flag: '', reviewTag: '', q: '' });
   const [noteDraft, setNoteDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
   async function load(nextFilter = filter) {
     const qs = new URLSearchParams();
     if (nextFilter.model) qs.set('model', nextFilter.model);
+    if (nextFilter.trigger) qs.set('trigger', nextFilter.trigger);
     if (nextFilter.flag) qs.set('flag', nextFilter.flag);
     if (nextFilter.reviewTag) qs.set('reviewTag', nextFilter.reviewTag);
     if (nextFilter.q.trim()) qs.set('q', nextFilter.q.trim());
@@ -101,6 +102,10 @@ export function EvalPanel({ onError }) {
           <option value="">全部模型</option>
           ${(stats.byModel || []).map((m) => html`<option value=${m.model}>${m.model}</option>`)}
         </select>
+        <select value=${filter.trigger} onChange=${(e) => { const n = { ...filter, trigger: e.target.value }; setFilter(n); load(n); }}>
+          <option value="">全部触发源</option>
+          ${Object.entries(TRIGGER_LABELS).map(([k, lbl]) => html`<option value=${k}>${lbl}</option>`)}
+        </select>
         <select value=${filter.flag} onChange=${(e) => { const n = { ...filter, flag: e.target.value }; setFilter(n); load(n); }}>
           <option value="">全部自动标记</option>
           ${Object.entries(FLAG_LABELS).map(([k, [lbl]]) => html`<option value=${k}>${lbl}</option>`)}
@@ -136,6 +141,10 @@ export function EvalPanel({ onError }) {
                 <div class="snip">${it.promptPreview}</div>
                 <div class="msg-meta">
                   <span>${(it.durationMs / 1000).toFixed(1)}s · ${fmtCost(it.usage?.costUsdTicks)}</span>
+                  <span class="pill">${TRIGGER_LABELS[it.trigger] || it.trigger}</span>
+                  ${GATE_STOP_LABELS[it.stopReason]
+                    ? html`<span class="pill ${GATE_STOP_LABELS[it.stopReason][1]}">${GATE_STOP_LABELS[it.stopReason][0]}</span>`
+                    : null}
                   ${rev ? html`<span class="pill ${rev.tone}">${rev.label}</span>` : null}
                   ${(it.flags || []).map((f) => {
                     const [lbl, tone] = FLAG_LABELS[f] || [f, 'muted'];

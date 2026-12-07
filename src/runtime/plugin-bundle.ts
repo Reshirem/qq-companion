@@ -18,17 +18,27 @@ export interface PluginBundlePaths {
   workspaceDir: string;
 }
 
-const READ_ONLY_HOOK_SCRIPT = `// PreToolUse hook for Grok CLI: blocks write/shell tools in companion read-only mode.
+function buildWorkspaceGuardScript(workspaceDir: string): string {
+  const rootLiteral = JSON.stringify(path.resolve(workspaceDir));
+  return `// PreToolUse hook for Grok CLI: blocks shell tools and confines file writes to the isolated workspace.
 import fs from 'node:fs';
+import path from 'node:path';
 
-const BLOCKED = new Set([
+const WORKSPACE_ROOT = ${rootLiteral};
+
+const BLOCKED_SHELL = new Set([
   'run_terminal_command',
   'bash',
   'pwsh',
   'shell',
-  'search_replace',
+  'monitor',
+]);
+
+const WORKSPACE_WRITE_TOOLS = new Set([
+  'write',
   'write_file',
   'write_to_file',
+  'search_replace',
   'edit_file',
   'create_file',
   'delete_file',
@@ -36,21 +46,68 @@ const BLOCKED = new Set([
   'multi_replace_file_content',
 ]);
 
+function resolveRealPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let cursor = resolved;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  let realBase = cursor;
+  try { realBase = fs.realpathSync(cursor); } catch {}
+  return tail.length ? path.join(realBase, ...tail) : realBase;
+}
+
+function isInsideWorkspace(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes(' [truncated]')) return false;
+  const realRoot = resolveRealPath(WORKSPACE_ROOT);
+  const candidate = path.resolve(WORKSPACE_ROOT, rawPath.trim());
+  const realTarget = resolveRealPath(candidate);
+  const normRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const normTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+  const rel = path.relative(normRoot, normTarget);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 let raw = '';
 try { raw = fs.readFileSync(0, 'utf8'); } catch {}
 let payload = {};
 try { payload = JSON.parse(raw || '{}'); } catch {}
-const toolName = String(payload?.tool_name ?? payload?.toolName ?? payload?.tool?.name ?? '').trim().toLowerCase();
 
-if (BLOCKED.has(toolName)) {
+const toolName = String(payload?.toolName ?? payload?.tool_name ?? payload?.tool?.name ?? '').trim().toLowerCase();
+const toolInput = (payload?.toolInput ?? payload?.tool_input ?? payload?.input ?? {});
+
+if (BLOCKED_SHELL.has(toolName)) {
   process.stdout.write(JSON.stringify({
     decision: 'deny',
-    reason: '主会话处于只读保护模式，不直接修改文件或执行终端命令。',
+    reason: '主会话禁止执行终端或后台脚本命令。',
   }) + '\\n');
+} else if (WORKSPACE_WRITE_TOOLS.has(toolName)) {
+  const inputObj = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const rawPath =
+    inputObj.file_path ??
+    inputObj.path ??
+    inputObj.target_file ??
+    inputObj.filePath ??
+    inputObj.targetFile ??
+    inputObj.filename ??
+    '';
+  if (isInsideWorkspace(rawPath)) {
+    process.stdout.write('{}\\n');
+  } else {
+    process.stdout.write(JSON.stringify({
+      decision: 'deny',
+      reason: '主会话仅允许在隔离工作目录（' + WORKSPACE_ROOT + '）内写入或修改文件，禁止改写项目源码或外部文件。',
+    }) + '\\n');
+  }
 } else {
   process.stdout.write('{}\\n');
 }
 `;
+}
 
 export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBundlePaths {
   const stateDir = path.join(options.rootDir, 'state');
@@ -64,7 +121,7 @@ export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBund
   const manifest: Record<string, unknown> = {
     name: 'qq-companion-runtime',
     version: '0.1.0',
-    description: 'Isolated MCP and read-only guard plugin for qq-companion',
+    description: 'Isolated MCP and workspace-write guard plugin for qq-companion',
     mcpServers: './.mcp.json',
   };
 
@@ -72,7 +129,7 @@ export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBund
     const hooksDir = path.join(pluginDir, 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
     const guardScript = path.join(hooksDir, 'read-only-guard.mjs');
-    fs.writeFileSync(guardScript, READ_ONLY_HOOK_SCRIPT, 'utf8');
+    fs.writeFileSync(guardScript, buildWorkspaceGuardScript(workspaceDir), 'utf8');
 
     const hooksConfig = {
       hooks: {

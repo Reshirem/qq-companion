@@ -1,6 +1,12 @@
 node_modules/
 config.json
 state/
+/roles/*.md
+!/roles/README.md
+!/roles/傲娇助手.md
+!/roles/小鲸鱼.md
+__pycache__/
+*.pyc
 *.log
 .DS_Store
 Thumbs.db

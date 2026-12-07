@@ -15,6 +15,18 @@ test('detectTurnFlags identifies refusal, error, cancel, empty, and high latency
     [],
   );
 
+  assert.deepEqual(
+    detectTurnFlags({
+      trigger: 'compact',
+      assistantText: '',
+      stopReason: 'end_turn',
+      errorText: '',
+      toolCalls: [],
+      durationMs: 85_000,
+    }),
+    [],
+  );
+
   const refusal = detectTurnFlags({
     trigger: 'webui',
     assistantText: '抱歉，我无法生成这类内容，这不符合安全准则。',
@@ -47,6 +59,29 @@ test('detectTurnFlags identifies refusal, error, cancel, empty, and high latency
   assert.ok(failed.includes('empty_reply'));
   assert.ok(failed.includes('tool_failed'));
   assert.ok(failed.includes('high_latency'));
+
+  assert.deepEqual(
+    detectTurnFlags({
+      trigger: 'decision-gate',
+      assistantText: '[拦截] action=ignore conf=0.92',
+      stopReason: 'gate_suppressed',
+      errorText: '',
+      toolCalls: [],
+      durationMs: 120,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    detectTurnFlags({
+      trigger: 'decision-gate',
+      assistantText: '[故障放行] timeout',
+      stopReason: 'gate_fail_open',
+      errorText: 'timeout',
+      toolCalls: [],
+      durationMs: 5000,
+    }),
+    ['error_stop'],
+  );
 });
 
 test('EvalStore records, redacts secrets, filters, updates reviews, computes stats, and exports JSONL', () => {
@@ -113,6 +148,8 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
   const filtered = store.listTurns({ flag: 'possible_refusal', reviewTag: 'refusal' });
   assert.equal(filtered.total, 1);
   assert.equal(filtered.items[0].turnId, 't-2');
+  assert.equal(store.listTurns({ sessionId: 's-1' }).total, 2);
+  assert.equal(store.listTurns({ sessionId: 's-other' }).total, 0);
 
   const stats = store.getStats();
   assert.equal(stats.totalTurns, 2);

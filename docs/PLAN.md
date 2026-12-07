@@ -21,7 +21,7 @@
 - **四条防堆积护栏**（已写入 [AGENTS.md](../AGENTS.md)）：
   1. `prompts/core.md` 硬上限 **≤ 5 KB**；模型单次偶发失误只记录留底，**同类问题复现 ≥ 3 次**才允许改规则/加代码。
   2. `test/` 严格按核心模块 **1 对 1 封顶**，只测输入→输出契约，禁止扫 HTML/源码关键字与重 Mock。
-  3. 源码单文件目标 **≤ 400 行、红线 600 行**；`src/app.ts` 永远 **< 150 行纯组装**。
+  3. 按职责正常分模块（不设单文件行数红线），`src/app.ts` 保持纯组装，前端按工作区拆独立模块。
   4. 新能力先过一票否决：**`grok-4.7` 或 `grok` CLI 原生能不能做到？能做到就不写代码。**
 - **五条安全底线（~100 行，不过度防御）**：
   1. 仅绑 `127.0.0.1` + 单 `consoleToken` + `Host`/`Origin` 校验；
@@ -58,7 +58,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **34 KB 提示词微操补丁**（拆泡/糊图/防说教/清红点等） | 13 模块 / 34 KB | 实测 `grok-4.7` 仅靠极简协议即具备稳定角色定力与篇幅节奏 | 连续 3 天留底出现同一类稳定坏习惯（≥ 3 次）再加 1 句正向原则 |
 | **`decision-service` 外围子模块**（记忆粗筛/表情预筛/画像缓存） | 原 2,805 行中约 75% | **保留群聊成本守门员（`decision-gate`）在 Phase 1 精简落地**；其余随对应阶段按需评估 | Phase 3/4 迁入对应模块且成本明显偏高时再挂 |
-| **`compaction-drift.mjs` 自动检测钩子** | 516 行 + DSH 插件 | 先观察 4.7 配合 `/compact <生活回忆指引>` 的自然表现 | 多轮压缩后留底若仍出现口癖 >70% 或附和刷屏，再在触发 `/compact` 时附正向校准 |
+| **`compaction-drift.mjs` 自动检测钩子** | 516 行 + DSH 插件 | 先观察 4.7 配合原生自动压缩（已于 `~/.grok/config.toml` 设为 `[model."grok-4.7"] context_window=180000 / auto_compact_threshold_percent=83` 约 150k 触发、避开 200k 2× 费率 + `use_concise=true` + `[features] compaction_mode="segments" / compaction_detail="minimal"`；并在 `grok-acp.ts` 进程级关闭依赖订阅与无关内置功能：`image_gen`/`video_gen`/`backend_tools`/`web_fetch`/`memory_v2`/`turn_summary`/`session_recap`/`title_refresh`/`feedback`/`ask_user_question`/`codebase_indexing`，保留工作区写文件与子代理，确保官方订阅与自定义中转无缝切换）与 `/compact <生活回忆指引>` 的自然表现 | 若压后上下文仍常高于 55k 或耗额偏快，下调触发线到 120k（`160000×75%`）或改 `compaction_mode="summary"`；若压后忘近期细节过多，将 `compaction_detail` 调回 `balanced`；若多轮压缩后出现口癖 >70% 再加校准 |
 | **热群被动连发退避（`passiveFollowupStreak`）** | 嵌入调度 | 先看 4.7 + 决策门卫能否自然闭嘴收尾 | 留底显示与他 bot 陷入 >4 轮无意义互捧再加简单退避 |
 | **冷群 P3 余光 & 二次补提醒（`unreadFollowup`）** | 复杂队列状态机 | 先跑通 P1 + P2 核心体验 | 真实使用中出现明显漏回后再按需补 |
 | **独立调研子代理 & 自研 `web-search.js`** | 插件 + 501 行 | `grok` 原生自带后端 Web/X 搜索、`/deep-research` 与子代理 | 中文检索明显不够用时再外挂轻量调研 MCP |

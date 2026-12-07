@@ -2,14 +2,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildSystemPrompt,
+  collectConfigSecrets,
   ensureConsoleToken,
   loadConfig,
   loadRuntimeState,
   saveRuntimeState,
 } from './config.ts';
+import { AMemorixGateway } from './memory/a-memorix.ts';
+import { AMemorixServiceManager } from './memory/service.ts';
+import { QQChannel } from './qq/channel.ts';
+import { MarketStickerStore } from './qq/market-stickers.ts';
+import { QQMediaService } from './qq/media-service.ts';
+import { PeopleStore } from './qq/people.ts';
 import { EvalStore } from './runtime/eval-store.ts';
 import { GrokAcpRuntime } from './runtime/grok-acp.ts';
 import { ensureGrokPluginBundle } from './runtime/plugin-bundle.ts';
+import { AttentionScheduler } from './scheduler/attention.ts';
+import { DecisionGate } from './scheduler/decision-gate.ts';
+import { WebSearchService } from './web-search/service.ts';
 import { createWebServer } from './web/server.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,12 +37,27 @@ if (promptInfo.coreOverBudget) {
 const bundle = ensureGrokPluginBundle({
   rootDir: ROOT,
   readOnlyGuard: config.grok.readOnlyGuard,
+  mcpServers: {
+    qq: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')],
+      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
+    },
+    memory: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'src', 'memory', 'mcp-server.ts')],
+      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
+    },
+    web: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'src', 'web-search', 'mcp-server.ts')],
+      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
+    },
+  },
 });
 
-const evalStore = new EvalStore(
-  path.join(ROOT, 'state', 'companion.sqlite'),
-  () => [consoleToken, config.consoleToken],
-);
+const getSecrets = () => collectConfigSecrets(config, consoleToken);
+const evalStore = new EvalStore(path.join(ROOT, 'state', 'companion.sqlite'), getSecrets);
 
 const runtime = new GrokAcpRuntime({
   cli: config.grok.cli,
@@ -47,7 +72,27 @@ const runtime = new GrokAcpRuntime({
   coreOverBudget: promptInfo.coreOverBudget,
   sessionId: savedState.sessionId,
   evalStore: config.eval.enabled ? evalStore : undefined,
-  onSessionIdChange: (sessionId) => saveRuntimeState(ROOT, { sessionId, updatedAt: new Date().toISOString() }),
+  onSessionIdChange: (sessionId) => saveRuntimeState(ROOT, { sessionId }),
+});
+
+const peopleStore = new PeopleStore(path.join(ROOT, 'state', 'qq-people.json'));
+const memoryGateway = new AMemorixGateway({ getConfig: () => config });
+const memoryService = new AMemorixServiceManager({ rootDir: ROOT });
+const webSearch = new WebSearchService({ getConfig: () => config });
+const qqChannel = new QQChannel({ rootDir: ROOT, getConfig: () => config, getSecrets, peopleStore });
+runtime.on('context_reset', () => qqChannel.resetReadContextCache());
+const marketStickers = new MarketStickerStore({ rootDir: ROOT });
+const mediaService = new QQMediaService({ channel: qqChannel, marketStickers, peopleStore });
+const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
+
+const scheduler = new AttentionScheduler({
+  getConfig: () => config,
+  channel: qqChannel,
+  decisionGate,
+  runtime,
+  fetchGateImages: (key, ids, max) => mediaService.fetchGateImages(key, ids, max),
+  initialSleeping: savedState.sleeping,
+  onSleepChange: (sleeping) => saveRuntimeState(ROOT, { sleeping }),
 });
 
 const server = createWebServer({
@@ -57,6 +102,15 @@ const server = createWebServer({
   consoleToken,
   runtime,
   evalStore,
+  qqChannel,
+  mediaService,
+  marketStickers,
+  peopleStore,
+  memoryGateway,
+  memoryService,
+  webSearch,
+  scheduler,
+  decisionGate,
 });
 
 let shuttingDown = false;
@@ -64,6 +118,9 @@ function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n收到 ${signal}，正在安全关闭…`);
+  scheduler.stop();
+  qqChannel.stop();
+  peopleStore.flush();
   runtime.stop();
   evalStore.close();
   server.close(() => process.exit(0));
@@ -76,6 +133,19 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`[qq-companion] 控制台已启动：http://127.0.0.1:${config.port}/#token=${consoleToken}`);
   console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${config.grok.model} / ${config.grok.reasoningEffort})…`);
+  scheduler.start();
+  if (config.memory.enabled && memoryService.isInstalled()) {
+    memoryService.ensureRunning().then((st) => {
+      console.log(`[qq-companion] 本地 A_Memorix 就绪 (gRPC=${st.grpcPort}, HTTP=${st.httpPort})`);
+    }).catch((err: unknown) => {
+      console.error(`[qq-companion] 本地 A_Memorix 启动失败：${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+  if (config.qq.enabled) {
+    qqChannel.start().catch((err: unknown) => {
+      console.error(`[qq-companion] QQ 通道启动失败：${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
   runtime.start().then(() => {
     const st = runtime.getStatus();
     console.log(`[qq-companion] ACP 就绪 (pid=${st.pid}, session=${st.sessionId}, 角色=${st.roleName || '无'})`);

@@ -1,7 +1,7 @@
 {
   "port": 3200,
   "consoleToken": "",
-  "rolesDir": "../qq-bridge/roles",
+  "rolesDir": "./roles",
   "activeRole": "",
   "grok": {
     "cli": "grok",
@@ -12,5 +12,95 @@
   },
   "eval": {
     "enabled": true
+  },
+  "qq": {
+    "enabled": false,
+    "ntqqStateDir": "./state",
+    "ownerQQ": "",
+    "allow": {
+      "private": [],
+      "groups": []
+    },
+    "deny": {
+      "private": [],
+      "groups": []
+    },
+    "allowAllWhenEmpty": false,
+    "attentionKeywords": [],
+    "sendDelayPerCharMs": 20,
+    "reminders": {
+      "private": true,
+      "atMention": true,
+      "reply": true,
+      "roleCardName": true,
+      "keyword": true,
+      "poke": true,
+      "groupFollowup": true,
+      "groupActivity": false
+    }
+  },
+  "scheduler": {
+    "hotWindowMs": 240000,
+    "hotDebounceMs": 5000,
+    "hotExtendMs": 3000,
+    "hotMaxDebounceMs": 10000,
+    "coldAggregateMs": 60000,
+    "coldCooldownMs": 1200000,
+    "sleepSchedule": {
+      "enabled": false,
+      "sleepTime": "",
+      "wakeTime": ""
+    }
+  },
+  "llmProviders": {
+    "providers": [
+      {
+        "id": "opencode-go",
+        "name": "OpenCode Go",
+        "preset": "opencode-go",
+        "baseUrl": "",
+        "systemOneUrl": "",
+        "apiKey": "",
+        "apiKeyEnv": "OPENCODE_API_KEY"
+      }
+    ]
+  },
+  "decisionGate": {
+    "enabled": false,
+    "dryRun": true,
+    "providerId": "opencode-go",
+    "model": "gemini-decision-1",
+    "fallbackModel": "jev-1.14",
+    "ignoreConfidence": 0.78,
+    "contextMessages": 10,
+    "timeoutMs": 5000,
+    "includeImages": true,
+    "ignoreIdleLoneSticker": true,
+    "roleProfileEnabled": true,
+    "roleProfileProviderId": "",
+    "roleProfileModel": "gemini-4-argon",
+    "roleWakeHint": ""
+  },
+  "memory": {
+    "enabled": false,
+    "baseUrl": "http://127.0.0.1:8080",
+    "namespace": "qq-companion",
+    "apiKey": "",
+    "apiKeyEnv": "AMEMORIX_API_KEY",
+    "timeoutMs": 45000
+  },
+  "webSearch": {
+    "enabled": true,
+    "priority": "tavily-first",
+    "tavilyApiKey": "",
+    "tavilyApiKeyEnv": "TAVILY_API_KEY",
+    "deepseekApiKey": "",
+    "deepseekApiKeyEnv": "DEEPSEEK_API_KEY",
+    "deepseekBaseUrl": "https://api.deepseek.com/anthropic/v1",
+    "deepseekModel": "deepseek-v4-flash",
+    "bingFallback": true,
+    "maxResults": 5,
+    "maxFetchChars": 5000,
+    "timeoutMs": 25000
   }
 }

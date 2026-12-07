@@ -1,0 +1,783 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import type { CompanionConfig } from '../config.ts';
+import { checkQQOutboundText } from '../runtime/outbound-guard.ts';
+import { normalizeAtUserIds, normalizeSendBubbles, parseQQKey, resolveReferenceMessageId } from './message-reference.ts';
+export { parseQQKey };
+import {
+  classifyIncomingWake,
+  describeAge,
+  extractSegmentsSummary,
+  formatRawMessageForModel,
+  isPokeToSelf,
+  normalizeEpochMs,
+  type ModelMessageView,
+  type QQSegment,
+  type RawQQMessage,
+} from './model-view.ts';
+import { NativeQQ, type NativeQQHealth, type QQChatKind } from './native-qq.ts';
+import { openNativeReminders, type NativeRemindersStore, type ReminderRecord } from './native-reminders.ts';
+import type { PeopleStore } from './people.ts';
+
+export interface QQTransportLike extends EventEmitter {
+  account: string;
+  health: NativeQQHealth;
+  connect(): Promise<void>;
+  close(): void;
+  getGroupList(): Promise<Array<{ group_id: string; group_name?: string }>>;
+  getFriendList(): Promise<Array<{ user_id: string; nickname?: string; remark?: string }>>;
+  getHistory(params: {
+    kind: QQChatKind;
+    peerId: string;
+    count: number;
+    anchorId?: string;
+    reverseOrder?: boolean;
+  }): Promise<RawQQMessage[]>;
+  catchup(params: {
+    kind: QQChatKind;
+    start: number;
+    end: number;
+    cursor?: [number, string] | null;
+  }): Promise<{ events: RawQQMessage[]; next: [number, string] | null }>;
+  sendMessage(params: { kind: QQChatKind; peerId: string; segments: QQSegment[] }): Promise<{ message_id?: string; marketResourceMissing?: boolean; mentionedUserIds?: string[] }>;
+  sendPoke(params: { kind: QQChatKind; peerId: string; targetUserId: string }): Promise<unknown>;
+  getGroupMemberList?(groupId: string): Promise<Array<{ user_id: string; nickname?: string; card?: string; role?: string }>>;
+}
+
+export interface IncomingQQEvent {
+  key: string;
+  kind: QQChatKind;
+  peerId: string;
+  messageId: string;
+  seq: number;
+  userId: string;
+  senderName: string;
+  isOwner: boolean;
+  text: string;
+  mediaKinds: string[];
+  time: number;
+  unreadCount: number;
+  directWakeReason: string | null;
+  isPoke: boolean;
+}
+
+interface ConvState {
+  key: string;
+  kind: QQChatKind;
+  peerId: string;
+  name: string;
+  unreadCount: number;
+  lastUnreadSeq: number;
+  unread: ReminderRecord[];
+  readReferences: Array<{ messageId: string; seq?: number }>;
+  recentMessages: ModelMessageView[];
+  lastIncomingMessageId: string;
+  lastMessageAt: number;
+  lastAiReplyAt: number;
+  previousHandledAt: number;
+  lastHistoryReadAt: number;
+  seenInContextIds: string[];
+  announcedPeopleDigests: Map<string, { digest: string; at: number }>;
+}
+
+export interface QQChannelOptions {
+  rootDir: string;
+  getConfig: () => CompanionConfig;
+  getSecrets: () => readonly string[];
+  transport?: QQTransportLike;
+  openReminders?: (file: string) => NativeRemindersStore;
+  peopleStore?: PeopleStore;
+  now?: () => number;
+}
+
+const KEY_RE = /^(group|private):([1-9]\d{4,19})$/;
+const HISTORY_RECENT_WINDOW_MS = 15 * 60_000;
+const PEOPLE_RECENT_WINDOW_MS = 30 * 60_000;
+const MAX_SEEN_IN_CONTEXT_IDS = 120;
+
+function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHistoryReadAt'>, now: number): number {
+  const recent = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
+  if (recent) return Math.min(500, Math.max(3, conv.unreadCount + 2));
+  return Math.min(500, Math.max(12, conv.unreadCount + 5));
+}
+
+function convMeta(conv: ConvState): Record<string, unknown> {
+  return {
+    name: conv.name,
+    unreadCount: conv.unreadCount,
+    lastMessageAt: conv.lastMessageAt,
+    lastAiReplyAt: conv.lastAiReplyAt,
+    previousHandledAt: conv.previousHandledAt,
+  };
+}
+
+export class QQChannel extends EventEmitter {
+  private readonly rootDir: string;
+  private readonly getConfig: () => CompanionConfig;
+  private readonly getSecrets: () => readonly string[];
+  private readonly openRemindersFn: (file: string) => NativeRemindersStore;
+  private readonly peopleStore?: PeopleStore;
+  private readonly nowFn: () => number;
+  private readonly injectedTransport: boolean;
+  private transport: QQTransportLike | null = null;
+  private transportBound = false;
+  private reminders: NativeRemindersStore | null = null;
+  private bufferId: string = randomUUID();
+  private conversations = new Map<string, ConvState>();
+  private started = false;
+
+  constructor(options: QQChannelOptions) {
+    super();
+    this.rootDir = options.rootDir;
+    this.getConfig = options.getConfig;
+    this.getSecrets = options.getSecrets;
+    this.openRemindersFn = options.openReminders ?? openNativeReminders;
+    this.peopleStore = options.peopleStore;
+    this.nowFn = options.now ?? (() => Date.now());
+    this.injectedTransport = Boolean(options.transport);
+    if (options.transport) this.transport = options.transport;
+  }
+
+  /** Clear per-conversation context dedup caches (called after session compaction or reset). */
+  resetReadContextCache(): void {
+    for (const conv of this.conversations.values()) {
+      conv.lastHistoryReadAt = 0;
+      conv.seenInContextIds = [];
+      conv.announcedPeopleDigests.clear();
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    const cfg = this.getConfig();
+    if (!cfg.qq.enabled) return;
+    this.started = true;
+    if (!this.transport) {
+      this.transport = new NativeQQ({ rootDir: this.rootDir, ntqqStateDir: cfg.qq.ntqqStateDir });
+      this.transportBound = false;
+    }
+    if (!this.transportBound) {
+      this.bindTransport(this.transport);
+      this.transportBound = true;
+    }
+    this.emit('status', this.getStatus());
+    try {
+      await this.transport.connect();
+    } catch (err) {
+      this.started = false;
+      if (!this.injectedTransport) {
+        this.transport?.close();
+        this.transport = null;
+        this.transportBound = false;
+      }
+      this.emit('status', this.getStatus());
+      throw err;
+    }
+  }
+
+  stop(): void {
+    this.started = false;
+    this.transport?.close();
+    if (!this.injectedTransport) {
+      this.transport = null;
+      this.transportBound = false;
+    }
+    this.reminders?.close();
+    this.reminders = null;
+    this.emit('status', this.getStatus());
+  }
+
+  async syncLifecycle(forceRestart = false): Promise<void> {
+    const enabled = this.getConfig().qq.enabled;
+    if (!enabled) {
+      if (this.started || this.transport) this.stop();
+      return;
+    }
+    if (forceRestart && this.started) this.stop();
+    if (!this.started) await this.start();
+  }
+
+  private bindTransport(t: QQTransportLike): void {
+    t.on('open', () => {
+      this.openAccountReminders(t.account);
+      void this.syncDirectoryNames();
+      this.emit('status', this.getStatus());
+    });
+    t.on('close', () => {
+      this.emit('status', this.getStatus());
+    });
+    t.on('reader-ready', () => {
+      void this.runCatchup();
+      this.emit('status', this.getStatus());
+    });
+    t.on('private', (ev: RawQQMessage) => this.handleRawEvent('private', ev));
+    t.on('group', (ev: RawQQMessage) => this.handleRawEvent('group', ev));
+    t.on('notice:notify', (ev: RawQQMessage) => {
+      const kind: QQChatKind = ev.message_type === 'group' ? 'group' : 'private';
+      this.handleRawEvent(kind, ev);
+    });
+  }
+
+  private openAccountReminders(account: string): void {
+    this.reminders?.close();
+    this.conversations.clear();
+    const file = path.join(this.rootDir, 'state', `ntqq-reminders-${account}.sqlite`);
+    const store = this.openRemindersFn(file);
+    this.reminders = store;
+    const loaded = store.load();
+    if (loaded) {
+      this.bufferId = loaded.bufferId;
+      for (const [key, data] of Object.entries(loaded.conversations)) {
+        const parsed = KEY_RE.exec(key);
+        if (!parsed) continue;
+        this.conversations.set(key, {
+          key,
+          kind: parsed[1] as QQChatKind,
+          peerId: parsed[2],
+          name: typeof data.name === 'string' ? data.name : '',
+          unreadCount: Math.max(0, Number(data.unreadCount) || data.unread.length),
+          lastUnreadSeq: Number(data.lastUnreadSeq) || 0,
+          unread: data.unread,
+          readReferences: [],
+          recentMessages: [],
+          lastIncomingMessageId: data.unread[data.unread.length - 1]?.messageId || '',
+          lastMessageAt: Number(data.lastMessageAt) || 0,
+          lastAiReplyAt: Number(data.lastAiReplyAt) || 0,
+          previousHandledAt: Number(data.previousHandledAt) || 0,
+          lastHistoryReadAt: 0,
+          seenInContextIds: [],
+          announcedPeopleDigests: new Map(),
+        });
+      }
+    } else {
+      this.bufferId = randomUUID();
+      store.replace(this.bufferId);
+    }
+  }
+
+  private async syncDirectoryNames(): Promise<void> {
+    if (!this.transport) return;
+    try {
+      const [groups, friends] = await Promise.all([
+        this.transport.getGroupList().catch(() => []),
+        this.transport.getFriendList().catch(() => []),
+      ]);
+      for (const g of groups) {
+        const id = String(g.group_id ?? '');
+        if (!id || !this.isAllowed('group', id)) continue;
+        const conv = this.ensureConv('group', id);
+        if (g.group_name) conv.name = g.group_name;
+      }
+      for (const f of friends) {
+        const id = String(f.user_id ?? '');
+        if (!id || !this.isAllowed('private', id)) continue;
+        const conv = this.ensureConv('private', id);
+        const label = f.remark || f.nickname || '';
+        if (label) conv.name = label;
+      }
+    } catch {}
+  }
+
+  private async runCatchup(): Promise<void> {
+    if (!this.transport || !this.reminders) return;
+    const now = Date.now();
+    const startSec = Math.floor(Math.max(this.reminders.coverage || now - 300_000, now - 86_400_000) / 1000);
+    const endSec = Math.floor(now / 1000);
+    for (const kind of ['private', 'group'] as const) {
+      let cursor: [number, string] | null = null;
+      for (let page = 0; page < 5; page++) {
+        try {
+          const res = await this.transport.catchup({ kind, start: startSec, end: endSec, cursor });
+          for (const ev of res.events) this.handleRawEvent(kind, ev);
+          if (!res.next) break;
+          cursor = res.next;
+        } catch {
+          break;
+        }
+      }
+    }
+    this.reminders.cover(now);
+  }
+
+  isAllowed(kind: QQChatKind, peerId: string): boolean {
+    const qq = this.getConfig().qq;
+    const deny = kind === 'group' ? qq.deny.groups : qq.deny.private;
+    if (deny.includes(peerId)) return false;
+    const allow = kind === 'group' ? qq.allow.groups : qq.allow.private;
+    if (allow.length > 0) return allow.includes(peerId);
+    return qq.allowAllWhenEmpty;
+  }
+
+  private ensureConv(kind: QQChatKind, peerId: string): ConvState {
+    const key = `${kind}:${peerId}`;
+    let conv = this.conversations.get(key);
+    if (!conv) {
+      conv = {
+        key,
+        kind,
+        peerId,
+        name: '',
+        unreadCount: 0,
+        lastUnreadSeq: 0,
+        unread: [],
+        readReferences: [],
+        recentMessages: [],
+        lastIncomingMessageId: '',
+        lastMessageAt: 0,
+        lastAiReplyAt: 0,
+        previousHandledAt: 0,
+        lastHistoryReadAt: 0,
+        seenInContextIds: [],
+        announcedPeopleDigests: new Map(),
+      };
+      this.conversations.set(key, conv);
+    }
+    return conv;
+  }
+
+  handleRawEvent(kind: QQChatKind, ev: RawQQMessage): void {
+    const cfg = this.getConfig();
+    const selfId = this.transport?.account || String(ev.self_id ?? '');
+    const peerId = String(kind === 'group' ? (ev.group_id ?? ev.peer_id ?? '') : (ev.peer_id ?? ev.user_id ?? ''));
+    const userId = String(ev.sender_id ?? ev.user_id ?? '');
+    const msgId = String(ev.message_id ?? '');
+    if (!peerId || !msgId || !this.isAllowed(kind, peerId)) return;
+    if (selfId && userId === selfId) return;
+
+    const key = `${kind}:${peerId}`;
+    if (this.reminders?.seen(key, msgId)) return;
+
+    const conv = this.ensureConv(kind, peerId);
+    const extracted = extractSegmentsSummary(ev.message);
+    const isPoke = isPokeToSelf(ev);
+    if (ev.post_type === 'notice' && !isPoke) return;
+
+    const roleNames = cfg.activeRole ? [cfg.activeRole] : [];
+    const directWakeReason = isPoke
+      ? (cfg.qq.reminders.poke ? 'poke' : null)
+      : classifyIncomingWake({
+          kind,
+          message: ev.message,
+          selfId,
+          replyTargetIsSelf: extracted.replyTargetIsSelf,
+          text: extracted.text,
+          attentionKeywords: cfg.qq.attentionKeywords,
+          roleCardNames: roleNames,
+          reminders: cfg.qq.reminders,
+        });
+
+    const seq = ++conv.lastUnreadSeq;
+    const time = normalizeEpochMs(ev.time) || Date.now();
+    conv.unreadCount = Math.min(500, conv.unreadCount + 1);
+    conv.lastIncomingMessageId = msgId;
+    conv.lastMessageAt = Math.max(conv.lastMessageAt, time);
+
+    const view = formatRawMessageForModel(ev, { selfId, ownerQQ: cfg.qq.ownerQQ, seq });
+    this.peopleStore?.observe({
+      userId,
+      key,
+      card: ev.sender?.card || (kind === 'group' ? ev.sender?.nickname : ''),
+      nickname: ev.sender?.nickname,
+      ignoreUserId: selfId,
+      now: time,
+    });
+    conv.recentMessages.push(view);
+    if (conv.recentMessages.length > 30) conv.recentMessages.shift();
+    conv.readReferences.push({ messageId: msgId, seq });
+    if (conv.readReferences.length > 200) conv.readReferences.shift();
+
+    if (directWakeReason) {
+      const rec: ReminderRecord = { messageId: msgId, seq, reason: directWakeReason, time, userId, stage: 0 };
+      conv.unread.push(rec);
+      this.reminders?.add(key, { messageId: msgId, seq, reason: directWakeReason, time, userId });
+    }
+    this.reminders?.save(key, convMeta(conv));
+    this.reminders?.cover(Date.now());
+
+    const incoming: IncomingQQEvent = {
+      key,
+      kind,
+      peerId,
+      messageId: msgId,
+      seq,
+      userId,
+      senderName: view.sender,
+      isOwner: Boolean(cfg.qq.ownerQQ && userId === cfg.qq.ownerQQ),
+      text: extracted.text,
+      mediaKinds: extracted.mediaKinds,
+      time,
+      unreadCount: conv.unreadCount,
+      directWakeReason,
+      isPoke,
+    };
+    this.emit('incoming', incoming);
+  }
+
+  getStatus(): Record<string, unknown> {
+    const cfg = this.getConfig();
+    const h = this.transport?.health;
+    return {
+      enabled: cfg.qq.enabled,
+      connected: Boolean(h?.connected),
+      readerReady: Boolean(h?.readerReady),
+      account: this.transport?.account || '',
+      ownerQQ: cfg.qq.ownerQQ || '',
+      ownerConfigured: Boolean(cfg.qq.ownerQQ),
+      hint: cfg.qq.enabled ? (h?.hint || '') : 'QQ 通道未启用（可在 config.json 将 qq.enabled 设为 true）',
+      readerError: h?.readerError || '',
+      lastPacketAt: h?.lastPacketAt || 0,
+      conversations: this.conversations.size,
+    };
+  }
+
+  getLastAiReplyAt(key: string): number {
+    return this.conversations.get(key)?.lastAiReplyAt ?? 0;
+  }
+
+  getUnreadCount(key: string): number {
+    return this.conversations.get(key)?.unreadCount ?? 0;
+  }
+
+  markDelivered(key: string, seq: number): void {
+    this.reminders?.delivered(key, seq, false);
+    const conv = this.conversations.get(key);
+    if (!conv) return;
+    for (const r of conv.unread) {
+      if (r.seq <= seq) r.stage = Math.max(r.stage, 1);
+    }
+  }
+
+  listConversations(params: { kind?: string; onlyUnread?: boolean; offset?: number; limit?: number } = {}): Record<string, unknown> {
+    const kindFilter = params.kind === 'group' || params.kind === 'private' ? params.kind : 'all';
+    const onlyUnread = params.onlyUnread !== false;
+    const offset = Math.max(0, Number(params.offset) || 0);
+    const limit = Math.min(500, Math.max(1, Number(params.limit) || 100));
+
+    const all = [...this.conversations.values()]
+      .filter((c) => kindFilter === 'all' || c.kind === kindFilter)
+      .filter((c) => !onlyUnread || c.unreadCount > 0 || c.unread.length > 0)
+      .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+
+    const now = this.nowFn();
+    const items = all.slice(offset, offset + limit).map((c) => ({
+      key: c.key,
+      kind: c.kind,
+      name: c.name || c.peerId,
+      unreadCount: c.unreadCount,
+      reminderCount: c.unread.length,
+      suggestedReadCount: computeSuggestedReadCount(c, now),
+      ...(c.lastMessageAt ? { lastMessageAgo: describeAge(c.lastMessageAt, now) } : {}),
+    }));
+    return {
+      total: all.length,
+      offset,
+      ...(offset + items.length < all.length ? { nextOffset: offset + items.length } : {}),
+      conversations: items,
+    };
+  }
+
+  async getHistory(params: {
+    key: string;
+    messageId?: string | number;
+    count?: number;
+    reverseOrder?: boolean;
+    includeSeen?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (!this.transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+
+    const conv = this.ensureConv(kind, peerId);
+    const anchorId = resolveReferenceMessageId(
+      { bufferId: this.bufferId, unread: conv.unread, readReferences: conv.readReferences },
+      params.messageId,
+      '该会话的本地消息',
+    );
+
+    const now = this.nowFn();
+    const historyFresh = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
+    if (!historyFresh && conv.seenInContextIds.length > 0) {
+      conv.seenInContextIds = [];
+    }
+
+    const explicitCount = Number(params.count);
+    const count = Math.min(
+      500,
+      Math.max(1, Number.isFinite(explicitCount) && explicitCount > 0 ? Math.round(explicitCount) : computeSuggestedReadCount(conv, now)),
+    );
+    const ackedBefore = conv.lastUnreadSeq;
+    const rawRows = await this.transport.getHistory({
+      kind,
+      peerId,
+      count,
+      anchorId,
+      reverseOrder: params.reverseOrder !== false,
+    });
+
+    const cfg = this.getConfig();
+    const selfId = this.transport.account;
+    const seqByMsgId = new Map<string, number>();
+    for (const r of conv.unread) seqByMsgId.set(r.messageId, r.seq);
+
+    const returnedIds = new Set<string>();
+    const formattedEntries = rawRows.map((row, idx) => {
+      const mid = String(row.message_id ?? '');
+      if (mid) returnedIds.add(mid);
+      if (mid && !conv.readReferences.some((r) => r.messageId === mid)) {
+        conv.readReferences.push({ messageId: mid, seq: seqByMsgId.get(mid) });
+        if (conv.readReferences.length > 200) conv.readReferences.shift();
+      }
+      if (row.sender?.nickname || row.sender?.card) {
+        this.peopleStore?.observe({
+          userId: row.user_id ?? row.sender?.user_id,
+          key,
+          card: row.sender?.card || (kind === 'group' ? row.sender?.nickname : ''),
+          nickname: row.sender?.nickname,
+          ignoreUserId: selfId,
+        });
+      }
+      const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: seqByMsgId.get(mid) });
+      return { idx, rawId: mid, msg };
+    });
+
+    let messages = formattedEntries.map((e) => e.msg);
+    let omittedSeen = 0;
+    const allowTrimSeen =
+      !anchorId &&
+      params.reverseOrder !== false &&
+      params.includeSeen !== true &&
+      count < 20 &&
+      historyFresh &&
+      conv.seenInContextIds.length > 0 &&
+      formattedEntries.length > 2;
+
+    if (allowTrimSeen) {
+      const seenSet = new Set(conv.seenInContextIds);
+      const chrono = formattedEntries
+        .map((e) => ({ ...e, seen: Boolean(e.rawId && seenSet.has(e.rawId)) }))
+        .sort((a, b) => (a.msg.time || 0) - (b.msg.time || 0) || a.idx - b.idx);
+      const firstUnseenPos = chrono.findIndex((e) => !e.seen);
+      let keptChrono = chrono;
+      if (firstUnseenPos === -1) {
+        keptChrono = chrono.slice(-Math.min(2, chrono.length));
+      } else if (firstUnseenPos > 1) {
+        keptChrono = chrono.slice(firstUnseenPos - 1);
+      }
+      if (keptChrono.length < formattedEntries.length) {
+        const keptIdx = new Set(keptChrono.map((e) => e.idx));
+        messages = formattedEntries.filter((e) => keptIdx.has(e.idx)).map((e) => e.msg);
+        omittedSeen = formattedEntries.length - messages.length;
+      }
+    }
+
+    const previousHandledAt = conv.previousHandledAt;
+    const latestTrackedId = conv.lastIncomingMessageId || conv.unread[conv.unread.length - 1]?.messageId || '';
+    const coversLatest =
+      !anchorId ||
+      (params.reverseOrder !== false &&
+        Boolean(latestTrackedId) &&
+        (anchorId === latestTrackedId || returnedIds.has(latestTrackedId)));
+    if (coversLatest) {
+      const acked = conv.unread.filter((r) => r.seq <= ackedBefore || returnedIds.has(r.messageId));
+      const remaining = conv.unread.filter((r) => r.seq > ackedBefore && !returnedIds.has(r.messageId));
+      const arrivedDuringFetch = Math.max(0, conv.lastUnreadSeq - ackedBefore);
+      conv.unread = remaining;
+      conv.unreadCount = arrivedDuringFetch > 0 ? Math.max(remaining.length, arrivedDuringFetch) : 0;
+      conv.previousHandledAt = now;
+      conv.lastHistoryReadAt = now;
+      for (const mid of returnedIds) {
+        const pos = conv.seenInContextIds.indexOf(mid);
+        if (pos >= 0) conv.seenInContextIds.splice(pos, 1);
+        conv.seenInContextIds.push(mid);
+      }
+      if (conv.seenInContextIds.length > MAX_SEEN_IN_CONTEXT_IDS) {
+        conv.seenInContextIds.splice(0, conv.seenInContextIds.length - MAX_SEEN_IN_CONTEXT_IDS);
+      }
+      this.reminders?.acknowledge(key, convMeta(conv), acked.map((r) => r.seq));
+    }
+
+    const rawPeople = this.peopleStore?.resolveForMessages({
+      key,
+      messages,
+      ownerQQ: cfg.qq.ownerQQ,
+      selfUserId: selfId,
+    });
+    let people = rawPeople;
+    if (rawPeople && !anchorId && params.includeSeen !== true) {
+      const filtered: typeof rawPeople = {};
+      for (const [uid, prof] of Object.entries(rawPeople)) {
+        const digest = JSON.stringify(prof);
+        const prev = conv.announcedPeopleDigests.get(uid);
+        if (prev && prev.digest === digest && now - prev.at <= PEOPLE_RECENT_WINDOW_MS) continue;
+        filtered[uid] = prof;
+        conv.announcedPeopleDigests.set(uid, { digest, at: now });
+      }
+      people = filtered;
+    }
+
+    return {
+      key,
+      name: conv.name || peerId,
+      count: messages.length,
+      ...(omittedSeen > 0 ? { omittedSeen } : {}),
+      ...(previousHandledAt ? { previousHandledAgo: describeAge(previousHandledAt, now) } : {}),
+      ...(conv.lastAiReplyAt ? { lastAiReplyAgo: describeAge(conv.lastAiReplyAt, now) } : {}),
+      ...(people && Object.keys(people).length ? { people } : {}),
+      messages,
+    };
+  }
+
+  async getRecentContext(key: string, count = 10): Promise<{ messages: ModelMessageView[]; lastAiReplyAgo: string; unreadCount: number }> {
+    const { kind, peerId } = parseQQKey(key);
+    const conv = this.ensureConv(kind, peerId);
+    const lastAiReplyAgo = conv.lastAiReplyAt ? describeAge(conv.lastAiReplyAt) : '';
+    if (this.transport?.health.connected) {
+      try {
+        const rows = await this.transport.getHistory({ kind, peerId, count, reverseOrder: true });
+        const cfg = this.getConfig();
+        const formatted = rows
+          .map((r) => formatRawMessageForModel(r, { selfId: this.transport!.account, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 300 }))
+          .sort((a, b) => (a.time || 0) - (b.time || 0));
+        if (formatted.length) return { messages: formatted, lastAiReplyAgo, unreadCount: conv.unreadCount };
+      } catch {}
+    }
+    return { messages: conv.recentMessages.slice(-count), lastAiReplyAgo, unreadCount: conv.unreadCount };
+  }
+
+  async sendMessage(params: {
+    key: string;
+    messages?: unknown;
+    replyToMessageId?: string | number;
+    atUserIds?: unknown;
+    atUserId?: string | number | null;
+    autoAtReply?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (!this.transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+
+    const selfId = this.transport.account;
+    const rawHasTopAt =
+      (Array.isArray(params.atUserIds) ? params.atUserIds.length > 0 : params.atUserIds != null && String(params.atUserIds).trim() !== '') ||
+      (params.atUserId != null && String(params.atUserId).trim() !== '');
+    if (kind === 'private' && rawHasTopAt) throw new Error('私聊不支持 @，仅群聊可使用 atUserIds');
+
+    const topAtIds = normalizeAtUserIds(params.atUserIds, params.atUserId, selfId);
+    const topAutoAtReply = params.autoAtReply !== false;
+    const allowEmptyTop = kind === 'group' && (topAtIds.length > 0 || (params.replyToMessageId != null && String(params.replyToMessageId).trim() !== '' && topAutoAtReply));
+    const bubbles = normalizeSendBubbles(params.messages, { allowEmpty: allowEmptyTop, selfId });
+
+    const conv = this.ensureConv(kind, peerId);
+    const refState = { bufferId: this.bufferId, unread: conv.unread, readReferences: conv.readReferences };
+    const secrets = this.getSecrets();
+    const prepared: Array<{ text: string; replyId?: string; atIds: string[]; autoAt: boolean }> = [];
+
+    // Validate ALL bubbles (mention rules, reply refs, and Security baseline #3 outbound-guard) before sending anything.
+    for (let i = 0; i < bubbles.length; i++) {
+      const b = bubbles[i];
+      const atIds = b.atUserIds?.length ? b.atUserIds : (i === 0 ? topAtIds : []);
+      if (kind === 'private' && atIds.length > 0) throw new Error('私聊不支持 @，仅群聊可使用 atUserIds');
+      const replyId = resolveReferenceMessageId(refState, b.replyTo ?? (i === 0 ? params.replyToMessageId : undefined), '引用目标');
+      const bubbleAutoAtReply = b.autoAtReply ?? (i === 0 ? topAutoAtReply : true);
+      const autoAt = kind === 'group' && Boolean(replyId) && atIds.length === 0 && bubbleAutoAtReply;
+      if (!b.text && atIds.length === 0 && !autoAt) {
+        throw new Error('发送内容不能为空（无正文时需指定群聊 atUserIds 或群聊回复对象）');
+      }
+      if (b.text) {
+        const check = checkQQOutboundText(b.text, secrets);
+        if (!check.ok) throw new Error(check.reason);
+      }
+      prepared.push({ text: b.text, replyId, atIds, autoAt });
+    }
+
+    const recentNames = new Map<string, string>();
+    for (const m of conv.recentMessages) {
+      if (m.userId && m.sender && m.sender !== m.userId) recentNames.set(m.userId, m.sender);
+    }
+
+    const delayPerChar = this.getConfig().qq.sendDelayPerCharMs;
+    const sentIds: string[] = [];
+    const mentioned: string[] = [];
+
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i];
+      if (i > 0 && delayPerChar > 0) {
+        const waitMs = Math.min(1500, Math.max(150, item.text.length * delayPerChar));
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      const segments: QQSegment[] = [];
+      if (item.replyId) {
+        segments.push({ type: 'reply', data: { id: item.replyId, ...(item.autoAt ? { autoAt: true } : {}) } });
+      }
+      if (kind === 'group' && item.atIds.length > 0) {
+        for (let j = 0; j < item.atIds.length; j++) {
+          const uid = item.atIds[j];
+          const name = recentNames.get(uid);
+          segments.push({ type: 'at', data: { qq: uid, ...(name ? { name } : {}) } });
+          if (j < item.atIds.length - 1) segments.push({ type: 'text', data: { text: ' ' } });
+          if (!mentioned.includes(uid)) mentioned.push(uid);
+        }
+        segments.push({ type: 'text', data: { text: item.text ? ` ${item.text}` : ' ' } });
+      } else if (item.text) {
+        segments.push({ type: 'text', data: { text: item.text } });
+      }
+      const receipt = await this.transport.sendMessage({ kind, peerId, segments });
+      if (receipt?.message_id) sentIds.push(String(receipt.message_id));
+      for (const uid of receipt?.mentionedUserIds ?? []) {
+        if (uid && !mentioned.includes(uid)) mentioned.push(uid);
+      }
+    }
+
+    conv.lastAiReplyAt = this.nowFn();
+    this.reminders?.save(key, convMeta(conv));
+    this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
+    return {
+      ok: true,
+      key,
+      sent: prepared.length,
+      messageIds: sentIds,
+      ...(mentioned.length ? { mentionedUserIds: mentioned } : {}),
+    };
+  }
+
+  async sendPoke(params: { key: string; targetUserId?: string | number }): Promise<Record<string, unknown>> {
+    if (!this.transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const supplied = params.targetUserId != null ? String(params.targetUserId).trim() : '';
+    const targetUserId = kind === 'private' ? (supplied || peerId) : supplied;
+    if (kind === 'private' && targetUserId !== peerId) {
+      throw new Error('私聊戳一戳目标必须与当前私聊对象一致');
+    }
+    if (!/^[1-9]\d{4,19}$/.test(targetUserId)) {
+      throw new Error('请提供有效的目标 QQ 号（targetUserId）');
+    }
+    await this.transport.sendPoke({ kind, peerId, targetUserId });
+    const conv = this.ensureConv(kind, peerId);
+    conv.lastAiReplyAt = this.nowFn();
+    this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
+    return { ok: true, key, targetUserId };
+  }
+
+  /** Controlled host hooks for MediaService (keeps channel.ts focused on core messaging). */
+  getMediaHost() {
+    return {
+      getNativeQQ: (): NativeQQ | null => (this.transport instanceof NativeQQ ? this.transport : null),
+      getTransport: (): QQTransportLike | null => this.transport,
+      getAccount: (): string => this.transport?.account || '',
+      isAllowed: (kind: QQChatKind, peerId: string): boolean => this.isAllowed(kind, peerId),
+      resolveRef: (key: string, ref: string | number | undefined): string | undefined => {
+        const conv = this.conversations.get(key);
+        return resolveReferenceMessageId({ bufferId: this.bufferId, unread: conv?.unread, readReferences: conv?.readReferences }, ref);
+      },
+      recordAiReply: (key: string): void => {
+        const parsed = parseQQKey(key);
+        const conv = this.ensureConv(parsed.kind, parsed.peerId);
+        conv.lastAiReplyAt = this.nowFn();
+        this.reminders?.save(key, convMeta(conv));
+        this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
+      },
+    };
+  }
+}

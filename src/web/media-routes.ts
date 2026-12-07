@@ -1,0 +1,186 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import type { CompanionConfig } from '../config.ts';
+import type { NormalizedCropRect } from '../media/detail.ts';
+import type { MarketStickerStore } from '../qq/market-stickers.ts';
+import type { QQMediaService } from '../qq/media-service.ts';
+
+export interface MediaRouteContext {
+  getConfig: () => CompanionConfig;
+  mediaService?: QQMediaService;
+  marketStickers?: MarketStickerStore;
+  getMediaRoot?: () => string;
+  readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
+  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+}
+
+export async function handleMediaRoutes(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  ctx: MediaRouteContext,
+): Promise<boolean> {
+  const { pathname } = url;
+
+  if (pathname.startsWith('/api/market-stickers/')) {
+    if (!ctx.marketStickers) {
+      ctx.sendJson(res, 503, { error: '商城表情库未初始化' });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/market-stickers/packs') {
+      const mediaRoot = ctx.getMediaRoot?.() || '';
+      const extraDirs = mediaRoot ? [path.join(mediaRoot, 'Emoji', 'marketface')] : [];
+      ctx.sendJson(res, 200, {
+        packs: ctx.marketStickers.listInstalledPacks(),
+        localCandidateIds: ctx.marketStickers.listLocalCandidateIds(extraDirs),
+      });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/market-stickers/lookup') {
+      const q = url.searchParams.get('q') || '';
+      const pack = await ctx.marketStickers.lookupPack(q);
+      ctx.sendJson(res, 200, { ok: true, pack });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/market-stickers/preview') {
+      const packId = url.searchParams.get('packId') || '';
+      const faceId = url.searchParams.get('faceId') || '';
+      const { buffer, mimeType } = await ctx.marketStickers.readPreviewBytes(packId, faceId);
+      res.writeHead(200, { 'Content-Type': mimeType, 'Cache-Control': 'private, max-age=3600' });
+      res.end(buffer);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/market-stickers/install') {
+      const body = await ctx.readJsonBody(req);
+      const pack = await ctx.marketStickers.installPack(String(body.packId ?? body.q ?? ''));
+      ctx.sendJson(res, 200, { ok: true, pack });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/market-stickers/remove') {
+      const body = await ctx.readJsonBody(req);
+      const removed = ctx.marketStickers.removePack(String(body.packId ?? ''));
+      ctx.sendJson(res, 200, { ok: true, removed });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/market-stickers/edit') {
+      const body = await ctx.readJsonBody(req);
+      const tags = Array.isArray(body.tags)
+        ? body.tags.map(String)
+        : typeof body.tags === 'string'
+          ? body.tags.split(/[,，、\s]+/).filter(Boolean)
+          : undefined;
+      const item = ctx.marketStickers.updateStickerMeta(String(body.stickerId ?? ''), {
+        desc: typeof body.desc === 'string' ? body.desc : undefined,
+        usage: typeof body.usage === 'string' ? body.usage : undefined,
+        tags,
+      });
+      ctx.sendJson(res, 200, { ok: true, item });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/market-stickers/annotate') {
+      const body = await ctx.readJsonBody(req);
+      const cfg = ctx.getConfig();
+      const providerId = String(body.providerId ?? cfg.decisionGate.providerId).trim().toLowerCase();
+      const model = String(body.model ?? 'gemini-4-argon').trim();
+      const provider = cfg.llmProviders.providers.find((p) => p.id === providerId);
+      if (!provider) {
+        ctx.sendJson(res, 400, { error: `找不到供应商：${providerId}` });
+        return true;
+      }
+      if (!model) {
+        ctx.sendJson(res, 400, { error: '请指定支持视觉的模型 ID（例如 gemini-4-argon）' });
+        return true;
+      }
+      const result = await ctx.marketStickers.annotatePackWithVision(String(body.packId ?? ''), provider, model);
+      ctx.sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+    return false;
+  }
+
+  if (
+    pathname.startsWith('/api/qq/media/') ||
+    pathname === '/api/qq/forward' ||
+    pathname === '/api/qq/members' ||
+    pathname.startsWith('/api/qq/stickers/')
+  ) {
+    if (!ctx.mediaService || !ctx.marketStickers) {
+      ctx.sendJson(res, 503, { error: 'QQ 媒体服务未初始化' });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/media/images') {
+      const data = await ctx.mediaService.getMessageImages({
+        key: url.searchParams.get('key') || '',
+        messageId: url.searchParams.get('messageId') || '',
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/media/detail') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.mediaService.getImageDetail({
+        key: String(body.key ?? ''),
+        imageRef: String(body.imageRef ?? ''),
+        quality: body.quality === 'preview' ? 'preview' : 'original',
+        crop: body.crop && typeof body.crop === 'object' ? (body.crop as NormalizedCropRect) : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/media/video') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.mediaService.getMessageVideo({
+        key: String(body.key ?? ''),
+        messageId: body.messageId as string | number | undefined,
+        videoRef: typeof body.videoRef === 'string' ? body.videoRef : undefined,
+        startSec: body.startSec !== undefined ? Number(body.startSec) : undefined,
+        endSec: body.endSec !== undefined ? Number(body.endSec) : undefined,
+        frames: body.frames !== undefined ? Number(body.frames) : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/forward') {
+      const data = await ctx.mediaService.getForwardMessage({
+        key: url.searchParams.get('key') || '',
+        id: url.searchParams.get('id') || '',
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/members') {
+      const data = await ctx.mediaService.getGroupMembers({
+        key: url.searchParams.get('key') || '',
+        limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/stickers/search') {
+      const query = url.searchParams.get('query') || '';
+      const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 8;
+      const stickers = ctx.marketStickers.searchStickers(query, limit);
+      ctx.sendJson(res, 200, { total: stickers.length, stickers });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/stickers/image') {
+      const data = await ctx.mediaService.getStickerImage({
+        stickerId: url.searchParams.get('stickerId') || '',
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/stickers/send') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.mediaService.sendMarketSticker({
+        key: String(body.key ?? ''),
+        stickerId: String(body.stickerId ?? ''),
+        replyToMessageId: body.replyToMessageId as string | number | undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+  }
+
+  return false;
+}

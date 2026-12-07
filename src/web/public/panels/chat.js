@@ -5,11 +5,18 @@ import { apiFetch, FLAG_LABELS, fmtCost, fmtTime, REVIEW_TAGS } from '../api.js'
 
 const html = htm.bind(h);
 
+function fmtTokens(n) {
+  const num = Number(n) || 0;
+  if (num <= 0) return '-';
+  return num >= 1000 ? `${(num / 1000).toFixed(1)}k` : String(num);
+}
+
 export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const scrollRef = useRef(null);
-  const isBusy = runtime?.state === 'busy' || sending;
+  const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || resetting;
 
   const chatTurns = [...turns].reverse();
 
@@ -77,17 +84,34 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
 
   async function handleResetSession() {
     if (isBusy) return;
+    setResetting(true);
     try {
       await apiFetch('/api/runtime/session/reset', { method: 'POST' });
       await onRefresh();
     } catch (err) {
       onError(err.message);
+    } finally {
+      setResetting(false);
     }
   }
 
-  const models = runtime?.availableModels || [];
+  const rawModels = runtime?.availableModels || [];
+  const models = runtime?.model && !rawModels.some((m) => m.id === runtime.model)
+    ? [{ id: runtime.model, name: runtime.model, efforts: ['low', 'medium', 'high'] }, ...rawModels]
+    : rawModels;
   const activeModelObj = models.find((m) => m.id === runtime?.model);
   const efforts = activeModelObj?.efforts || ['low', 'medium', 'high'];
+  const ctx = runtime?.context || {};
+  const ctxTokens = Number(ctx.tokens) || 0;
+  const ctxTone = ctxTokens >= 130_000 ? 'danger' : ctxTokens >= 80_000 ? 'warn' : '';
+  const ctxTitle = ctxTokens > 0
+    ? [
+        `当前单次上下文约 ${ctxTokens.toLocaleString()} tokens`,
+        ctx.modelCalls ? `上轮 ${ctx.modelCalls} 次模型调用累计输入 ${(ctx.lastTurnInputTokens || 0).toLocaleString()}` : '',
+        ctx.chatMessages ? `会话消息 ${ctx.chatMessages} 条` : '',
+        ctx.lastCompaction ? `上次压缩 ${fmtTokens(ctx.lastCompaction.before)} → ${fmtTokens(ctx.lastCompaction.after)}` : '',
+      ].filter(Boolean).join(' · ')
+    : '尚无上下文用量（对话一轮后更新）';
 
   return html`
     <div class="chat-wrap">
@@ -112,11 +136,17 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
           </select>
         </div>
         <div class="topbar-group">
+          ${runtime?.sessionId
+            ? html`<span class="pill mono" title="当前 ACP 会话 ID：${runtime.sessionId}">会话 ${runtime.sessionId.slice(0, 8)}</span>`
+            : null}
+          <span class="pill mono ${ctxTone}" title=${ctxTitle}>
+            上下文 ${fmtTokens(ctxTokens)}
+          </span>
           <button class="btn" disabled=${isBusy} onClick=${handleCompact} title="按生活回忆视角压缩上下文">
             压缩 /compact
           </button>
-          <button class="btn" disabled=${isBusy} onClick=${handleResetSession} title="开启全新会话">
-            新会话
+          <button class="btn" disabled=${isBusy} onClick=${handleResetSession} title="清空当前上下文并开启全新会话（历史记录仍保留在评估留底）">
+            ${resetting ? '正在开启…' : '新会话'}
           </button>
         </div>
       </div>
@@ -147,7 +177,7 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
                 </details>`
               : null}
             <div class="bubble">
-              ${t.assistantText || (t.errorText ? `（错误：${t.errorText}）` : '（空回复）')}
+              ${t.assistantText || (t.errorText ? `（错误：${t.errorText}）` : (t.trigger === 'compact' ? '（上下文压缩已完成）' : '（空回复）'))}
             </div>
             <div class="msg-meta">
               <span>${fmtTime(t.createdAt)}</span>

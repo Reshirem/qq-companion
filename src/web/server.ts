@@ -10,8 +10,21 @@ import {
   saveConfig,
   type CompanionConfig,
 } from '../config.ts';
+import type { AMemorixGateway } from '../memory/a-memorix.ts';
+import type { AMemorixServiceManager } from '../memory/service.ts';
+import type { QQChannel } from '../qq/channel.ts';
+import type { MarketStickerStore } from '../qq/market-stickers.ts';
+import type { QQMediaService } from '../qq/media-service.ts';
+import type { PeopleStore } from '../qq/people.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
+import type { AttentionScheduler } from '../scheduler/attention.ts';
+import type { DecisionGate } from '../scheduler/decision-gate.ts';
+import type { WebSearchService } from '../web-search/service.ts';
+import { handleMediaRoutes } from './media-routes.ts';
+import { handleMemoryRoutes } from './memory-routes.ts';
+import { handleQQRoutes, serializeSafeProviders } from './qq-routes.ts';
+import { handleWebSearchRoutes } from './web-search-routes.ts';
 
 export interface WebServerDeps {
   rootDir: string;
@@ -20,6 +33,15 @@ export interface WebServerDeps {
   consoleToken: string;
   runtime: GrokAcpRuntime;
   evalStore: EvalStore;
+  qqChannel?: QQChannel;
+  mediaService?: QQMediaService;
+  marketStickers?: MarketStickerStore;
+  peopleStore?: PeopleStore;
+  memoryGateway?: AMemorixGateway;
+  memoryService?: AMemorixServiceManager;
+  webSearch?: WebSearchService;
+  scheduler?: AttentionScheduler;
+  decisionGate?: DecisionGate;
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -116,6 +138,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
   for (const evName of ['status', 'turn_start', 'text_delta', 'thought_delta', 'tool_call', 'tool_update', 'turn_end']) {
     deps.runtime.on(evName, (payload: unknown) => broadcast(evName, payload));
   }
+  deps.qqChannel?.on('status', (payload: unknown) => broadcast('qq_status', payload));
+  deps.scheduler?.on('status', (payload: unknown) => broadcast('scheduler_status', payload));
 
   const keepalive = setInterval(() => {
     for (const res of sseClients) {
@@ -161,9 +185,12 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       return;
     }
     const headerToken = String(req.headers['x-console-token'] ?? '').trim();
-    const queryToken = (pathname === '/api/events' || pathname === '/api/eval/export.jsonl')
-      ? String(url.searchParams.get('token') ?? '').trim()
-      : '';
+    const queryToken =
+      pathname === '/api/events' ||
+      pathname === '/api/eval/export.jsonl' ||
+      pathname === '/api/market-stickers/preview'
+        ? String(url.searchParams.get('token') ?? '').trim()
+        : '';
     const supplied = headerToken || queryToken;
     if (!supplied || !safeTokenEquals(supplied, deps.consoleToken)) {
       sendJson(res, 401, { error: '未提供有效的 consoleToken' });
@@ -188,11 +215,23 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         const promptInfo = buildSystemPrompt(deps.rootDir, cfg);
         sendJson(res, 200, {
           runtime: deps.runtime.getStatus(),
+          activeTurn: deps.runtime.getActiveTurn?.() ?? null,
+          qq: deps.qqChannel?.getStatus() ?? null,
+          scheduler: deps.scheduler?.getStatus() ?? null,
+          decisionRoleProfile: deps.decisionGate?.getRoleProfileStatus() ?? null,
+          memory: deps.memoryGateway?.getStatus() ?? null,
+          memoryService: deps.memoryService ? await deps.memoryService.getStatus() : null,
+          webSearch: deps.webSearch?.getStatus() ?? null,
+          people: deps.peopleStore?.getStats() ?? null,
           config: {
             port: cfg.port,
             activeRole: cfg.activeRole,
             rolesDir: cfg.rolesDir,
             grok: cfg.grok,
+            qq: cfg.qq,
+            scheduler: cfg.scheduler,
+            decisionGate: cfg.decisionGate,
+            providers: serializeSafeProviders(cfg),
           },
           roles,
           promptMeta: {
@@ -247,6 +286,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           return;
         }
         const status = await deps.runtime.setModel(model, effort);
+        deps.scheduler?.clearBackoff();
         const nextCfg: CompanionConfig = {
           ...cfg,
           grok: { ...cfg.grok, model, reasoningEffort: effort },
@@ -273,9 +313,14 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           },
           { resetSession },
         );
+        deps.scheduler?.clearBackoff();
         deps.setConfig(nextCfg);
         saveConfig(deps.rootDir, nextCfg);
-        sendJson(res, 200, { ok: true, runtime: status });
+        sendJson(res, 200, {
+          ok: true,
+          runtime: status,
+          decisionRoleProfile: deps.decisionGate?.getRoleProfileStatus() ?? null,
+        });
         return;
       }
 
@@ -291,12 +336,14 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           },
           { resetSession: true },
         );
+        deps.scheduler?.clearBackoff();
         sendJson(res, 200, { ok: true, runtime: status });
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/eval/turns') {
         const result = deps.evalStore.listTurns({
+          sessionId: url.searchParams.get('sessionId') || undefined,
           model: url.searchParams.get('model') || undefined,
           effort: url.searchParams.get('effort') || undefined,
           trigger: url.searchParams.get('trigger') || undefined,
@@ -342,6 +389,62 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           'Cache-Control': 'no-store',
         });
         res.end(content);
+        return;
+      }
+
+      if (
+        await handleWebSearchRoutes(req, res, url, {
+          rootDir: deps.rootDir,
+          getConfig: deps.getConfig,
+          setConfig: deps.setConfig,
+          webSearch: deps.webSearch,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleMemoryRoutes(req, res, url, {
+          rootDir: deps.rootDir,
+          getConfig: deps.getConfig,
+          setConfig: deps.setConfig,
+          peopleStore: deps.peopleStore,
+          memoryGateway: deps.memoryGateway,
+          memoryService: deps.memoryService,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleMediaRoutes(req, res, url, {
+          getConfig: deps.getConfig,
+          mediaService: deps.mediaService,
+          marketStickers: deps.marketStickers,
+          getMediaRoot: () => deps.qqChannel?.getMediaHost().getNativeQQ()?.mediaRoot || '',
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleQQRoutes(req, res, url, {
+          rootDir: deps.rootDir,
+          getConfig: deps.getConfig,
+          setConfig: deps.setConfig,
+          qqChannel: deps.qqChannel,
+          scheduler: deps.scheduler,
+          decisionGate: deps.decisionGate,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
         return;
       }
 

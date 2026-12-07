@@ -1,0 +1,557 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, type CompanionConfig } from '../src/config.ts';
+import { QQChannel, type QQTransportLike } from '../src/qq/channel.ts';
+import { findQQMessageReference, parseQQMessageReference } from '../src/qq/message-reference.ts';
+import {
+  classifyIncomingWake,
+  compactModelData,
+  describeAge,
+  isPokeToSelf,
+  type QQSegment,
+  type RawQQMessage,
+} from '../src/qq/model-view.ts';
+import { openNativeReminders } from '../src/qq/native-reminders.ts';
+import { PeopleStore } from '../src/qq/people.ts';
+import { handleQQRoutes } from '../src/web/qq-routes.ts';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+class FakeTransport extends EventEmitter implements QQTransportLike {
+  account = '10001';
+  health = {
+    mode: 'native' as const,
+    connected: true,
+    readerReady: true,
+    accountOnline: true,
+    hint: '',
+    readerError: '',
+    eventError: '',
+    lastPacketAt: 0,
+  };
+  sent: Array<{ kind: string; peerId: string; segments: QQSegment[] }> = [];
+  pokes: Array<{ kind: string; peerId: string; targetUserId: string }> = [];
+  historyRows: RawQQMessage[] = [];
+
+  async connect(): Promise<void> {}
+  close(): void {}
+  async getGroupList() { return [{ group_id: '88888', group_name: '测试群' }]; }
+  async getFriendList() { return [{ user_id: '20002', nickname: '号主' }]; }
+  async getHistory(_params?: { count: number }) { return this.historyRows; }
+  async catchup() { return { events: [], next: null }; }
+  async sendMessage(params: { kind: 'group' | 'private'; peerId: string; segments: QQSegment[] }) {
+    this.sent.push(params);
+    return { message_id: String(90000 + this.sent.length) };
+  }
+  async sendPoke(params: { kind: 'group' | 'private'; peerId: string; targetUserId: string }) {
+    this.pokes.push(params);
+    return { ok: true };
+  }
+}
+
+test('message-reference strictly separates QQ message IDs and local seqs', () => {
+  const uuid = '11111111-2222-3333-4444-555555555555';
+  assert.deepEqual(parseQQMessageReference('id:-74123456789'), { kind: 'id', value: '-74123456789', bufferId: null });
+  assert.deepEqual(parseQQMessageReference(`seq:3@${uuid}`), { kind: 'seq', value: '3', bufferId: uuid });
+  assert.throws(() => parseQQMessageReference('seq:0'));
+  assert.throws(() => parseQQMessageReference(`id:123@${uuid}`));
+
+  const state = {
+    bufferId: uuid,
+    unread: [{ messageId: '-999', seq: 3 }],
+    readReferences: [{ messageId: '3', seq: 4 }],
+  };
+  assert.equal(findQQMessageReference(state, 'seq:3').message?.messageId, '-999');
+  assert.equal(findQQMessageReference(state, 'id:3').message?.seq, 4);
+  assert.throws(() => findQQMessageReference(state, '3'));
+  assert.throws(() => findQQMessageReference(state, 'seq:3@aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'));
+});
+
+test('openNativeReminders persists references, delivery stages, and acknowledgements without bodies', () => {
+  const store = openNativeReminders(':memory:');
+  assert.equal(store.load(), null);
+  store.replace('buf-1');
+  store.add('group:88888', { messageId: 'm1', seq: 1, reason: 'atMention', time: 1_700_000_000_000, userId: '20002' });
+  assert.equal(store.seen('group:88888', 'm1'), true);
+  assert.equal(store.seen('group:88888', 'm2'), false);
+
+  store.delivered('group:88888', 1, false);
+  const loaded1 = store.load();
+  assert.equal(loaded1?.bufferId, 'buf-1');
+  assert.equal(loaded1?.conversations['group:88888'].unread[0].stage, 1);
+
+  store.acknowledge('group:88888', { unreadCount: 0 }, [1]);
+  const loaded2 = store.load();
+  assert.equal(loaded2?.conversations['group:88888'].unread.length, 0);
+  store.close();
+});
+
+test('model-view formats relative ages, compacts model payloads, and classifies P1/poke triggers', () => {
+  const now = 1_750_000_000_000;
+  assert.equal(describeAge(now - 45_000, now), '45s');
+  assert.equal(describeAge(now - 5 * 60_000, now), '5m');
+  assert.equal(describeAge(now - 3 * 3600_000, now), '3h');
+
+  const compact = compactModelData(
+    { messages: [{ messageId: 'id:1', text: 'hi', time: now - 120_000, isSelf: false, isOwner: true }] },
+    now,
+  ) as { messages: Array<Record<string, unknown>> };
+  assert.equal(compact.messages[0].ago, '2m');
+  assert.equal('isSelf' in compact.messages[0], false);
+  assert.equal(compact.messages[0].isOwner, true);
+
+  assert.equal(classifyIncomingWake({ kind: 'private', selfId: '10001' }), 'private');
+  assert.equal(
+    classifyIncomingWake({ kind: 'group', selfId: '10001', message: [{ type: 'at', data: { qq: '10001' } }] }),
+    'atMention',
+  );
+  assert.equal(
+    classifyIncomingWake({ kind: 'group', selfId: '10001', replyTargetIsSelf: true }),
+    'reply',
+  );
+  assert.equal(
+    classifyIncomingWake({ kind: 'group', selfId: '10001', text: '呼叫小热狗', roleCardNames: ['小热狗'] }),
+    'roleCardName:小热狗',
+  );
+  assert.equal(
+    isPokeToSelf({ notice_type: 'notify', sub_type: 'poke', self_id: '10001', sender_id: '20002', target_id: '10001' }),
+    true,
+  );
+});
+
+test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, history ack, and poke', async () => {
+  const baseCfg = loadConfig(ROOT);
+  const cfg = {
+    ...baseCfg,
+    activeRole: '小热狗',
+    qq: {
+      ...baseCfg.qq,
+      enabled: true,
+      ownerQQ: '20002',
+      allow: { private: ['20002'], groups: ['88888'] },
+      sendDelayPerCharMs: 0,
+    },
+  };
+  const transport = new FakeTransport();
+  const channel = new QQChannel({
+    rootDir: ROOT,
+    getConfig: () => cfg,
+    getSecrets: () => ['top-secret-token-1234567890'],
+    transport,
+    openReminders: () => openNativeReminders(':memory:'),
+  });
+  await channel.start();
+  transport.emit('open');
+
+  const received: unknown[] = [];
+  channel.on('incoming', (ev) => received.push(ev));
+
+  // Unlisted group is ignored
+  transport.emit('group', {
+    self_id: '10001',
+    group_id: '99999',
+    user_id: '20002',
+    message_id: 'm0',
+    time: 1750000000,
+    message: [{ type: 'text', data: { text: 'should drop' } }],
+  });
+  assert.equal(received.length, 0);
+
+  // Allowed group message with @self
+  transport.emit('group', {
+    self_id: '10001',
+    group_id: '88888',
+    user_id: '20002',
+    message_id: '7001',
+    time: 1750000000,
+    message: [{ type: 'at', data: { qq: '10001' } }, { type: 'text', data: { text: '在吗' } }],
+  });
+  assert.equal(received.length, 1);
+
+  // Outbound guard rejects secrets and Markdown before touching transport
+  await assert.rejects(
+    () => channel.sendMessage({ key: 'group:88888', messages: '泄露 top-secret-token-1234567890' }),
+    /敏感凭据/,
+  );
+  await assert.rejects(
+    () => channel.sendMessage({ key: 'group:88888', messages: '带 **粗体** 不行' }),
+    /纯文本/,
+  );
+  assert.equal(transport.sent.length, 0);
+
+  // Valid multi-bubble plain text with seq:1 reply reference (autoAt enabled by default in group)
+  const sendRes = await channel.sendMessage({
+    key: 'group:88888',
+    messages: ['在的！', '啥事呀'],
+    replyToMessageId: 'seq:1',
+  });
+  assert.equal(sendRes.sent, 2);
+  assert.equal(transport.sent.length, 2);
+  assert.deepEqual(transport.sent[0].segments[0], { type: 'reply', data: { id: '7001', autoAt: true } });
+
+  // Group reply with autoAtReply=false omits autoAt; reply + explicit atUserIds only mentions explicit targets
+  await channel.sendMessage({ key: 'group:88888', messages: '仅引用', replyToMessageId: 'seq:1', autoAtReply: false });
+  assert.deepEqual(transport.sent[2].segments[0], { type: 'reply', data: { id: '7001' } });
+
+  const replyAtRes = await channel.sendMessage({
+    key: 'group:88888',
+    messages: '哥哥就这个',
+    replyToMessageId: 'seq:1',
+    atUserIds: ['20003', '10001'],
+  });
+  assert.deepEqual(replyAtRes.mentionedUserIds, ['20003']);
+  assert.deepEqual(transport.sent[3].segments, [
+    { type: 'reply', data: { id: '7001' } },
+    { type: 'at', data: { qq: '20003' } },
+    { type: 'text', data: { text: ' 哥哥就这个' } },
+  ]);
+
+  // Bare direct @ (optional text) & multi-@ with spaces
+  await channel.sendMessage({ key: 'group:88888', atUserIds: ['20002'] });
+  assert.deepEqual(transport.sent[4].segments, [
+    { type: 'at', data: { qq: '20002' } },
+    { type: 'text', data: { text: ' ' } },
+  ]);
+
+  await channel.sendMessage({ key: 'group:88888', atUserIds: ['20002', '20003'], messages: '走吗' });
+  assert.deepEqual(transport.sent[5].segments, [
+    { type: 'at', data: { qq: '20002' } },
+    { type: 'text', data: { text: ' ' } },
+    { type: 'at', data: { qq: '20003' } },
+    { type: 'text', data: { text: ' 走吗' } },
+  ]);
+
+  // Reject @all, >3 targets, and private chat @
+  await assert.rejects(() => channel.sendMessage({ key: 'group:88888', atUserIds: ['all'], messages: '通知' }), /全体/);
+  await assert.rejects(() => channel.sendMessage({ key: 'group:88888', atUserIds: ['20001', '20002', '20003', '20004'], messages: 'hi' }), /最多同时/);
+  await assert.rejects(() => channel.sendMessage({ key: 'private:20002', atUserIds: ['20002'], messages: 'hi' }), /私聊不支持/);
+
+  // History read clears unread reminders
+  transport.historyRows = [
+    { message_id: '7001', user_id: '20002', time: 1750000000, message: [{ type: 'text', data: { text: '在吗' } }] },
+  ];
+  const hist = await channel.getHistory({ key: 'group:88888', count: 10 });
+  assert.equal(hist.count, 1);
+  const convs = channel.listConversations({ onlyUnread: true }) as { total: number };
+  assert.equal(convs.total, 0);
+
+  // Poke validation & execution
+  await assert.rejects(() => channel.sendPoke({ key: 'group:88888' }), /targetUserId/);
+  await channel.sendPoke({ key: 'group:88888', targetUserId: '20002' });
+  assert.equal(transport.pokes.length, 1);
+  assert.equal(transport.pokes[0].targetUserId, '20002');
+
+  channel.stop();
+});
+
+test('qq stdio MCP server responds to initialize and exposes the 15 QQ, media, and people MCP tools', async () => {
+  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const rl = readline.createInterface({ input: child.stdout });
+  const replies: Array<Record<string, unknown>> = [];
+  rl.on('line', (line) => {
+    try { replies.push(JSON.parse(line) as Record<string, unknown>); } catch {}
+  });
+
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('MCP timeout')), 5000);
+    const check = setInterval(() => {
+      if (replies.length >= 2) {
+        clearInterval(check);
+        clearTimeout(timer);
+        resolve();
+      }
+    }, 30);
+  });
+
+  child.kill();
+  const init = replies.find((r) => r.id === 1)?.result as Record<string, unknown>;
+  assert.equal((init.serverInfo as Record<string, unknown>).name, 'qq');
+  const list = replies.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> };
+  assert.deepEqual(
+    list.tools.map((t) => t.name),
+    [
+      'qq_status',
+      'qq_list_conversations',
+      'qq_get_conversation_history',
+      'qq_send_message',
+      'qq_send_poke',
+      'qq_get_group_members',
+      'qq_get_message_images',
+      'qq_get_image_detail',
+      'qq_get_message_video',
+      'qq_get_forward_msg',
+      'qq_list_stickers',
+      'qq_get_sticker_image',
+      'qq_send_sticker',
+      'qq_get_person',
+      'qq_update_person',
+    ],
+  );
+});
+
+test('WebUI QQ config & provider routes persist settings, hot-toggle QQChannel, and never echo API keys', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-routes-'));
+  let cfg: CompanionConfig = loadConfig(tmpDir);
+  const transport = new FakeTransport();
+  let connectedCount = 0;
+  let closedCount = 0;
+  transport.connect = async () => { connectedCount += 1; };
+  transport.close = () => { closedCount += 1; };
+
+  const channel = new QQChannel({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getSecrets: () => [],
+    transport,
+    openReminders: () => openNativeReminders(':memory:'),
+  });
+
+  async function invoke(method: string, route: string, body: Record<string, unknown> = {}) {
+    let status = 0;
+    let data: Record<string, unknown> = {};
+    const handled = await handleQQRoutes(
+      { method } as IncomingMessage,
+      {} as ServerResponse,
+      new URL(`http://127.0.0.1:3200${route}`),
+      {
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        setConfig: (next) => { cfg = next; },
+        qqChannel: channel,
+        readJsonBody: async () => body,
+        sendJson: (_res, code, payload) => {
+          status = code;
+          data = payload as Record<string, unknown>;
+        },
+      },
+    );
+    return { handled, status, data };
+  }
+
+  // Save QQ config and hot-start QQChannel
+  const r1 = await invoke('POST', '/api/qq/config', {
+    enabled: true,
+    ownerQQ: '20002',
+    allow: { groups: '88888, 99999', private: '20002' },
+    attentionKeywords: '小狗, 出来玩',
+    reminders: { groupActivity: true },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(connectedCount, 1);
+  assert.deepEqual(cfg.qq.allow.groups, ['88888', '99999']);
+  assert.equal(cfg.qq.reminders.groupActivity, true);
+
+  // Hot-stop QQChannel when toggled off
+  const r2 = await invoke('POST', '/api/qq/config', { enabled: false });
+  assert.equal(r2.status, 200);
+  assert.equal(closedCount, 1);
+
+  // Upsert custom provider and ensure raw apiKey is saved to config.json but never returned in response
+  const secretKey = 'sk-secret-provider-key-99999999';
+  const r3 = await invoke('POST', '/api/providers', {
+    id: 'my-fast-llm',
+    name: 'My Fast LLM',
+    preset: 'custom',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: secretKey,
+  });
+  assert.equal(r3.status, 200);
+  assert.ok(!JSON.stringify(r3.data).includes(secretKey));
+  const saved = loadConfig(tmpDir);
+  assert.equal(saved.llmProviders.providers.find((p) => p.id === 'my-fast-llm')?.apiKey, secretKey);
+
+  // Delete provider cleanly
+  const r4 = await invoke('POST', '/api/providers/delete', { id: 'my-fast-llm' });
+  assert.equal(r4.status, 200);
+  assert.equal(cfg.llmProviders.providers.some((p) => p.id === 'my-fast-llm'), false);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('QQChannel.getHistory incrementally trims seen overlap & unchanged people profiles and resets on compaction/TTL', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-hist-opt-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
+    };
+    let clock = 1_750_000_000_000;
+    const requestedCounts: number[] = [];
+    const transport = new FakeTransport();
+    transport.getHistory = async (params?: { count: number }) => {
+      if (params) requestedCounts.push(params.count);
+      return transport.historyRows;
+    };
+    const peopleStore = new PeopleStore(path.join(tmpDir, 'qq-people.json'), { flushDelayMs: 0 });
+    peopleStore.upsertByAgent({ userId: '20002', name: '号主哥哥', relation: '主人', impression: '喜欢折腾' });
+
+    const channel = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport,
+      openReminders: () => openNativeReminders(':memory:'),
+      peopleStore,
+      now: () => clock,
+    });
+    await channel.start();
+    transport.emit('open');
+
+    // Initial read (DESC newest-first like NTQQ DB): default count = 12, full messages + full people profile
+    transport.historyRows = [
+      { message_id: 'm4', user_id: '20002', time: 1750000040, message: [{ type: 'text', data: { text: '第四条' } }] },
+      { message_id: 'm3', user_id: '20002', time: 1750000030, message: [{ type: 'text', data: { text: '第三条' } }] },
+      { message_id: 'm2', user_id: '20002', time: 1750000020, message: [{ type: 'text', data: { text: '第二条' } }] },
+      { message_id: 'm1', user_id: '20002', time: 1750000010, message: [{ type: 'text', data: { text: '第一条' } }] },
+    ];
+    const h1 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, unknown>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[0], 12);
+    assert.equal(h1.count, 4);
+    assert.equal(h1.omittedSeen, undefined);
+    assert.ok(h1.people?.['20002']);
+
+    // 1 minute later, 1 new message arrives; default count shrinks to 3, and explicit count=8 still trims to [m5, m4] + omits unchanged people
+    clock += 60_000;
+    transport.emit('group', {
+      self_id: '10001',
+      group_id: '88888',
+      user_id: '20002',
+      message_id: 'm5',
+      time: 1750000050,
+      message: [{ type: 'at', data: { qq: '10001' } }, { type: 'text', data: { text: '第五条' } }],
+    });
+    const list1 = channel.listConversations({ onlyUnread: true }) as { conversations: Array<{ suggestedReadCount: number }> };
+    assert.equal(list1.conversations[0].suggestedReadCount, 3);
+
+    transport.historyRows = [
+      { message_id: 'm5', user_id: '20002', time: 1750000050, message: [{ type: 'text', data: { text: '第五条' } }] },
+      ...transport.historyRows,
+    ];
+    const h2 = (await channel.getHistory({ key: 'group:88888', count: 8 })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, unknown>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(h2.count, 2);
+    assert.equal(h2.omittedSeen, 3);
+    assert.deepEqual(
+      h2.messages.map((m) => m.messageId),
+      ['id:m5', 'id:m4'],
+    );
+    assert.equal(h2.people, undefined);
+
+    // Updating person's profile immediately re-emits their updated people entry on next read
+    peopleStore.upsertByAgent({ userId: '20002', name: '号主哥哥', relation: '主人', impression: '刚换了中转' });
+    clock += 30_000;
+    transport.historyRows = [
+      { message_id: 'm6', user_id: '20002', time: 1750000060, message: [{ type: 'text', data: { text: '第六条' } }] },
+      ...transport.historyRows,
+    ];
+    const h3 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, { impression?: string }>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[2], 3);
+    assert.deepEqual(
+      h3.messages.map((m) => m.messageId),
+      ['id:m6', 'id:m5'],
+    );
+    assert.equal(h3.people?.['20002']?.impression, '刚换了中转');
+
+    // includeSeen=true returns full un-trimmed page & people
+    const h4 = (await channel.getHistory({ key: 'group:88888', count: 6, includeSeen: true })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, unknown>;
+    };
+    assert.equal(h4.count, 6);
+    assert.equal(h4.omittedSeen, undefined);
+    assert.ok(h4.people?.['20002']);
+
+    // Context reset (e.g. after /compact) invalidates dedup caches so next read returns fresh window + full people
+    channel.resetReadContextCache();
+    const h5 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, unknown>;
+    };
+    assert.equal(requestedCounts[4], 12);
+    assert.equal(h5.count, 6);
+    assert.equal(h5.omittedSeen, undefined);
+    assert.ok(h5.people?.['20002']);
+
+    // Advancing clock past 31 minutes expires both history & people caches naturally
+    clock += 31 * 60_000;
+    const h6 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      omittedSeen?: number;
+      people?: Record<string, unknown>;
+    };
+    assert.equal(requestedCounts[5], 12);
+    assert.equal(h6.count, 6);
+    assert.equal(h6.omittedSeen, undefined);
+    assert.ok(h6.people?.['20002']);
+
+    // Anchored read targeting the latest incoming message clears unreadCount cleanly (prevents stuck 500 unread)
+    transport.emit('group', {
+      self_id: '10001',
+      group_id: '88888',
+      user_id: '20002',
+      message_id: '70007',
+      time: 1750000070,
+      message: [{ type: 'text', data: { text: '第七条' } }],
+    });
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+    transport.historyRows = [
+      { message_id: '70007', user_id: '20002', time: 1750000070, message: [{ type: 'text', data: { text: '第七条' } }] },
+      { message_id: '70002', user_id: '20002', time: 1750000020, message: [{ type: 'text', data: { text: '第二条' } }] },
+      { message_id: '70001', user_id: '20002', time: 1750000010, message: [{ type: 'text', data: { text: '第一条' } }] },
+    ];
+    await channel.getHistory({ key: 'group:88888', messageId: 'id:70007', count: 8 });
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // Anchored read of an OLDER message must NOT clear newer unread messages
+    transport.emit('group', {
+      self_id: '10001',
+      group_id: '88888',
+      user_id: '20002',
+      message_id: '70008',
+      time: 1750000080,
+      message: [{ type: 'text', data: { text: '第八条' } }],
+    });
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+    transport.historyRows = [
+      { message_id: '70002', user_id: '20002', time: 1750000020, message: [{ type: 'text', data: { text: '第二条' } }] },
+      { message_id: '70001', user_id: '20002', time: 1750000010, message: [{ type: 'text', data: { text: '第一条' } }] },
+    ];
+    await channel.getHistory({ key: 'group:88888', messageId: 'id:70002', count: 2 });
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    channel.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

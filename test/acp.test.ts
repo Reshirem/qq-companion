@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { EvalStore } from '../src/runtime/eval-store.ts';
-import { extractAcpUsage, GrokAcpRuntime, parseAcpSessionUpdate } from '../src/runtime/grok-acp.ts';
+import {
+  buildGrokAgentArgs,
+  buildGrokChildEnv,
+  DISALLOWED_BUILTIN_TOOLS,
+  extractAcpUsage,
+  GrokAcpRuntime,
+  parseAcpSessionUpdate,
+  parseXaiContextUpdate,
+  syncSessionSummaryModel,
+} from '../src/runtime/grok-acp.ts';
+import { ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
 
 test('extractAcpUsage reads nested _meta.usage and handles missing fields', () => {
   const usage = extractAcpUsage({
@@ -53,6 +64,19 @@ test('parseAcpSessionUpdate maps text, thought, and tool updates cleanly', () =>
   assert.equal(tool.kind, 'tool_call');
   assert.equal(tool.tool?.name, 'qq_send_message');
   assert.equal(parseAcpSessionUpdate({ sessionUpdate: 'unknown' }).kind, 'other');
+
+  // _x.ai/session/update context tracking: compaction & per-call turn usage
+  assert.deepEqual(
+    parseXaiContextUpdate({ sessionUpdate: 'auto_compact_completed', tokens_before: 95061, tokens_after: 15213 }),
+    { kind: 'compaction', before: 95061, after: 15213 },
+  );
+  assert.deepEqual(
+    parseXaiContextUpdate({
+      sessionUpdate: 'turn_completed',
+      usage: { inputTokens: 102107, cachedReadTokens: 100480, modelCalls: 2 },
+    }),
+    { kind: 'turn_usage', inputTokens: 102107, cachedReadTokens: 100480, modelCalls: 2, singleCallTokens: 51054 },
+  );
 });
 
 test('GrokAcpRuntime lifecycle against a lightweight fake ACP child process', async () => {
@@ -64,7 +88,9 @@ test('GrokAcpRuntime lifecycle against a lightweight fake ACP child process', as
     fakeScript,
     `import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin });
-let currentModel = 'grok-4.7';
+let currentModel = (() => {
+  try { return JSON.parse(process.env.GROK_CONFIG || '{}')?.models?.default || 'grok-4.7'; } catch { return 'grok-4.7'; }
+})();
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
@@ -72,8 +98,10 @@ rl.on('line', (line) => {
     out({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, _meta: { modelState: { availableModels: [{ modelId: 'grok-4.7', name: 'Grok 4.7', _meta: { reasoningEfforts: [{ value: 'low' }, { value: 'high' }] } }] } } } });
   } else if (msg.method === 'authenticate') {
     out({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
-  } else if (msg.method === 'session/new') {
-    out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-fake-01' } });
+  } else if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId || 'sess-fake-01' } });
+  } else if (msg.method === 'session/set_config_option') {
+    out({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
   } else if (msg.method === 'session/set_model') {
     currentModel = msg.params.modelId;
     out({ jsonrpc: '2.0', id: msg.id, result: { _meta: { model: { Ok: currentModel } } } });
@@ -131,4 +159,88 @@ rl.on('line', (line) => {
 
   evalStore.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Plugin workspace guard blocks shell and external writes while allowing writes inside grok-workspace', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-guard-'));
+  try {
+    const { pluginDir, workspaceDir } = ensureGrokPluginBundle({ rootDir: tmpDir, readOnlyGuard: true });
+    const guardScript = path.join(pluginDir, 'hooks', 'read-only-guard.mjs');
+    const runGuard = (payload: Record<string, unknown>) => {
+      const res = spawnSync(process.execPath, [guardScript], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0);
+      return JSON.parse(res.stdout.trim()) as { decision?: string; reason?: string };
+    };
+
+    // Shell / monitor blocked
+    assert.equal(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).decision, 'deny');
+    assert.equal(runGuard({ toolName: 'monitor', toolInput: { command: 'tail -f x' } }).decision, 'deny');
+
+    // Writes inside isolated workspace allowed (relative and absolute)
+    assert.deepEqual(runGuard({ toolName: 'write', toolInput: { file_path: 'notes/diary.md', content: 'hi' } }), {});
+    assert.deepEqual(
+      runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(workspaceDir, 'draft.txt') } }),
+      {},
+    );
+
+    // Writes escaping workspace or missing path blocked
+    assert.equal(runGuard({ toolName: 'write', toolInput: { file_path: '../companion.sqlite' } }).decision, 'deny');
+    assert.equal(
+      runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(tmpDir, 'config.json') } }).decision,
+      'deny',
+    );
+    assert.equal(runGuard({ toolName: 'apply_patch', toolInput: {} }).decision, 'deny');
+
+    // Image generation remains allowed
+    assert.deepEqual(runGuard({ toolName: 'image_gen', toolInput: { prompt: 'cute puppy' } }), {});
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildGrokChildEnv disables subscription-bound tools, injects models.default, and syncSessionSummaryModel updates summary.json', () => {
+  const env = buildGrokChildEnv({}, 'grok-4.7-relay');
+  assert.equal(env.GROK_MEMORY, '0');
+  assert.equal(env.GROK_BACKEND_SEARCH, '0');
+  assert.equal(env.GROK_WEB_FETCH, '0');
+  assert.equal(env.GROK_IMAGE_EDIT, '0');
+  assert.equal(env.GROK_WORKFLOWS, '0');
+  assert.equal(env.GROK_TURN_SUMMARY, '0');
+  assert.equal(env.GROK_SUBAGENTS, undefined);
+  const args = buildGrokAgentArgs({ pluginDir: 'C:\\tmp\\plugin', model: 'grok-4.7-relay', reasoningEffort: 'medium' });
+  assert.ok(args.includes('--disable-web-search'));
+  const disIdx = args.indexOf('--disallowed-tools');
+  assert.ok(disIdx >= 0 && args[disIdx + 1] === DISALLOWED_BUILTIN_TOOLS);
+  const overlay = JSON.parse(String(env.GROK_CONFIG)) as {
+    features: Record<string, unknown>;
+    models?: Record<string, unknown>;
+  };
+  assert.equal(overlay.features.image_gen, false);
+  assert.equal(overlay.features.video_gen, false);
+  assert.equal(overlay.features.backend_tools, false);
+  assert.equal(overlay.features.web_fetch, false);
+  assert.equal(overlay.features.feedback, false);
+  assert.equal(overlay.features.send_feedback_tool, false);
+  assert.equal(overlay.features.ask_user_question, false);
+  assert.equal(overlay.features.codebase_indexing, false);
+  assert.equal(overlay.models?.default, 'grok-4.7-relay');
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-grok-home-'));
+  try {
+    const cwd = 'C:\\demo\\ws';
+    const sid = 'sess-123';
+    assert.equal(syncSessionSummaryModel(cwd, sid, 'grok-4.7-relay', tmpHome), false);
+    const sumPath = path.join(tmpHome, 'sessions', encodeURIComponent(cwd), sid, 'summary.json');
+    fs.mkdirSync(path.dirname(sumPath), { recursive: true });
+    fs.writeFileSync(sumPath, JSON.stringify({ current_model_id: 'grok-4.7', reasoning_effort: 'medium' }), 'utf8');
+    assert.equal(syncSessionSummaryModel(cwd, sid, 'grok-4.7-relay', tmpHome), true);
+    assert.equal(syncSessionSummaryModel(cwd, sid, 'grok-4.7-relay', tmpHome), false);
+    const updated = JSON.parse(fs.readFileSync(sumPath, 'utf8')) as { current_model_id: string };
+    assert.equal(updated.current_model_id, 'grok-4.7-relay');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

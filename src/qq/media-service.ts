@@ -1,0 +1,503 @@
+import fs from 'node:fs';
+import { prepareImageDetail, type NormalizedCropRect } from '../media/detail.ts';
+import { mimeForFormat, normalizeImageForModel, sniffImage } from '../media/normalize.ts';
+import { extractVideoStoryboard } from '../media/video.ts';
+import type { DecisionGateImage } from '../scheduler/decision-gate.ts';
+import type { QQChannel } from './channel.ts';
+import { formatForwardResponse, segmentToMediaDescriptor, type MediaDescriptor } from './forward.ts';
+import type { MarketStickerStore } from './market-stickers.ts';
+import { createMediaReferences, type MediaReferenceStore } from './media-refs.ts';
+import { parseQQKey } from './message-reference.ts';
+import type { QQSegment, RawQQMessage } from './model-view.ts';
+import { NativeMediaBridge } from './native-media.ts';
+import type { PeopleStore } from './people.ts';
+
+export interface ReturnedMediaImage {
+  index: number;
+  kind: MediaDescriptor['kind'];
+  imageRef?: string;
+  videoRef?: string;
+  representation?: string;
+  width?: number | null;
+  height?: number | null;
+  originalWidth?: number | null;
+  originalHeight?: number | null;
+  originalAvailable?: boolean;
+  canFetchOriginal?: boolean;
+  mimeType?: string;
+  data?: string;
+  text?: string;
+  duration?: number;
+  sizeBytes?: number;
+  frameCount?: number;
+  sheetCount?: number;
+  frameTimestamps?: number[] | null;
+  fallbackCover?: boolean;
+  sheets?: Array<{ data: string; mimeType: string; text: string }>;
+}
+
+const MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_MESSAGE_IMAGES = 5;
+
+export class QQMediaService {
+  private readonly channel: QQChannel;
+  private readonly marketStickers: MarketStickerStore;
+  private readonly peopleStore?: PeopleStore;
+  private readonly nativeMedia: NativeMediaBridge;
+  private readonly imageRefs: MediaReferenceStore;
+  private readonly videoRefs: MediaReferenceStore;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(opts: { channel: QQChannel; marketStickers: MarketStickerStore; peopleStore?: PeopleStore; fetchImpl?: typeof fetch }) {
+    this.channel = opts.channel;
+    this.marketStickers = opts.marketStickers;
+    this.peopleStore = opts.peopleStore;
+    this.nativeMedia = new NativeMediaBridge(() => this.channel.getMediaHost().getNativeQQ());
+    this.imageRefs = createMediaReferences({ prefix: 'qqimg:' });
+    this.videoRefs = createMediaReferences({ prefix: 'qqvid:', allowKinds: ['video'] });
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  private async fetchRemoteBytes(rawUrl: string): Promise<Buffer> {
+    const u = new URL(rawUrl);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) {
+      throw new Error('不支持的图片链接协议');
+    }
+    const res = await this.fetchImpl(u.toString(), { redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`下载图片失败（HTTP ${res.status}）`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > MAX_REMOTE_IMAGE_BYTES) throw new Error('远程图片为空或超过 8MB 上限');
+    return buf;
+  }
+
+  private async loadRawMessage(key: string, messageId: string | number): Promise<{ raw: RawQQMessage; realId: string }> {
+    const host = this.channel.getMediaHost();
+    const transport = host.getTransport();
+    if (!transport) throw new Error('QQ 通道未启动');
+    const { kind, peerId } = parseQQKey(key);
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const realId = host.resolveRef(key, messageId);
+    if (!realId) throw new Error('请提供有效的消息定位（id: 或 seq:）');
+    const rows = await transport.getHistory({ kind, peerId, count: 1, anchorId: realId, reverseOrder: true });
+    const matched = rows.find((r) => String(r.message_id) === realId) ?? rows[0];
+    if (!matched) throw new Error(`找不到消息 ${messageId}`);
+    return { raw: matched, realId };
+  }
+
+  private async resolveImagePreview(
+    key: string,
+    media: MediaDescriptor,
+    context: { messageId?: string; forward?: boolean; forwardId?: string },
+    index: number,
+    existingImageRef?: string,
+  ): Promise<ReturnedMediaImage> {
+    const host = this.channel.getMediaHost();
+    const account = host.getAccount();
+    const imageRef = existingImageRef ?? (this.imageRefs.remember({ account, key, media, context, index }) ?? undefined);
+
+    if (media.kind === 'face') {
+      return { index, kind: 'face', text: `QQ 系统表情 #${media.faceId ?? ''}` };
+    }
+
+    if (media.kind === 'video') {
+      const videoRef = this.videoRefs.remember({ account, key, media, context, index }) ?? undefined;
+      const vid = await this.renderVideoItem(key, media, { messageId: context.messageId, forwardId: context.forwardId }, index, videoRef);
+      return vid;
+    }
+
+    try {
+      let buf: Buffer;
+      let meta: Record<string, unknown> = {};
+      if (media.kind === 'cardCover' && media.url) {
+        buf = await this.fetchRemoteBytes(media.url);
+        meta = { representation: 'preview', originalAvailable: false, canFetchOriginal: false };
+      } else {
+        const nativeRes = await this.nativeMedia.getImage({
+          file: media.file,
+          emojiId: media.emojiId,
+          emojiPackageId: media.emojiPackageId,
+          key,
+          messageId: media.nativeMessageId || context.messageId,
+          forwardId: media.nativeForwardId || context.forwardId,
+          quality: 'preview',
+        });
+        if (nativeRes.file) {
+          buf = fs.readFileSync(nativeRes.file);
+        } else if (nativeRes.url) {
+          buf = await this.fetchRemoteBytes(nativeRes.url);
+        } else {
+          return { index, kind: media.kind, imageRef, text: '未获取到本地缓存图片' };
+        }
+        meta = {
+          representation: nativeRes.representation ?? 'preview',
+          originalWidth: nativeRes.originalWidth,
+          originalHeight: nativeRes.originalHeight,
+          originalAvailable: nativeRes.originalAvailable,
+          canFetchOriginal: nativeRes.canFetchOriginal,
+        };
+      }
+
+      const previewOpts =
+        media.kind === 'sticker'
+          ? { maxLongEdge: 512, maxModelBytes: 256 * 1024, gifFrames: 4, gifTile: 200 }
+          : { maxLongEdge: 896, maxModelBytes: 512 * 1024, gifFrames: 4, gifTile: 200 };
+      const norm = await normalizeImageForModel(buf, '', previewOpts);
+      if (!norm.ok || !norm.buffer) {
+        return { index, kind: media.kind, imageRef, text: norm.error || '图片处理失败' };
+      }
+      const sniffed = sniffImage(norm.buffer);
+      return {
+        index,
+        kind: media.kind,
+        imageRef,
+        ...(meta as Partial<ReturnedMediaImage>),
+        width: sniffed?.width ?? null,
+        height: sniffed?.height ?? null,
+        mimeType: norm.mimeType || (sniffed ? mimeForFormat(sniffed.format) : 'image/jpeg'),
+        data: norm.buffer.toString('base64'),
+        text: [media.summary, norm.note].filter(Boolean).join('；'),
+      };
+    } catch (err) {
+      return { index, kind: media.kind, imageRef, text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async renderVideoItem(
+    key: string,
+    media: MediaDescriptor,
+    locator: { messageId?: string; forwardId?: string },
+    index: number,
+    videoRef?: string,
+    opts: { startSec?: number; endSec?: number; frames?: number } = {},
+  ): Promise<ReturnedMediaImage> {
+    if (!media.file) return { index, kind: 'video', videoRef, text: '视频缺少 MD5 标识' };
+    try {
+      const res = await this.nativeMedia.getVideo({
+        file: media.file,
+        key,
+        messageId: media.nativeMessageId || locator.messageId,
+        forwardId: media.nativeForwardId || locator.forwardId,
+      });
+      if (res.file) {
+        const sb = await extractVideoStoryboard(res.file, {
+          durationSec: res.duration ?? media.duration,
+          width: res.width ?? media.width,
+          height: res.height ?? media.height,
+          startSec: opts.startSec,
+          endSec: opts.endSec,
+          frames: opts.frames,
+        });
+        if (sb.ok && sb.sheets?.length) {
+          return {
+            index,
+            kind: 'video',
+            videoRef,
+            duration: sb.durationSec ?? res.duration ?? media.duration,
+            sizeBytes: sb.sizeBytes ?? res.sizeBytes ?? media.size,
+            width: sb.width,
+            height: sb.height,
+            originalWidth: res.width ?? media.width ?? null,
+            originalHeight: res.height ?? media.height ?? null,
+            frameCount: sb.frameCount,
+            sheetCount: sb.sheetCount,
+            frameTimestamps: sb.timestamps,
+            mimeType: sb.mimeType,
+            data: sb.buffer?.toString('base64'),
+            text: sb.note,
+            sheets: sb.sheets.map((s) => ({ data: s.buffer.toString('base64'), mimeType: s.mimeType, text: s.note })),
+          };
+        }
+        return { index, kind: 'video', videoRef, text: sb.error || '视频抽帧失败' };
+      }
+      if (res.cover && fs.existsSync(res.cover)) {
+        const coverBuf = fs.readFileSync(res.cover);
+        const norm = await normalizeImageForModel(coverBuf, '', {});
+        if (norm.ok && norm.buffer) {
+          return {
+            index,
+            kind: 'video',
+            videoRef,
+            duration: res.duration ?? media.duration,
+            sizeBytes: res.sizeBytes ?? media.size ?? undefined,
+            fallbackCover: true,
+            mimeType: norm.mimeType || 'image/jpeg',
+            data: norm.buffer.toString('base64'),
+            text: res.oversized ? '视频体积超出上限，仅返回视频封面图' : '视频下载超时，仅返回视频封面图',
+          };
+        }
+      }
+      return { index, kind: 'video', videoRef, text: res.oversized ? '视频超出读取上限且无封面' : '未能下载该视频' };
+    } catch (err) {
+      return { index, kind: 'video', videoRef, text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async getMessageImages(params: { key: string; messageId: string | number }): Promise<{ key: string; messageId: string; images: ReturnedMediaImage[]; note?: string }> {
+    const { key } = parseQQKey(params.key);
+    const { raw, realId } = await this.loadRawMessage(key, params.messageId);
+    const descriptors: MediaDescriptor[] = [];
+    for (const seg of raw.message ?? []) {
+      const m = segmentToMediaDescriptor(seg);
+      if (m) descriptors.push(m);
+      if (descriptors.length >= MAX_MESSAGE_IMAGES) break;
+    }
+    if (!descriptors.length) return { key, messageId: `id:${realId}`, images: [], note: '该消息不包含图片、表情、卡片封面或视频' };
+    const images: ReturnedMediaImage[] = [];
+    for (let i = 0; i < descriptors.length; i++) {
+      images.push(await this.resolveImagePreview(key, descriptors[i], { messageId: realId }, i + 1));
+    }
+    return { key, messageId: `id:${realId}`, images };
+  }
+
+  async getImageDetail(params: {
+    key: string;
+    imageRef: string;
+    quality?: 'preview' | 'original';
+    crop?: NormalizedCropRect;
+  }): Promise<{ key: string; images: ReturnedMediaImage[] }> {
+    const host = this.channel.getMediaHost();
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const entry = this.imageRefs.resolve(params.imageRef, { account: host.getAccount(), key });
+    if (!entry) throw new Error('imageRef 无效、已过期或不属于当前 QQ 会话');
+    const quality = params.quality ?? 'original';
+    if (params.crop && quality !== 'original') throw new Error('crop 仅支持 quality=original');
+
+    if (quality === 'preview') {
+      const img = await this.resolveImagePreview(key, entry.media, entry.context, entry.index);
+      return { key, images: [img] };
+    }
+
+    let rawBuf: Buffer;
+    if (entry.media.kind === 'cardCover' && entry.media.url) {
+      rawBuf = await this.fetchRemoteBytes(entry.media.url);
+    } else {
+      const nativeRes = await this.nativeMedia.getImage({
+        file: entry.media.file,
+        emojiId: entry.media.emojiId,
+        emojiPackageId: entry.media.emojiPackageId,
+        key,
+        messageId: entry.media.nativeMessageId || entry.context.messageId,
+        forwardId: entry.media.nativeForwardId || entry.context.forwardId,
+        quality: 'original',
+      });
+      if (!nativeRes.file) throw new Error('未能取得经过校验的原图');
+      rawBuf = fs.readFileSync(nativeRes.file);
+    }
+
+    const detail = await prepareImageDetail(rawBuf, { crop: params.crop });
+    if (!detail.ok || !detail.buffer || !detail.mimeType) throw new Error(detail.error || '原图处理失败');
+    return {
+      key,
+      images: [{
+        index: entry.index,
+        kind: entry.media.kind,
+        imageRef: params.imageRef,
+        representation: detail.representation,
+        width: detail.width,
+        height: detail.height,
+        originalWidth: detail.originalWidth,
+        originalHeight: detail.originalHeight,
+        originalAvailable: true,
+        canFetchOriginal: true,
+        mimeType: detail.mimeType,
+        data: detail.buffer.toString('base64'),
+        text: detail.note,
+      }],
+    };
+  }
+
+  async getMessageVideo(params: {
+    key: string;
+    messageId?: string | number;
+    videoRef?: string;
+    startSec?: number;
+    endSec?: number;
+    frames?: number;
+  }): Promise<{ key: string; video: ReturnedMediaImage }> {
+    const host = this.channel.getMediaHost();
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+
+    let media: MediaDescriptor | undefined;
+    let locator: { messageId?: string; forwardId?: string } = {};
+    let ref = params.videoRef;
+
+    if (params.videoRef) {
+      const entry = this.videoRefs.resolve(params.videoRef, { account: host.getAccount(), key });
+      if (!entry) throw new Error('videoRef 无效、已过期或不属于当前 QQ 会话');
+      media = entry.media;
+      locator = { messageId: entry.context.messageId, forwardId: entry.context.forwardId };
+    } else if (params.messageId !== undefined) {
+      const { raw, realId } = await this.loadRawMessage(key, params.messageId);
+      media = (raw.message ?? []).map(segmentToMediaDescriptor).find((m) => m?.kind === 'video') ?? undefined;
+      if (!media) throw new Error(`消息 ${params.messageId} 不包含视频`);
+      locator = { messageId: realId };
+      ref = this.videoRefs.remember({ account: host.getAccount(), key, media, context: { messageId: realId }, index: 1 }) ?? undefined;
+    } else {
+      throw new Error('messageId 和 videoRef 至少需要提供一个');
+    }
+
+    const video = await this.renderVideoItem(key, media, locator, 1, ref, {
+      startSec: params.startSec,
+      endSec: params.endSec,
+      frames: params.frames,
+    });
+    return { key, video };
+  }
+
+  async getForwardMessage(params: { key: string; id: string }): Promise<{
+    key: string;
+    id: string;
+    total: number;
+    truncated: boolean;
+    messages: ReturnType<typeof formatForwardResponse>['messages'];
+    inlineImages: ReturnedMediaImage[];
+  }> {
+    const host = this.channel.getMediaHost();
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const raw = await this.nativeMedia.getForwardMessage(key, params.id);
+    const formatted = formatForwardResponse(raw);
+    const account = host.getAccount();
+
+    const previewTargets: Array<{ media: MediaDescriptor; index: number }> = [];
+    for (const msg of formatted.messages) {
+      for (let i = 0; i < msg.media.length; i++) {
+        const m = msg.media[i];
+        const ctx = { messageId: m.nativeMessageId || msg.messageId || undefined, forward: true, forwardId: m.nativeForwardId || params.id };
+        if (m.kind === 'video') {
+          m.videoRef = this.videoRefs.remember({ account, key, media: m, context: ctx, index: i + 1 }) ?? undefined;
+        } else if (m.kind !== 'face') {
+          m.imageRef = this.imageRefs.remember({ account, key, media: m, context: ctx, index: i + 1 }) ?? undefined;
+          if (previewTargets.length < MAX_MESSAGE_IMAGES) previewTargets.push({ media: m, index: previewTargets.length + 1 });
+        }
+      }
+    }
+
+    const inlineImages: ReturnedMediaImage[] = [];
+    for (const t of previewTargets) {
+      inlineImages.push(
+        await this.resolveImagePreview(
+          key,
+          t.media,
+          { messageId: t.media.nativeMessageId, forward: true, forwardId: t.media.nativeForwardId || params.id },
+          t.index,
+          t.media.imageRef,
+        ),
+      );
+    }
+    return { key, id: params.id, ...formatted, inlineImages };
+  }
+
+  async getGroupMembers(params: { key: string; limit?: number }): Promise<Record<string, unknown>> {
+    const host = this.channel.getMediaHost();
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (kind !== 'group') throw new Error('仅群聊支持查询群成员');
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const transport = host.getTransport();
+    if (!transport?.getGroupMemberList) throw new Error('当前 QQ 通道不支持获取群成员');
+    const limit = Math.min(100, Math.max(1, Number(params.limit) || 50));
+    const list = await transport.getGroupMemberList(peerId);
+    this.peopleStore?.observeGroupMembers(key, list, host.getAccount());
+    return {
+      key,
+      total: list.length,
+      members: list.slice(0, limit).map((m) => ({
+        userId: String(m.user_id),
+        nickname: m.nickname || '',
+        ...(m.card ? { card: m.card } : {}),
+        ...(m.role ? { role: m.role } : {}),
+      })),
+    };
+  }
+
+  async getStickerImage(params: { stickerId: string }): Promise<{ sticker: ReturnType<MarketStickerStore['findSticker']>; data: string; mimeType: string; note: string }> {
+    const { item, buffer, mimeType } = this.marketStickers.readStickerBytes(params.stickerId);
+    const norm = await normalizeImageForModel(buffer, mimeType, {});
+    if (!norm.ok || !norm.buffer) throw new Error(norm.error || '商城表情图像处理失败');
+    return {
+      sticker: item,
+      data: norm.buffer.toString('base64'),
+      mimeType: norm.mimeType || mimeType,
+      note: norm.note || '',
+    };
+  }
+
+  async sendMarketSticker(params: {
+    key: string;
+    stickerId: string;
+    replyToMessageId?: string | number;
+  }): Promise<Record<string, unknown>> {
+    const host = this.channel.getMediaHost();
+    const transport = host.getTransport();
+    if (!transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+
+    const { item, buffer } = this.marketStickers.readStickerBytes(params.stickerId);
+    const prefixSegs: QQSegment[] = [];
+    const replyId = host.resolveRef(key, params.replyToMessageId);
+    if (replyId) prefixSegs.push({ type: 'reply', data: { id: replyId } });
+
+    // Try native QQ marketFace first; fallback seamlessly to cached image bytes if local pack resource missing.
+    let format = 'marketFace';
+    let receipt = await transport.sendMessage({
+      kind,
+      peerId,
+      segments: [
+        ...prefixSegs,
+        { type: 'mface', data: { emoji_package_id: item.packId, emoji_id: item.faceId, summary: item.name || item.desc } },
+      ],
+    });
+    if (receipt?.marketResourceMissing) {
+      format = 'imageFallback';
+      receipt = await transport.sendMessage({
+        kind,
+        peerId,
+        segments: [
+          ...prefixSegs,
+          { type: 'image', data: { file: `base64://${buffer.toString('base64')}`, summary: `[${item.name || '表情'}]` } },
+        ],
+      });
+    }
+    host.recordAiReply(key);
+    return { ok: true, key, stickerId: item.id, format, ...(receipt?.message_id ? { messageId: String(receipt.message_id) } : {}) };
+  }
+
+  /** Fetch up to 2 small thumbnails for multimodal DecisionGate without ever downloading videos or stalling the gate. */
+  async fetchGateImages(key: string, messageIds: readonly string[], maxImages = 2, budgetMs = 3_500): Promise<DecisionGateImage[]> {
+    const out: DecisionGateImage[] = [];
+    const deadline = Date.now() + Math.max(500, budgetMs);
+    const { key: normalizedKey } = parseQQKey(key);
+    for (const rawId of [...messageIds].reverse()) {
+      if (out.length >= maxImages || Date.now() >= deadline) break;
+      const cleanId = rawId.replace(/^id:/, '');
+      if (!cleanId) continue;
+      try {
+        const { raw, realId } = await this.loadRawMessage(normalizedKey, `id:${cleanId}`);
+        const visuals = (raw.message ?? [])
+          .map(segmentToMediaDescriptor)
+          .filter((m): m is MediaDescriptor => Boolean(m && (m.kind === 'image' || m.kind === 'sticker')));
+        for (let i = 0; i < visuals.length && out.length < maxImages; i++) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 150) break;
+          const img = await Promise.race([
+            this.resolveImagePreview(normalizedKey, visuals[i], { messageId: realId }, i + 1),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), remaining).unref()),
+          ]);
+          if (!img?.data || !img.mimeType) continue;
+          const norm = await normalizeImageForModel(Buffer.from(img.data, 'base64'), img.mimeType, {
+            maxLongEdge: 512,
+            maxModelBytes: 256 * 1024,
+            timeoutMs: Math.min(3_000, Math.max(500, deadline - Date.now())),
+          });
+          if (norm.ok && norm.buffer) {
+            out.push({ mimeType: norm.mimeType || img.mimeType, base64: norm.buffer.toString('base64') });
+          }
+        }
+      } catch {}
+    }
+    return out;
+  }
+}

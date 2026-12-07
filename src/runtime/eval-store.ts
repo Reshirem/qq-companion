@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redactText } from './outbound-guard.ts';
 
-export type EvalTrigger = 'webui' | 'compact' | 'qq-p1' | 'qq-p2' | 'idle' | 'smoke';
+export type EvalTrigger = 'webui' | 'compact' | 'qq-p1' | 'qq-p2' | 'qq-p3' | 'decision-gate' | 'idle' | 'smoke';
 export type ReviewTag = '' | 'ok' | 'refusal' | 'ooc' | 'typo' | 'drift';
 export type EvalFlag =
   | 'empty_reply'
@@ -71,6 +71,7 @@ export interface EvalTurnRow {
 }
 
 export interface EvalListFilter {
+  sessionId?: string;
   model?: string;
   effort?: string;
   trigger?: string;
@@ -111,19 +112,29 @@ export function detectTurnFlags(input: Pick<
   const stop = String(input.stopReason ?? '').toLowerCase();
   const text = String(input.assistantText ?? '').trim();
 
+  const isNormalGateStop =
+    stop === 'gate_suppressed' ||
+    stop === 'gate_deferred' ||
+    stop === 'gate_wake' ||
+    stop === 'gate_shadow_ignore' ||
+    stop === 'gate_fail_open';
+
   if (stop.includes('cancel') || stop === 'interrupted') {
     flags.push('canceled');
-  } else if (input.errorText.trim() || (stop && stop !== 'end_turn' && stop !== 'stop_sequence' && stop !== 'max_tokens')) {
+  } else if (
+    input.errorText.trim() ||
+    (stop && stop !== 'end_turn' && stop !== 'stop_sequence' && stop !== 'max_tokens' && !isNormalGateStop)
+  ) {
     flags.push('error_stop');
   }
 
-  if (input.trigger !== 'compact' && !text && !flags.includes('canceled')) {
+  if (input.trigger !== 'compact' && input.trigger !== 'decision-gate' && !text && !flags.includes('canceled')) {
     flags.push('empty_reply');
   }
   if (input.toolCalls.some((t) => Boolean(t.error) || t.status === 'failed' || t.status === 'error')) {
     flags.push('tool_failed');
   }
-  if (input.durationMs >= 45_000) {
+  if (input.trigger !== 'compact' && input.durationMs >= 45_000) {
     flags.push('high_latency');
   }
   if (text && REFUSAL_PATTERNS.some((re) => re.test(text))) {
@@ -284,6 +295,10 @@ export class EvalStore {
     const where: string[] = [];
     const params: Array<string | number> = [];
 
+    if (filter.sessionId) {
+      where.push('session_id = ?');
+      params.push(filter.sessionId);
+    }
     if (filter.model) {
       where.push('model = ?');
       params.push(filter.model);

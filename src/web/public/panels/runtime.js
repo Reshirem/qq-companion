@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch } from '../api.js';
+import { apiFetch, formatRoleProfileNotice } from '../api.js';
 
 const html = htm.bind(h);
 
@@ -11,6 +11,8 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
   const [busy, setBusy] = useState(false);
 
   const rt = statusData?.runtime;
+  const rp = statusData?.decisionRoleProfile;
+  const rpNotice = formatRoleProfileNotice(rp);
   const roles = statusData?.roles || [];
   const meta = statusData?.promptMeta || { coreBytes: 0, roleBytes: 0, coreOverBudget: false };
   const budgetPct = Math.min(100, Math.round((meta.coreBytes / 5120) * 100));
@@ -53,6 +55,19 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
     }
   }
 
+  async function distillRoleProfile() {
+    setBusy(true);
+    try {
+      const res = await apiFetch('/api/scheduler/gate/distill', { method: 'POST', body: {} });
+      await onRefresh();
+      if (!res?.ok && res?.message) onError(`唤醒画像提炼失败：${res.message}`);
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return html`
     <div class="runtime-wrap">
       <div class="runtime-grid">
@@ -66,6 +81,13 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
           </div>
           <div class="msg-meta mono">Session：${rt?.sessionId || '（未创建）'}</div>
           <div class="msg-meta mono">模型：${rt?.model || '-'} · 思考：${rt?.reasoningEffort || '-'}</div>
+          <div class="msg-meta mono">
+            当前上下文：${rt?.context?.tokens > 0 ? `${(rt.context.tokens / 1000).toFixed(1)}k tokens` : '尚无统计'}
+            ${rt?.context?.chatMessages ? `（${rt.context.chatMessages} 条消息）` : ''}
+            ${rt?.context?.lastCompaction
+              ? ` · 上次压缩 ${(rt.context.lastCompaction.before / 1000).toFixed(1)}k → ${(rt.context.lastCompaction.after / 1000).toFixed(1)}k`
+              : ''}
+          </div>
           ${rt?.lastError ? html`<div class="error-banner">${rt.lastError}</div>` : null}
           <div class="topbar-group">
             <button class="btn" disabled=${busy || rt?.state === 'busy'} onClick=${resetSession}>
@@ -84,6 +106,12 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
           </div>
           <div class="bar"><span class=${meta.coreOverBudget ? 'over' : ''} style="width:${budgetPct}%"></span></div>
           <div class="msg-meta">当前角色卡：${rt?.roleName || '无'}（${meta.roleBytes} B）</div>
+          ${rpNotice ? html`
+            <div class="warn-banner" style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>${rpNotice}</span>
+              <button class="btn sm primary" disabled=${busy} onClick=${distillRoleProfile}>手动提炼画像</button>
+            </div>
+          ` : null}
         </div>
 
         <div class="card" style="grid-column: 1 / -1">
