@@ -3,7 +3,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redactText } from './outbound-guard.ts';
 
-export type EvalTrigger = 'webui' | 'compact' | 'qq-p1' | 'qq-p2' | 'qq-p3' | 'decision-gate' | 'idle' | 'smoke';
+export type EvalTrigger =
+  | 'webui'
+  | 'compact'
+  | 'qq-p1'
+  | 'qq-p2'
+  | 'qq-p3'
+  | 'decision-gate'
+  | 'solo-life'
+  | 'self-intent'
+  | 'self-thought'
+  | 'dev-done'
+  | 'idle'
+  | 'smoke';
 export type ReviewTag = '' | 'ok' | 'refusal' | 'ooc' | 'typo' | 'drift';
 export type EvalFlag =
   | 'empty_reply'

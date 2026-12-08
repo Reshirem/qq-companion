@@ -105,6 +105,38 @@ export interface WebSearchConfig {
   timeoutMs: number;
 }
 
+export interface AutonomyConfig {
+  enabled: boolean;
+  minIntervalMin: number;
+  maxIntervalMin: number;
+  model: string;
+  reasoningEffort: ReasoningEffort | '';
+  readOnlyGuard: boolean;
+  timeoutMs: number;
+  proactiveAllowPrivate: boolean;
+  proactiveAllowGroups: string[];
+  proactiveCooldownMin: number;
+  maxDailyProactivePerKey: number;
+  requireReplyBeforeFollowup: boolean;
+  defaultThoughtTtlHours: number;
+}
+
+export type AgyPermissionMode = 'auto' | 'accept-edits' | 'plan' | 'bypass';
+
+export interface DevConfig {
+  enabled: boolean;
+  cli: string;
+  model: string;
+  permissionMode: AgyPermissionMode;
+  sandbox: boolean;
+  defaultProjectsDir: string;
+  maxConcurrent: number;
+  timeoutMin: number;
+  min5hPct: number;
+  minWeeklyPct: number;
+  usageCacheSec: number;
+}
+
 export interface CompanionConfig {
   port: number;
   consoleToken: string;
@@ -114,6 +146,8 @@ export interface CompanionConfig {
   eval: { enabled: boolean };
   qq: QQConfig;
   scheduler: SchedulerConfig;
+  autonomy: AutonomyConfig;
+  dev: DevConfig;
   llmProviders: { providers: LlmProviderConfig[] };
   decisionGate: DecisionGateConfig;
   memory: MemoryConfig;
@@ -137,6 +171,15 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
+const VALID_AGY_MODES = new Set<AgyPermissionMode>(['auto', 'accept-edits', 'plan', 'bypass']);
+
+export function normalizeAgyPermissionMode(
+  val: unknown,
+  fallback: AgyPermissionMode = 'auto',
+): AgyPermissionMode {
+  const s = String(val ?? '').trim().toLowerCase() as AgyPermissionMode;
+  return VALID_AGY_MODES.has(s) ? s : fallback;
+}
 
 const DEFAULT_PROVIDERS: LlmProviderConfig[] = [
   {
@@ -232,6 +275,34 @@ const DEFAULT_CONFIG: CompanionConfig = {
     maxFetchChars: 5_000,
     timeoutMs: 25_000,
   },
+  autonomy: {
+    enabled: false,
+    minIntervalMin: 180,
+    maxIntervalMin: 360,
+    model: '',
+    reasoningEffort: '',
+    readOnlyGuard: true,
+    timeoutMs: 300_000,
+    proactiveAllowPrivate: true,
+    proactiveAllowGroups: [],
+    proactiveCooldownMin: 180,
+    maxDailyProactivePerKey: 2,
+    requireReplyBeforeFollowup: true,
+    defaultThoughtTtlHours: 12,
+  },
+  dev: {
+    enabled: false,
+    cli: 'agy',
+    model: 'gemini-4-neon-xhigh',
+    permissionMode: 'auto',
+    sandbox: false,
+    defaultProjectsDir: 'state/grok-workspace/projects',
+    maxConcurrent: 1,
+    timeoutMin: 20,
+    min5hPct: 20,
+    minWeeklyPct: 15,
+    usageCacheSec: 60,
+  },
 };
 
 export function atomicWriteJson(filePath: string, value: unknown): void {
@@ -325,6 +396,21 @@ function normalizeProviders(raw: unknown): LlmProviderConfig[] {
   return out.length ? out : DEFAULT_PROVIDERS.map((p) => ({ ...p }));
 }
 
+function groupIdList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  for (const item of val) {
+    const s = String(item ?? '').trim().replace(/^group:/i, '');
+    if (/^[1-9]\d{4,19}$/.test(s) && !out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
+export function normalizeOptionalEffort(value: unknown): ReasoningEffort | '' {
+  const s = String(value ?? '').trim().toLowerCase() as ReasoningEffort;
+  return VALID_EFFORTS.has(s) ? s : '';
+}
+
 export function normalizeEffort(value: unknown, fallback: ReasoningEffort = 'low'): ReasoningEffort {
   const s = String(value ?? '').trim().toLowerCase() as ReasoningEffort;
   return VALID_EFFORTS.has(s) ? s : fallback;
@@ -344,6 +430,9 @@ export function loadConfig(rootDir: string): CompanionConfig {
   const rawGate = asObj(raw.decisionGate);
   const rawMem = asObj(raw.memory);
   const rawWeb = asObj(raw.webSearch);
+  const rawAuto = asObj(raw.autonomy);
+  const rawDev = asObj(raw.dev);
+  const autoMinMin = clampInt(rawAuto.minIntervalMin, DEFAULT_CONFIG.autonomy.minIntervalMin, 15, 1_440);
   const port = Number(raw.port);
   const sleepTime = HHMM_RE.test(str(rawSleep.sleepTime)) ? str(rawSleep.sleepTime) : '';
   const wakeTime = HHMM_RE.test(str(rawSleep.wakeTime)) ? str(rawSleep.wakeTime) : '';
@@ -395,6 +484,34 @@ export function loadConfig(rootDir: string): CompanionConfig {
         sleepTime,
         wakeTime,
       },
+    },
+    autonomy: {
+      enabled: rawAuto.enabled === true,
+      minIntervalMin: autoMinMin,
+      maxIntervalMin: clampInt(rawAuto.maxIntervalMin, Math.max(autoMinMin, DEFAULT_CONFIG.autonomy.maxIntervalMin), autoMinMin, 1_440),
+      model: str(rawAuto.model),
+      reasoningEffort: normalizeOptionalEffort(rawAuto.reasoningEffort),
+      readOnlyGuard: rawAuto.readOnlyGuard !== false,
+      timeoutMs: clampInt(rawAuto.timeoutMs, DEFAULT_CONFIG.autonomy.timeoutMs, 30_000, 900_000),
+      proactiveAllowPrivate: rawAuto.proactiveAllowPrivate !== false,
+      proactiveAllowGroups: groupIdList(rawAuto.proactiveAllowGroups),
+      proactiveCooldownMin: clampInt(rawAuto.proactiveCooldownMin, DEFAULT_CONFIG.autonomy.proactiveCooldownMin, 5, 1_440),
+      maxDailyProactivePerKey: clampInt(rawAuto.maxDailyProactivePerKey, DEFAULT_CONFIG.autonomy.maxDailyProactivePerKey, 1, 20),
+      requireReplyBeforeFollowup: rawAuto.requireReplyBeforeFollowup !== false,
+      defaultThoughtTtlHours: clampInt(rawAuto.defaultThoughtTtlHours, DEFAULT_CONFIG.autonomy.defaultThoughtTtlHours, 1, 168),
+    },
+    dev: {
+      enabled: rawDev.enabled === true,
+      cli: str(rawDev.cli, DEFAULT_CONFIG.dev.cli),
+      model: str(rawDev.model, DEFAULT_CONFIG.dev.model),
+      permissionMode: normalizeAgyPermissionMode(rawDev.permissionMode, DEFAULT_CONFIG.dev.permissionMode),
+      sandbox: rawDev.sandbox === true,
+      defaultProjectsDir: str(rawDev.defaultProjectsDir, DEFAULT_CONFIG.dev.defaultProjectsDir),
+      maxConcurrent: clampInt(rawDev.maxConcurrent, DEFAULT_CONFIG.dev.maxConcurrent, 1, 4),
+      timeoutMin: clampInt(rawDev.timeoutMin, DEFAULT_CONFIG.dev.timeoutMin, 0, 180),
+      min5hPct: clampInt(rawDev.min5hPct, DEFAULT_CONFIG.dev.min5hPct, 0, 100),
+      minWeeklyPct: clampInt(rawDev.minWeeklyPct, DEFAULT_CONFIG.dev.minWeeklyPct, 0, 100),
+      usageCacheSec: clampInt(rawDev.usageCacheSec, DEFAULT_CONFIG.dev.usageCacheSec, 5, 600),
     },
     llmProviders: { providers: normalizeProviders(rawLlm.providers) },
     decisionGate: {

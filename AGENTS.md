@@ -1,6 +1,6 @@
 # qq-companion Agent 开发公约
 
-本项目是面向单人自用 Windows 桌面的精简版数字角色运行时，以本机 `grok` CLI（`grok agent stdio` ACP 常驻长连接 + `grok-4.7`）为主引擎，目标是用旗舰模型原生能力做减法、回归数字角色初衷。完整规划见 [docs/PLAN.md](docs/PLAN.md)。
+本项目是面向单人自用 Windows 桌面的精简版数字角色运行时，以本机 `grok` CLI（`grok agent stdio` ACP 常驻长连接，支持 `grok-4.6` / `grok-4.7` 官方订阅与自定义中转）为主引擎，目标是用旗舰模型原生能力做减法、回归数字角色初衷。完整规划见 [docs/PLAN.md](docs/PLAN.md)。
 
 ## 一、技术栈（锁定）
 

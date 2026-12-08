@@ -175,9 +175,10 @@ test('Plugin workspace guard blocks shell and external writes while allowing wri
       return JSON.parse(res.stdout.trim()) as { decision?: string; reason?: string };
     };
 
-    // Shell / monitor blocked
+    // Shell / monitor / built-in scheduler blocked
     assert.equal(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).decision, 'deny');
     assert.equal(runGuard({ toolName: 'monitor', toolInput: { command: 'tail -f x' } }).decision, 'deny');
+    assert.equal(runGuard({ toolName: 'scheduler_create', toolInput: { interval: '1d', prompt: 'x' } }).decision, 'deny');
 
     // Writes inside isolated workspace allowed (relative and absolute)
     assert.deepEqual(runGuard({ toolName: 'write', toolInput: { file_path: 'notes/diary.md', content: 'hi' } }), {});
@@ -214,6 +215,9 @@ test('buildGrokChildEnv disables subscription-bound tools, injects models.defaul
   assert.ok(args.includes('--disable-web-search'));
   const disIdx = args.indexOf('--disallowed-tools');
   assert.ok(disIdx >= 0 && args[disIdx + 1] === DISALLOWED_BUILTIN_TOOLS);
+  for (const name of ['scheduler_create', 'scheduler_list', 'scheduler_delete']) {
+    assert.ok(DISALLOWED_BUILTIN_TOOLS.split(',').includes(name));
+  }
   const overlay = JSON.parse(String(env.GROK_CONFIG)) as {
     features: Record<string, unknown>;
     models?: Record<string, unknown>;

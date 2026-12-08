@@ -477,6 +477,15 @@ export class QQChannel extends EventEmitter {
     };
   }
 
+  isKeyAllowed(rawKey: string): boolean {
+    try {
+      const { kind, peerId } = parseQQKey(rawKey);
+      return this.isAllowed(kind, peerId);
+    } catch {
+      return false;
+    }
+  }
+
   async getHistory(params: {
     key: string;
     messageId?: string | number;

@@ -1,5 +1,12 @@
 import { EventEmitter } from 'node:events';
 import type { CompanionConfig } from '../config.ts';
+import type { AgyJobRow } from '../dev/store.ts';
+import {
+  formatLocalClockLabel,
+  type LifeStore,
+  type SelfIntentRow,
+  type SelfThoughtRow,
+} from '../life/store.ts';
 import type { IncomingQQEvent, QQChannel } from '../qq/channel.ts';
 import type { EvalTrigger } from '../runtime/eval-store.ts';
 import type { AcpStatusSnapshot } from '../runtime/grok-acp.ts';
@@ -16,6 +23,7 @@ export interface QueuedWake {
   seq: number;
   unreadCount: number;
   at: number;
+  gateReason?: string;
   replyBaselineAt?: number;
   needsConfirm?: boolean;
   confirmAttempts?: number;
@@ -47,6 +55,7 @@ export interface AttentionChannelLike {
   off(event: string, listener: (...args: unknown[]) => void): unknown;
   getLastAiReplyAt(key: string): number;
   getUnreadCount?(key: string): number;
+  isKeyAllowed?(key: string): boolean;
   getRecentContext(key: string, count?: number): ReturnType<QQChannel['getRecentContext']>;
   markDelivered(key: string, seq: number): void;
 }
@@ -56,12 +65,15 @@ export interface AttentionSchedulerOptions {
   channel: AttentionChannelLike;
   decisionGate: DecisionGate;
   runtime: RuntimeLike;
+  lifeStore?: LifeStore;
   fetchGateImages?: (key: string, messageIds: readonly string[], maxImages: number) => Promise<DecisionGateImage[]>;
   initialSleeping?: boolean;
   p1MergeMs?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
   onSleepChange?: (sleeping: boolean) => void;
+  onLifeChange?: () => void;
+  onDevNotified?: (jobId: number) => void;
   now?: () => number;
 }
 
@@ -72,18 +84,143 @@ interface PendingDebounce {
   deferredOnce: boolean;
 }
 
+export const SELF_STATE_INJECT_TTL_MS = 6 * 60 * 60_000;
+
+export interface WakePromptMetaOptions {
+  nowMs?: number;
+  statusText?: string;
+  statusUpdatedAt?: number;
+  statusUpdatedBy?: string;
+}
+
+function sanitizeGateReason(raw: unknown): string {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  // Suppress internal machine tags (e.g. "systemone:ignore", "systemone:wake", "chat:wake", "idle_lone_sticker").
+  if (!s || /^[a-z0-9_.:-]+$/i.test(s)) return '';
+  return s;
+}
+
+function formatStateAge(updatedAt: number, nowMs: number): string {
+  const diffMin = Math.max(0, Math.round((nowMs - updatedAt) / 60_000));
+  if (diffMin < 2) return '刚刚';
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const hours = Math.floor(diffMin / 60);
+  const remMin = diffMin % 60;
+  return remMin >= 15 ? `${hours}小时${remMin}分前` : `${hours}小时前`;
+}
+
+function formatClockHeader(opts?: WakePromptMetaOptions): string {
+  if (!opts || opts.nowMs === undefined) return '';
+  const status = String(opts.statusText ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!status) return `【当前时间：${formatLocalClockLabel(opts.nowMs)}】`;
+  const hasTs = typeof opts.statusUpdatedAt === 'number' && opts.statusUpdatedAt > 0;
+  if (hasTs && opts.nowMs - opts.statusUpdatedAt! > SELF_STATE_INJECT_TTL_MS) {
+    return `【当前时间：${formatLocalClockLabel(opts.nowMs)}】`;
+  }
+  const source = opts.statusUpdatedBy === 'solo' ? '上次独处自记' : '上次自记状态';
+  const age = hasTs ? `（${formatStateAge(opts.statusUpdatedAt!, opts.nowMs)}）` : '';
+  return `【当前时间：${formatLocalClockLabel(opts.nowMs)}｜${source}${age}：${status}】`;
+}
+
 /** Format metadata-only QQ wake prompt (Security baseline #2: never include chat body). */
-export function formatMetadataWakePrompt(items: readonly QueuedWake[]): string {
-  const lines = items.map(
-    (it) =>
-      `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${
-        it.needsConfirm ? '，状态：上一轮处理因网络/超时中断且尚未发出回复，请结合最新上下文确认是否仍适合回应' : ''
-      }）`,
+export function formatMetadataWakePrompt(
+  items: readonly QueuedWake[],
+  opts?: WakePromptMetaOptions,
+): string {
+  const lines = items.map((it) => {
+    const cleanGate = it.gateReason ? sanitizeGateReason(it.gateReason) : '';
+    const gateNote = cleanGate ? `，观察提示：${cleanGate}` : '';
+    const confirmNote = it.needsConfirm
+      ? '，状态：上一轮处理因网络/超时中断且尚未发出回复，请结合最新上下文确认是否仍适合回应'
+      : '';
+    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${gateNote}${confirmNote}）`;
+  });
+
+  const topPriority = items.reduce<WakePriority>(
+    (min, it) => (it.priority < min ? it.priority : min),
+    3,
   );
+  const footer =
+    topPriority === 1
+      ? '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
+      : topPriority === 2
+        ? '群里还在接着刚才的话题聊，用 qq_get_conversation_history 看一眼，顺手接茬或吐槽；话题确实聊完了再自然收住。'
+        : '余光瞥见群里在聊可能合你胃口的话题，用 qq_get_conversation_history 瞄一眼；有想搭话、接梗或吐槽的念头就自然插一句，实在无感再略过。';
+
+  const header = formatClockHeader(opts);
   return [
+    ...(header ? [header] : []),
     '【QQ 提醒】',
     ...lines,
-    '请按需使用 qq_get_conversation_history 查看上下文；觉得无需插嘴可直接安静收尾。',
+    footer,
+  ].join('\n');
+}
+
+export function formatSelfIntentPrompt(intent: SelfIntentRow, opts?: WakePromptMetaOptions): string {
+  const header = formatClockHeader(opts);
+  const isWebui = intent.targetKey === 'webui';
+  const targetLine = isWebui
+    ? '- 目标会话：WebUI 控制台直聊（直接在回复里自然汇报，勿发 QQ）'
+    : intent.targetKey
+      ? `- 目标会话：${intent.targetKey}`
+      : '- 目标会话：未指定（按需决定或仅整理记录）';
+  const guide = isWebui
+    ? '这是你自己之前定下或后台交回的提醒，请直接用平时口吻在控制台自然回复号主；处理完可顺手用 self_schedule_cancel(status="done") 标为完成。'
+    : '这是你自己之前定下的提醒。先按需用 qq_get_conversation_history 看一眼对方最新气氛，再决定要不要用平时口吻发消息；处理完可顺手用 self_schedule_cancel(status="done") 标为完成。';
+  return [
+    ...(header ? [header] : []),
+    `【自己的预约提醒 #${intent.id}（${intent.kind}）】`,
+    `- 标题：${intent.title}`,
+    ...(intent.reason ? [`- 当时留下的理由/摘要：${intent.reason}`] : []),
+    targetLine,
+    guide,
+  ].join('\n');
+}
+
+const DEV_STATUS_LABELS: Record<AgyJobRow['status'], string> = {
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  canceled: '已取消',
+  timeout: '超时中止',
+  interrupted: '重启中断',
+};
+
+export function formatDevDonePrompt(job: AgyJobRow, opts?: WakePromptMetaOptions): string {
+  const header = formatClockHeader(opts);
+  const durSec = job.finishedAt > job.startedAt ? Math.max(1, Math.round((job.finishedAt - job.startedAt) / 1000)) : 0;
+  const durLabel = durSec >= 60 ? `${Math.floor(durSec / 60)}分${durSec % 60}秒` : `${durSec}秒`;
+  const isWebui = job.notifyTargetKey === 'webui';
+  const bodyText = (job.summary || job.errorText || '无摘要输出').slice(0, 1200);
+  const guide = isWebui
+    ? '后台 agy 开发任务刚结束，请用角色平时自然口吻直接在这里向号主汇报结果与下一步（若失败/卡在权限，如实说明并可提议续跑）。'
+    : `后台 agy 开发任务刚结束。请先按需看一眼 ${job.notifyTargetKey} 的最新气氛，再用 qq_send_message 按平时自然口语向对方汇报要点（纯文本短气泡，勿贴大段代码/Markdown；若失败或卡住也如实说明，如需续跑可带 conversationId 派一条 kind="solo" 任务）。`;
+  return [
+    ...(header ? [header] : []),
+    `【后台开发任务结束 #${job.id}（${DEV_STATUS_LABELS[job.status] ?? job.status}）】`,
+    `- 标题：${job.title}`,
+    `- 目录：${job.cwd}`,
+    `- 模型：${job.model}（耗时 ${durLabel}${job.conversationId ? `，conversationId=${job.conversationId}` : ''}）`,
+    `- 回报目标：${isWebui ? 'WebUI 控制台' : job.notifyTargetKey}`,
+    ...(job.quotaWarning ? [`- 配额提示：${job.quotaWarning}`] : []),
+    `- 结果摘要：${bodyText}`,
+    guide,
+  ].join('\n');
+}
+
+export function formatSelfThoughtPrompt(
+  thought: SelfThoughtRow,
+  resolvedKey: string,
+  opts?: WakePromptMetaOptions,
+): string {
+  const header = formatClockHeader(opts);
+  return [
+    ...(header ? [header] : []),
+    `【自己的念头 #${thought.id}（${thought.kind}）】`,
+    `- 想法：${thought.summary}`,
+    ...(thought.mood ? [`- 情绪/口吻：${thought.mood}`] : []),
+    `- 建议聊聊的对象：${resolvedKey || '未指定'}`,
+    '这是你刚才独处时攒下来的念头。先按需看一眼目标会话最近气氛（若正在吵架或聊沉重话题就先别硬插）；想聊就用 qq_send_message 按平时口吻自然说，不想发就直接略过。结束前可顺手调用 self_thought_resolve 标记 sent 或 dismissed。',
   ].join('\n');
 }
 
@@ -99,15 +236,20 @@ export class AttentionScheduler extends EventEmitter {
   private readonly channel: AttentionSchedulerOptions['channel'];
   private readonly decisionGate: DecisionGate;
   private readonly runtime: RuntimeLike;
+  private readonly lifeStore?: LifeStore;
   private readonly fetchGateImages?: AttentionSchedulerOptions['fetchGateImages'];
   private readonly p1MergeMs: number;
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
   private readonly onSleepChange?: (sleeping: boolean) => void;
+  private readonly onLifeChange?: () => void;
+  private readonly onDevNotified?: (jobId: number) => void;
   private readonly nowFn: () => number;
 
   private sleeping: boolean;
   private pending = new Map<string, QueuedWake>();
+  private pendingDevReports: AgyJobRow[] = [];
+  private activeTurnAllowAgy = true;
   private hotDebounces = new Map<string, PendingDebounce>();
   private coldDebounces = new Map<string, PendingDebounce>();
   private deferredWhileBusy = new Map<string, { mode: 'hot' | 'cold'; entry: PendingDebounce }>();
@@ -123,9 +265,11 @@ export class AttentionScheduler extends EventEmitter {
   private consecutiveErrors = 0;
   private backoffUntil = 0;
   private lastFailureReason = '';
+  private lastInjectedStateUpdatedAt = 0;
 
   private readonly onIncomingBound: (ev: IncomingQQEvent) => void;
   private readonly onTurnEndBound: (ev?: { stopReason?: string; errorText?: string }) => void;
+  private readonly onContextResetBound: () => void;
 
   constructor(options: AttentionSchedulerOptions) {
     super();
@@ -133,14 +277,18 @@ export class AttentionScheduler extends EventEmitter {
     this.channel = options.channel;
     this.decisionGate = options.decisionGate;
     this.runtime = options.runtime;
+    this.lifeStore = options.lifeStore;
     this.fetchGateImages = options.fetchGateImages;
     this.p1MergeMs = options.p1MergeMs ?? 1200;
     this.retryBaseMs = Math.max(0, options.retryBaseMs ?? 30_000);
     this.retryMaxMs = Math.max(this.retryBaseMs, options.retryMaxMs ?? 30 * 60_000);
     this.onSleepChange = options.onSleepChange;
+    this.onLifeChange = options.onLifeChange;
+    this.onDevNotified = options.onDevNotified;
     this.nowFn = options.now ?? (() => Date.now());
     this.sleeping = options.initialSleeping === true;
     this.onIncomingBound = (ev) => this.handleIncoming(ev);
+    this.onContextResetBound = () => { this.lastInjectedStateUpdatedAt = 0; };
     this.onTurnEndBound = (ev) => {
       // Turns started by flush() are finalized in flush()'s try/catch/finally.
       if (this.flushing) return;
@@ -154,11 +302,13 @@ export class AttentionScheduler extends EventEmitter {
         this.lastFailureReason = '';
         this.emit('status', this.getStatus());
       }
-      if (this.sleeping || this.backoffUntil > this.nowFn()) return;
-      if (this.pending.size > 0) {
+      if (this.backoffUntil > this.nowFn()) return;
+      if (!this.sleeping && this.pending.size > 0) {
         void this.flush();
-      } else {
+      } else if (!this.sleeping && this.deferredWhileBusy.size > 0) {
         this.drainDeferredWhileBusy();
+      } else {
+        void this.flushProactive();
       }
     };
   }
@@ -177,6 +327,7 @@ export class AttentionScheduler extends EventEmitter {
     this.started = true;
     this.channel.on('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.runtime.on('turn_end', this.onTurnEndBound as (...args: unknown[]) => void);
+    this.runtime.on('context_reset', this.onContextResetBound as (...args: unknown[]) => void);
     this.scheduleTimer = setInterval(() => this.checkSleepClock(), 30_000);
     this.scheduleTimer.unref();
   }
@@ -185,6 +336,7 @@ export class AttentionScheduler extends EventEmitter {
     this.started = false;
     this.channel.off('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.runtime.off('turn_end', this.onTurnEndBound as (...args: unknown[]) => void);
+    this.runtime.off('context_reset', this.onContextResetBound as (...args: unknown[]) => void);
     if (this.flushTimer) clearTimeout(this.flushTimer);
     if (this.scheduleTimer) clearInterval(this.scheduleTimer);
     for (const d of this.hotDebounces.values()) clearTimeout(d.timer);
@@ -206,19 +358,69 @@ export class AttentionScheduler extends EventEmitter {
       this.sleeping = next;
       this.onSleepChange?.(next);
       this.emit('status', this.getStatus());
-      if (!next && this.pending.size > 0) this.scheduleFlush(100);
+      if (!next) {
+        if (this.pending.size > 0) this.scheduleFlush(100);
+        else void this.flushProactive();
+      }
     }
     return this.getStatus();
   }
 
+  isCurrentTurnOwnerAuthorized(): boolean {
+    return this.activeTurnAllowAgy;
+  }
+
+  enqueueDevCompletion(job: AgyJobRow): void {
+    const target = String(job.notifyTargetKey ?? '').trim().toLowerCase();
+    if (!target) {
+      if (this.lifeStore) {
+        const label = DEV_STATUS_LABELS[job.status] ?? job.status;
+        const snippet = (job.summary || job.errorText || '无输出').replace(/\s+/g, ' ').trim().slice(0, 260);
+        const summary = `后台开发「${job.title}」(#${job.id}) ${label}：${snippet}`.slice(0, 400);
+        this.lifeStore.pushThought({
+          kind: 'share',
+          summary,
+          mood: job.status === 'completed' ? '折腾完了' : '卡住了',
+          defaultTtlHours: this.getConfig().autonomy.defaultThoughtTtlHours,
+        });
+        this.onLifeChange?.();
+      }
+      this.onDevNotified?.(job.id);
+      this.notifyProactiveReady();
+      return;
+    }
+    if (!this.pendingDevReports.some((j) => j.id === job.id)) {
+      this.pendingDevReports.push(job);
+    }
+    this.notifyProactiveReady();
+  }
+
+  private hasEligibleDevReport(): boolean {
+    return this.pendingDevReports.some((j) => !this.sleeping || j.notifyTargetKey === 'webui');
+  }
+
+  notifyProactiveReady(): void {
+    if (this.flushing) return;
+    if (this.sleeping && !this.hasEligibleDevReport()) return;
+    if (!this.sleeping && this.pending.size > 0) return;
+    if (this.runtime.getStatus().state === 'busy') return;
+    if (this.backoffUntil > this.nowFn()) return;
+    void this.flushProactive();
+  }
+
   checkSleepClock(nowMs = this.nowFn()): void {
     const ss = this.getConfig().scheduler.sleepSchedule;
-    if (!ss.enabled || !ss.sleepTime || !ss.wakeTime) return;
-    const hhmm = localHhMm(nowMs);
-    if (hhmm === this.lastClockMinute) return;
-    this.lastClockMinute = hhmm;
-    if (hhmm === ss.sleepTime && !this.sleeping) this.setSleeping(true);
-    else if (hhmm === ss.wakeTime && this.sleeping) this.setSleeping(false);
+    if (ss.enabled && ss.sleepTime && ss.wakeTime) {
+      const hhmm = localHhMm(nowMs);
+      if (hhmm !== this.lastClockMinute) {
+        this.lastClockMinute = hhmm;
+        if (hhmm === ss.sleepTime && !this.sleeping) this.setSleeping(true);
+        else if (hhmm === ss.wakeTime && this.sleeping) this.setSleeping(false);
+      }
+    }
+    if (!this.sleeping && !this.flushing && this.pending.size === 0 && this.backoffUntil <= nowMs) {
+      void this.flushProactive();
+    }
   }
 
   getStatus(): SchedulerStatusSnapshot {
@@ -258,6 +460,7 @@ export class AttentionScheduler extends EventEmitter {
 
   handleIncoming(ev: IncomingQQEvent): void {
     const cfg = this.getConfig();
+    this.lifeStore?.markIncomingReply(ev.key);
     // P1 direct wake: bypasses decision-gate completely.
     if (ev.directWakeReason) {
       this.cancelDebounces(ev.key);
@@ -427,6 +630,9 @@ export class AttentionScheduler extends EventEmitter {
       }
 
       if (mode === 'cold') this.coldLastWakeAt.set(ev.key, this.nowFn());
+      const gateReason = !decision.skipped && !decision.failOpen && decision.reason
+        ? sanitizeGateReason(decision.reason)
+        : '';
       this.enqueue({
         key: ev.key,
         priority: mode === 'hot' ? 2 : 3,
@@ -436,6 +642,7 @@ export class AttentionScheduler extends EventEmitter {
         seq: ev.seq,
         unreadCount: ctx.unreadCount,
         at: this.nowFn(),
+        ...(gateReason ? { gateReason } : {}),
       });
       this.scheduleFlush(50);
     } finally {
@@ -467,6 +674,32 @@ export class AttentionScheduler extends EventEmitter {
     this.flushTimer.unref();
   }
 
+  resetInjectedState(): void {
+    this.lastInjectedStateUpdatedAt = 0;
+  }
+
+  private buildPromptMeta(nowMs: number): { opts: WakePromptMetaOptions; stateTs: number } {
+    const st = this.lifeStore?.getState();
+    if (
+      !st ||
+      !st.statusText ||
+      st.updatedAt <= 0 ||
+      st.updatedAt === this.lastInjectedStateUpdatedAt ||
+      nowMs - st.updatedAt > SELF_STATE_INJECT_TTL_MS
+    ) {
+      return { opts: { nowMs }, stateTs: 0 };
+    }
+    return {
+      opts: {
+        nowMs,
+        statusText: st.statusText,
+        statusUpdatedAt: st.updatedAt,
+        statusUpdatedBy: st.updatedBy,
+      },
+      stateTs: st.updatedAt,
+    };
+  }
+
   async flush(): Promise<boolean> {
     if (this.sleeping || this.flushing || this.pending.size === 0) return false;
     if (this.runtime.getStatus().state === 'busy') return false;
@@ -496,8 +729,14 @@ export class AttentionScheduler extends EventEmitter {
 
     const topPriority = batch[0].priority;
     const trigger: EvalTrigger = topPriority === 1 ? 'qq-p1' : topPriority === 2 ? 'qq-p2' : 'qq-p3';
-    const prompt = formatMetadataWakePrompt(batch);
+    const meta = this.buildPromptMeta(now);
+    const prompt = formatMetadataWakePrompt(batch, meta.opts);
     for (const item of batch) this.channel.markDelivered(item.key, item.seq);
+
+    const ownerQQ = this.getConfig().qq.ownerQQ.trim();
+    this.activeTurnAllowAgy = Boolean(ownerQQ) && batch.some(
+      (item) => item.userId === ownerQQ || item.key === `private:${ownerQQ}`,
+    );
 
     let failed = false;
     try {
@@ -505,6 +744,9 @@ export class AttentionScheduler extends EventEmitter {
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
       if (stopReason === 'error') {
         throw new Error(res?.errorText || '模型请求返回 error');
+      }
+      if (meta.stateTs > 0 && stopReason !== 'canceled' && stopReason !== 'cancelled') {
+        this.lastInjectedStateUpdatedAt = meta.stateTs;
       }
       if (stopReason !== 'canceled' && stopReason !== 'cancelled' && (this.consecutiveErrors > 0 || this.backoffUntil > 0 || this.lastFailureReason)) {
         this.consecutiveErrors = 0;
@@ -550,6 +792,7 @@ export class AttentionScheduler extends EventEmitter {
       }
       return false;
     } finally {
+      this.activeTurnAllowAgy = true;
       this.flushing = false;
       this.emit('status', this.getStatus());
       if (this.pending.size > 0 && !this.sleeping && this.runtime.getStatus().state !== 'busy') {
@@ -558,6 +801,150 @@ export class AttentionScheduler extends EventEmitter {
           : 500;
         this.scheduleFlush(waitMs);
       } else if (!failed) {
+        if (this.deferredWhileBusy.size > 0) this.drainDeferredWhileBusy();
+        else void this.flushProactive();
+      }
+    }
+  }
+
+  async flushProactive(): Promise<boolean> {
+    if (this.flushing) return false;
+    if (!this.sleeping && this.pending.size > 0) return false;
+    if (this.runtime.getStatus().state === 'busy') return false;
+    const now = this.nowFn();
+    if (this.backoffUntil > now) return false;
+
+    const devIdx = this.pendingDevReports.findIndex((j) => !this.sleeping || j.notifyTargetKey === 'webui');
+    if (devIdx >= 0) {
+      const [job] = this.pendingDevReports.splice(devIdx, 1);
+      const meta = this.buildPromptMeta(now);
+      const ok = await this.runProactiveTurn({
+        trigger: 'dev-done',
+        prompt: formatDevDonePrompt(job, meta.opts),
+        stateTs: meta.stateTs,
+      });
+      if (ok) {
+        this.onDevNotified?.(job.id);
+      } else {
+        this.pendingDevReports.unshift(job);
+      }
+      return ok;
+    }
+
+    if (!this.lifeStore || this.sleeping) return false;
+
+    const cfg = this.getConfig();
+    const isChannelKeyAllowed = this.channel.isKeyAllowed
+      ? (key: string) => this.channel.isKeyAllowed!(key)
+      : undefined;
+
+    const intent = this.lifeStore.claimNextDueIntent({ soloOnly: false, nowMs: now });
+    if (intent) {
+      const meta = this.buildPromptMeta(now);
+      return await this.runProactiveTurn({
+        trigger: 'self-intent',
+        prompt: formatSelfIntentPrompt(intent, meta.opts),
+        stateTs: meta.stateTs,
+        allowAgy: intent.allowAgy,
+      });
+    }
+
+    const claimed = this.lifeStore.claimNextEligibleThought(cfg, {
+      nowMs: now,
+      isChannelKeyAllowed,
+    });
+    if (claimed) {
+      return await this.runThoughtHandoff(claimed.thought, claimed.resolvedKey, now);
+    }
+    return false;
+  }
+
+  async handoffThoughtNow(thoughtId: number): Promise<{ ok: boolean; error?: string }> {
+    if (!this.lifeStore) return { ok: false, error: '自主生活账本未初始化' };
+    if (this.flushing || this.runtime.getStatus().state === 'busy') {
+      return { ok: false, error: '前台主会话正在忙碌中，请稍后再试' };
+    }
+    const existing = this.lifeStore.getThought(thoughtId);
+    if (!existing) return { ok: false, error: `未找到念头 #${thoughtId}` };
+    if (existing.status !== 'ready') return { ok: false, error: `念头 #${thoughtId} 当前状态为 ${existing.status}` };
+    const cfg = this.getConfig();
+    const resolvedKey = existing.targetKey || (cfg.qq.ownerQQ ? `private:${cfg.qq.ownerQQ}` : '');
+    const claimed = this.lifeStore.resolveThought(thoughtId, 'handed_off');
+    if (!claimed) return { ok: false, error: `念头 #${thoughtId} 已被处理` };
+    const ok = await this.runThoughtHandoff(claimed, resolvedKey, this.nowFn());
+    return ok ? { ok: true } : { ok: false, error: this.lastFailureReason || '交接执行失败' };
+  }
+
+  private async runThoughtHandoff(thought: SelfThoughtRow, resolvedKey: string, now: number): Promise<boolean> {
+    const beforeReplyAt = resolvedKey ? this.channel.getLastAiReplyAt(resolvedKey) : 0;
+    const meta = this.buildPromptMeta(now);
+    const ok = await this.runProactiveTurn({
+      trigger: 'self-thought',
+      prompt: formatSelfThoughtPrompt(thought, resolvedKey, meta.opts),
+      stateTs: meta.stateTs,
+    });
+    if (ok && resolvedKey && this.lifeStore && this.channel.getLastAiReplyAt(resolvedKey) > beforeReplyAt) {
+      this.lifeStore.resolveThought(thought.id, 'sent');
+      this.lifeStore.recordProactiveSent(resolvedKey, thought.kind, this.nowFn());
+    }
+    this.onLifeChange?.();
+    return ok;
+  }
+
+  private async runProactiveTurn(params: {
+    trigger: EvalTrigger;
+    prompt: string;
+    stateTs?: number;
+    allowAgy?: boolean;
+  }): Promise<boolean> {
+    this.flushing = true;
+    this.activeTurnAllowAgy = params.allowAgy !== false;
+    this.emit('status', this.getStatus());
+    this.onLifeChange?.();
+
+    let failed = false;
+    try {
+      const res = (await this.runtime.sendPrompt(params.prompt, { trigger: params.trigger })) as
+        | { stopReason?: string; errorText?: string }
+        | undefined;
+      const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
+      if (stopReason === 'error') {
+        throw new Error(res?.errorText || '模型请求返回 error');
+      }
+      if (params.stateTs && params.stateTs > 0 && stopReason !== 'canceled' && stopReason !== 'cancelled') {
+        this.lastInjectedStateUpdatedAt = params.stateTs;
+      }
+      if (
+        stopReason !== 'canceled' &&
+        stopReason !== 'cancelled' &&
+        (this.consecutiveErrors > 0 || this.backoffUntil > 0 || this.lastFailureReason)
+      ) {
+        this.consecutiveErrors = 0;
+        this.backoffUntil = 0;
+        this.lastFailureReason = '';
+      }
+      return true;
+    } catch (err) {
+      failed = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('cancel')) {
+        this.consecutiveErrors += 1;
+        const exp = Math.min(this.consecutiveErrors - 1, 20);
+        const delayMs = Math.min(this.retryBaseMs * 2 ** exp, this.retryMaxMs);
+        this.backoffUntil = this.nowFn() + delayMs;
+        this.lastFailureReason = msg.slice(0, 200);
+        console.warn(`[attention] 主动唤醒失败（连续 ${this.consecutiveErrors} 次）：${this.lastFailureReason}`);
+      }
+      return false;
+    } finally {
+      this.activeTurnAllowAgy = true;
+      this.flushing = false;
+      this.emit('status', this.getStatus());
+      this.onLifeChange?.();
+      if (this.pending.size > 0 && !this.sleeping && this.runtime.getStatus().state !== 'busy') {
+        const waitMs = failed && this.backoffUntil > this.nowFn() ? this.backoffUntil - this.nowFn() : 200;
+        this.scheduleFlush(waitMs);
+      } else if (!failed && this.deferredWhileBusy.size > 0) {
         this.drainDeferredWhileBusy();
       }
     }

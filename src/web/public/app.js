@@ -4,6 +4,7 @@ import htm from 'htm';
 import { apiFetch, bootstrapTokenFromHash, formatRoleProfileNotice, openEventStream, setToken } from './api.js';
 import { ChatPanel } from './panels/chat.js';
 import { EvalPanel } from './panels/eval.js';
+import { LifePanel } from './panels/life.js';
 import { MemoryPanel } from './panels/memory.js';
 import { PeoplePanel } from './panels/people.js';
 import { ProvidersPanel } from './panels/providers.js';
@@ -23,6 +24,37 @@ function fmtCountdown(untilMs, nowMs) {
   return `${sec}秒`;
 }
 
+function mergeActiveSnapshot(prev, snap) {
+  if (!snap) return null;
+  if (prev && prev.turnId === snap.turnId) {
+    const prevSize = (prev.text?.length || 0) + (prev.thinking?.length || 0);
+    const snapSize = (snap.text?.length || 0) + (snap.thinking?.length || 0);
+    if (prevSize > snapSize && (prev.tools?.length || 0) >= (snap.tools?.length || 0)) {
+      return prev.promptPreview ? prev : { ...prev, promptPreview: snap.promptPreview || '' };
+    }
+  }
+  return snap;
+}
+
+function appendTurnText(prev, ev, field) {
+  const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
+    ? prev
+    : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
+  return { ...base, [field]: base[field] + (ev.text || '') };
+}
+
+function upsertTurnTool(prev, ev) {
+  if (!ev.tool) return prev;
+  const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
+    ? prev
+    : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
+  const exists = ev.tool.id && base.tools.some((t) => t.id === ev.tool.id);
+  const tools = exists
+    ? base.tools.map((t) => (t.id === ev.tool.id ? { ...t, ...ev.tool } : t))
+    : [...base.tools, ev.tool];
+  return { ...base, tools };
+}
+
 function App() {
   const [tokenReady, setTokenReady] = useState(Boolean(bootstrapTokenFromHash()));
   const [tokenInput, setTokenInput] = useState('');
@@ -30,6 +62,8 @@ function App() {
   const [statusData, setStatusData] = useState(null);
   const [turns, setTurns] = useState([]);
   const [liveTurn, setLiveTurn] = useState(null);
+  const [liveSoloTurn, setLiveSoloTurn] = useState(null);
+  const [devLogEvent, setDevLogEvent] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [retryingBackoff, setRetryingBackoff] = useState(false);
@@ -45,18 +79,8 @@ function App() {
         : { items: [] };
       setStatusData(st);
       setTurns(ev.items || []);
-      setLiveTurn((prev) => {
-        const snap = st?.activeTurn || null;
-        if (!snap) return null;
-        if (prev && prev.turnId === snap.turnId) {
-          const prevSize = (prev.text?.length || 0) + (prev.thinking?.length || 0);
-          const snapSize = (snap.text?.length || 0) + (snap.thinking?.length || 0);
-          if (prevSize > snapSize && (prev.tools?.length || 0) >= (snap.tools?.length || 0)) {
-            return prev.promptPreview ? prev : { ...prev, promptPreview: snap.promptPreview || '' };
-          }
-        }
-        return snap;
-      });
+      setLiveTurn((prev) => mergeActiveSnapshot(prev, st?.activeTurn || null));
+      setLiveSoloTurn((prev) => mergeActiveSnapshot(prev, st?.life?.activeSoloTurn || null));
       setErrorMsg('');
     } catch (err) {
       if (err.status === 401) {
@@ -75,43 +99,33 @@ function App() {
       status: (rt) => setStatusData((prev) => (prev ? { ...prev, runtime: rt } : { runtime: rt })),
       qq_status: (qq) => setStatusData((prev) => (prev ? { ...prev, qq } : { qq })),
       scheduler_status: (scheduler) => setStatusData((prev) => (prev ? { ...prev, scheduler } : { scheduler })),
+      life_status: (life) => {
+        setStatusData((prev) => (prev ? { ...prev, life } : { life }));
+        if (!life?.solo?.running) setLiveSoloTurn(null);
+      },
       turn_start: (ev) => setLiveTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
-      text_delta: (ev) => setLiveTurn((prev) => {
-        const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
-          ? prev
-          : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
-        return { ...base, text: base.text + (ev.text || '') };
-      }),
-      thought_delta: (ev) => setLiveTurn((prev) => {
-        const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
-          ? prev
-          : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
-        return { ...base, thinking: base.thinking + (ev.text || '') };
-      }),
-      tool_call: (ev) => setLiveTurn((prev) => {
-        if (!ev.tool) return prev;
-        const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
-          ? prev
-          : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
-        const exists = ev.tool.id && base.tools.some((t) => t.id === ev.tool.id);
-        const tools = exists
-          ? base.tools.map((t) => (t.id === ev.tool.id ? { ...t, ...ev.tool } : t))
-          : [...base.tools, ev.tool];
-        return { ...base, tools };
-      }),
-      tool_update: (ev) => setLiveTurn((prev) => {
-        if (!ev.tool) return prev;
-        const base = prev && (!ev.turnId || !prev.turnId || prev.turnId === ev.turnId)
-          ? prev
-          : { turnId: ev.turnId || '', promptPreview: '', text: '', thinking: '', tools: [] };
-        const exists = ev.tool.id && base.tools.some((t) => t.id === ev.tool.id);
-        const tools = exists
-          ? base.tools.map((t) => (t.id === ev.tool.id ? { ...t, ...ev.tool } : t))
-          : [...base.tools, ev.tool];
-        return { ...base, tools };
-      }),
+      text_delta: (ev) => setLiveTurn((prev) => appendTurnText(prev, ev, 'text')),
+      thought_delta: (ev) => setLiveTurn((prev) => appendTurnText(prev, ev, 'thinking')),
+      tool_call: (ev) => setLiveTurn((prev) => upsertTurnTool(prev, ev)),
+      tool_update: (ev) => setLiveTurn((prev) => upsertTurnTool(prev, ev)),
       turn_end: () => {
         setLiveTurn(null);
+        refreshAll();
+      },
+      solo_turn_start: (ev) => setLiveSoloTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
+      solo_text_delta: (ev) => setLiveSoloTurn((prev) => appendTurnText(prev, ev, 'text')),
+      solo_thought_delta: (ev) => setLiveSoloTurn((prev) => appendTurnText(prev, ev, 'thinking')),
+      solo_tool_call: (ev) => setLiveSoloTurn((prev) => upsertTurnTool(prev, ev)),
+      solo_tool_update: (ev) => setLiveSoloTurn((prev) => upsertTurnTool(prev, ev)),
+      solo_turn_end: () => {
+        setLiveSoloTurn(null);
+        refreshAll();
+      },
+      dev_status: (dev) => setStatusData((prev) => (prev ? { ...prev, dev } : { dev })),
+      dev_job_start: (job) => setDevLogEvent({ type: 'start', job, seq: Date.now() }),
+      dev_job_log: (ev) => setDevLogEvent({ type: 'log', ...ev, seq: Date.now() + Math.random() }),
+      dev_job_done: (job) => {
+        setDevLogEvent({ type: 'done', job, seq: Date.now() });
         refreshAll();
       },
     });
@@ -235,6 +249,20 @@ function App() {
               ${statusData?.memory?.configured ? '就绪' : statusData?.memory?.enabled ? '待配' : '关闭'}
             </span>
           </button>
+          <button class=${tab === 'life' ? 'active' : ''} onClick=${() => setTab('life')}>
+            <span>自主生活</span>
+            <span class="pill ${(statusData?.dev?.runningCount || 0) > 0 || statusData?.life?.solo?.running ? 'warn' : (statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : statusData?.life?.solo?.enabled || statusData?.dev?.enabled ? 'ok' : ''}">
+              ${(statusData?.dev?.runningCount || 0) > 0
+                ? `agy:${statusData.dev.runningCount}`
+                : statusData?.life?.solo?.running
+                  ? '探索中'
+                  : (statusData?.life?.counts?.readyThoughts || 0) > 0
+                    ? `${statusData.life.counts.readyThoughts}念头`
+                    : statusData?.life?.solo?.enabled || statusData?.dev?.enabled
+                      ? '开启'
+                      : '关闭'}
+            </span>
+          </button>
           <button class=${tab === 'runtime' ? 'active' : ''} onClick=${() => setTab('runtime')}>
             <span>运行与角色</span>
           </button>
@@ -306,7 +334,9 @@ function App() {
                     ? html`<${PeoplePanel} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                     : tab === 'memory'
                       ? html`<${MemoryPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                      : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}
+                      : tab === 'life'
+                        ? html`<${LifePanel} statusData=${statusData} liveSoloTurn=${liveSoloTurn} devLogEvent=${devLogEvent} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+                        : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}
       </main>
     </div>
   `;

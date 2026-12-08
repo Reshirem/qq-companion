@@ -8,6 +8,10 @@ import {
   loadRuntimeState,
   saveRuntimeState,
 } from './config.ts';
+import { AgyDevRunner } from './dev/agy-runner.ts';
+import { DevJobStore } from './dev/store.ts';
+import { SoloLifeRunner } from './life/solo-runner.ts';
+import { LifeStore } from './life/store.ts';
 import { AMemorixGateway } from './memory/a-memorix.ts';
 import { AMemorixServiceManager } from './memory/service.ts';
 import { QQChannel } from './qq/channel.ts';
@@ -53,11 +57,19 @@ const bundle = ensureGrokPluginBundle({
       args: [path.join(ROOT, 'src', 'web-search', 'mcp-server.ts')],
       env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
     },
+    life: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'src', 'life', 'mcp-server.ts')],
+      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port), LIFE_MCP_ACTOR: 'foreground' },
+    },
   },
 });
 
 const getSecrets = () => collectConfigSecrets(config, consoleToken);
-const evalStore = new EvalStore(path.join(ROOT, 'state', 'companion.sqlite'), getSecrets);
+const dbPath = path.join(ROOT, 'state', 'companion.sqlite');
+const evalStore = new EvalStore(dbPath, getSecrets);
+const lifeStore = new LifeStore(dbPath);
+const devStore = new DevJobStore(dbPath, { getSecrets });
 
 const runtime = new GrokAcpRuntime({
   cli: config.grok.cli,
@@ -90,9 +102,27 @@ const scheduler = new AttentionScheduler({
   channel: qqChannel,
   decisionGate,
   runtime,
+  lifeStore,
   fetchGateImages: (key, ids, max) => mediaService.fetchGateImages(key, ids, max),
   initialSleeping: savedState.sleeping,
   onSleepChange: (sleeping) => saveRuntimeState(ROOT, { sleeping }),
+  onLifeChange: () => soloRunner.emit('status', soloRunner.getStatus()),
+  onDevNotified: (jobId) => devStore.markNotified(jobId),
+});
+
+const devRunner = new AgyDevRunner({
+  rootDir: ROOT,
+  getConfig: () => config,
+  store: devStore,
+  onJobFinished: (job) => scheduler.enqueueDevCompletion(job),
+});
+
+const soloRunner = new SoloLifeRunner({
+  rootDir: ROOT,
+  getConfig: () => config,
+  lifeStore,
+  evalStore,
+  onThoughtsReady: () => scheduler.notifyProactiveReady(),
 });
 
 const server = createWebServer({
@@ -111,6 +141,10 @@ const server = createWebServer({
   webSearch,
   scheduler,
   decisionGate,
+  lifeStore,
+  soloRunner,
+  devStore,
+  devRunner,
 });
 
 let shuttingDown = false;
@@ -118,10 +152,14 @@ function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n收到 ${signal}，正在安全关闭…`);
+  devRunner.stop();
+  soloRunner.stop();
   scheduler.stop();
   qqChannel.stop();
   peopleStore.flush();
   runtime.stop();
+  devStore.close();
+  lifeStore.close();
   evalStore.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
@@ -134,6 +172,7 @@ server.listen(config.port, '127.0.0.1', () => {
   console.log(`[qq-companion] 控制台已启动：http://127.0.0.1:${config.port}/#token=${consoleToken}`);
   console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${config.grok.model} / ${config.grok.reasoningEffort})…`);
   scheduler.start();
+  soloRunner.start();
   if (config.memory.enabled && memoryService.isInstalled()) {
     memoryService.ensureRunning().then((st) => {
       console.log(`[qq-companion] 本地 A_Memorix 就绪 (gRPC=${st.grpcPort}, HTTP=${st.httpPort})`);

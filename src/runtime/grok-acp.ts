@@ -275,7 +275,8 @@ export function buildGrokChildEnv(
   };
 }
 
-export const DISALLOWED_BUILTIN_TOOLS = 'web_search,web_fetch,image_edit,image_gen';
+export const DISALLOWED_BUILTIN_TOOLS =
+  'web_search,web_fetch,image_edit,image_gen,scheduler_create,scheduler_list,scheduler_delete';
 
 export function buildGrokAgentArgs(opts: {
   pluginDir: string;

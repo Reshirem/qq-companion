@@ -79,6 +79,10 @@ export const TRIGGER_LABELS = {
   'qq-p2': 'QQ P2 热群',
   'qq-p3': 'QQ P3 冷群',
   'decision-gate': '守门员判定',
+  'solo-life': '独处探索',
+  'self-intent': '自预约提醒',
+  'self-thought': '念头交接',
+  'dev-done': '开发完成回报',
   compact: '记忆压缩',
 };
 

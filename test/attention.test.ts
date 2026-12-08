@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.ts';
+import { LifeStore } from '../src/life/store.ts';
 import type { IncomingQQEvent } from '../src/qq/channel.ts';
 import type { EvalTrigger } from '../src/runtime/eval-store.ts';
 import { AttentionScheduler, formatMetadataWakePrompt, type RuntimeLike } from '../src/scheduler/attention.ts';
@@ -481,4 +482,272 @@ test('P1 strong wake re-confirms after mid-turn timeout when unread cleared with
   assert.equal(sched.getStatus().pendingCount, 0);
 
   sched.stop();
+});
+
+test('formatMetadataWakePrompt differentiates P1/P2/P3 tiers, filters machine gate tags, and formats/expires state age', () => {
+  const nowMs = Date.parse('2026-12-07T08:05:00Z');
+  const p1 = formatMetadataWakePrompt(
+    [{ key: 'private:88888', priority: 1, reason: 'private', userId: '88888', messageId: '101', seq: 1, unreadCount: 1, at: nowMs }],
+    { nowMs, statusText: '刚醒有点困', statusUpdatedAt: nowMs - 45 * 60_000, statusUpdatedBy: 'solo' },
+  );
+  const p1Expired = formatMetadataWakePrompt(
+    [{ key: 'private:88888', priority: 1, reason: 'private', userId: '88888', messageId: '101', seq: 1, unreadCount: 1, at: nowMs }],
+    { nowMs, statusText: '昨晚半夜状态', statusUpdatedAt: nowMs - 7 * 3_600_000, statusUpdatedBy: 'solo' },
+  );
+  const p2 = formatMetadataWakePrompt([
+    { key: 'group:60001', priority: 2, reason: 'groupFollowup', userId: '20002', messageId: '102', seq: 2, unreadCount: 2, at: nowMs, gateReason: '延续刚才游戏话题' },
+  ]);
+  const p3 = formatMetadataWakePrompt([
+    { key: 'group:60001', priority: 3, reason: 'groupActivity', userId: '20002', messageId: '103', seq: 3, unreadCount: 3, at: nowMs, gateReason: '聊到AI工具兴趣点' },
+  ]);
+  const p3MachineTag = formatMetadataWakePrompt([
+    { key: 'group:60001', priority: 3, reason: 'groupActivity', userId: '20002', messageId: '104', seq: 4, unreadCount: 3, at: nowMs, gateReason: 'systemone:ignore' },
+  ]);
+
+  assert.ok(p1.includes('上次独处自记（45分钟前）：刚醒有点困'));
+  assert.ok(!p1.includes('当下状态：'));
+  assert.ok(p1.includes('有人直接找你'));
+  assert.ok(!p1.includes('觉得无需插嘴可直接安静收尾'));
+  assert.ok(!p1Expired.includes('昨晚半夜状态'));
+  assert.ok(p2.includes('观察提示：延续刚才游戏话题'));
+  assert.ok(p2.includes('接着刚才的话题'));
+  assert.ok(p3.includes('观察提示：聊到AI工具兴趣点'));
+  assert.ok(p3.includes('余光瞥见'));
+  assert.ok(!p3MachineTag.includes('systemone:ignore'));
+  assert.ok(!p3MachineTag.includes('观察提示'));
+});
+
+test('AttentionScheduler delivers due intents and eligible thoughts respecting sleepSchedule, whitelist, and reply unlock', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.qq.ownerQQ = '88888';
+  cfg.autonomy.proactiveAllowPrivate = true;
+  cfg.autonomy.proactiveAllowGroups = ['60001'];
+  cfg.autonomy.proactiveCooldownMin = 60;
+  cfg.autonomy.requireReplyBeforeFollowup = true;
+
+  let now = Date.parse('2026-12-07T09:00:00Z');
+  const lifeStore = new LifeStore(':memory:', { now: () => now });
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ rootDir: ROOT, getConfig: () => cfg });
+
+  runtime.sendPrompt = async (text, options) => {
+    runtime.prompts.push({ text, trigger: options?.trigger });
+    if (options?.trigger === 'self-thought') {
+      // Simulate foreground sending a reply to group:60001
+      channel.lastReply.set('group:60001', now + 500);
+    }
+    return { stopReason: 'end_turn' };
+  };
+
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    lifeStore,
+    initialSleeping: true,
+    now: () => now,
+  });
+
+  try {
+    // Non-whitelisted group reminder (explicit promise) + unwhitelisted thought + whitelisted thought
+    const rem = lifeStore.createIntent({ kind: 'reminder', title: '喊大家打本', targetKey: 'group:99999', inMinutes: 0 });
+    const blockedTh = lifeStore.pushThought({ summary: '未白名单群想法', targetKey: 'group:99999', ttlHours: 6 });
+    const okTh = lifeStore.pushThought({ summary: '白名单群分享', targetKey: 'group:60001', mood: '好玩', ttlHours: 6 });
+    const secondTh = lifeStore.pushThought({ summary: '第二条等回应', targetKey: 'group:60001', ttlHours: 6 });
+
+    // While sleeping, QQ handoff stays held
+    assert.equal(await sched.flushProactive(), false);
+    assert.equal(runtime.prompts.length, 0);
+
+    // Waking up delivers due reminder FIRST (even though group:99999 is not in proactiveAllowGroups)
+    sched.start();
+    sched.setSleeping(false);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(runtime.prompts.length, 1);
+    assert.equal(runtime.prompts[0].trigger, 'self-intent');
+    assert.ok(runtime.prompts[0].text.includes('喊大家打本'));
+    assert.equal(lifeStore.getIntent(rem.id)?.status, 'triggered');
+
+    // Next proactive flush hands off whitelisted thought and marks sent + awaiting_reply
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(runtime.prompts[1].trigger, 'self-thought');
+    assert.equal(lifeStore.getThought(okTh.id)?.status, 'sent');
+    assert.equal(lifeStore.getThought(blockedTh.id)?.status, 'ready');
+
+    // Second thought for same group blocked by awaiting_reply until someone replies + cooldown passes
+    assert.equal(await sched.flushProactive(), false);
+    channel.emit('incoming', makeEvent({ key: 'group:60001', directWakeReason: null, seq: 99 }));
+    now += 61 * 60_000;
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(lifeStore.getThought(secondTh.id)?.status, 'sent');
+  } finally {
+    sched.stop();
+    lifeStore.close();
+  }
+});
+
+test('AttentionScheduler injects self_state once per updatedAt, retries on error, and resets on context_reset', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.qq.ownerQQ = '88888';
+
+  let now = Date.parse('2026-12-08T01:00:00Z');
+  const lifeStore = new LifeStore(':memory:', { now: () => now });
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ rootDir: ROOT, getConfig: () => cfg });
+
+  let failNext = true;
+  runtime.sendPrompt = async (text, options) => {
+    runtime.prompts.push({ text, trigger: options?.trigger });
+    if (failNext) {
+      failNext = false;
+      return { stopReason: 'error', errorText: 'boom' };
+    }
+    return { stopReason: 'end_turn' };
+  };
+
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    lifeStore,
+    retryBaseMs: 0,
+    now: () => now,
+  });
+
+  try {
+    sched.start();
+    lifeStore.updateState({ statusText: '刚整理完画画笔记', updatedBy: 'solo' });
+    now += 30 * 60_000;
+
+    // 1) Failed turn includes state but does NOT mark it consumed
+    channel.emit('incoming', makeEvent({ key: 'private:88888', directWakeReason: 'private', seq: 1, messageId: 'm1' }));
+    assert.equal(await sched.flush(), false);
+    assert.ok(runtime.prompts[0].text.includes('上次独处自记（30分钟前）：刚整理完画画笔记'));
+
+    // 2) Retry succeeds and consumes this updatedAt
+    now += 60_000;
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[1].text.includes('上次独处自记（31分钟前）：刚整理完画画笔记'));
+
+    // 3) Next turn with same updatedAt omits state
+    now += 5 * 60_000;
+    channel.emit('incoming', makeEvent({ key: 'private:88888', directWakeReason: 'private', seq: 2, messageId: 'm2' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(!runtime.prompts[2].text.includes('刚整理完画画笔记'));
+
+    // 4) context_reset clears dedup so still-fresh state is re-injected once
+    runtime.emit('context_reset', { reason: 'compaction' });
+    now += 5 * 60_000;
+    channel.emit('incoming', makeEvent({ key: 'private:88888', directWakeReason: 'private', seq: 3, messageId: 'm3' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[3].text.includes('刚整理完画画笔记'));
+
+    // 5) Updating state injects the new version once
+    now += 60_000;
+    lifeStore.updateState({ statusText: '出门买奶茶了', updatedBy: 'webui' });
+    now += 5 * 60_000;
+    channel.emit('incoming', makeEvent({ key: 'private:88888', directWakeReason: 'private', seq: 4, messageId: 'm4' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[4].text.includes('上次自记状态（5分钟前）：出门买奶茶了'));
+  } finally {
+    sched.stop();
+    lifeStore.close();
+  }
+});
+
+test('AttentionScheduler tracks owner authorization per turn and routes dev-done callbacks by targetKey and sleep state', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.qq.ownerQQ = '88888';
+
+  const now = Date.parse('2026-12-08T04:00:00Z');
+  const lifeStore = new LifeStore(':memory:', { now: () => now });
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ rootDir: ROOT, getConfig: () => cfg });
+  const observedAuth: boolean[] = [];
+  const notifiedIds: number[] = [];
+
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    lifeStore,
+    onDevNotified: (id) => notifiedIds.push(id),
+    now: () => now,
+  });
+
+  runtime.sendPrompt = async (text, options) => {
+    observedAuth.push(sched.isCurrentTurnOwnerAuthorized());
+    runtime.prompts.push({ text, trigger: options?.trigger });
+    return { stopReason: 'end_turn' };
+  };
+
+  try {
+    sched.start();
+    // Non-owner group mention -> NOT authorized for agy
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'atMention', seq: 1, messageId: 'd1' }));
+    assert.equal(await sched.flush(), true);
+    assert.equal(observedAuth[0], false);
+    assert.equal(sched.isCurrentTurnOwnerAuthorized(), true);
+
+    // Owner group mention -> authorized for agy
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '88888', directWakeReason: 'atMention', seq: 2, messageId: 'd2' }));
+    assert.equal(await sched.flush(), true);
+    assert.equal(observedAuth[1], true);
+
+    // Self-initiated solo dev job (no targetKey) turns into a self_thought
+    sched.setSleeping(true);
+    const baseJob = {
+      actor: 'solo' as const,
+      prompt: 'p',
+      cwd: 'C:\\proj',
+      model: 'gemini-4-neon-xhigh',
+      permissionMode: 'auto' as const,
+      sandbox: false,
+      conversationId: 'c1',
+      intentId: 0,
+      status: 'completed' as const,
+      summary: '构建通过',
+      errorText: '',
+      logTail: '',
+      usage: { inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 0 },
+      quotaWarning: '',
+      numTurns: 1,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now + 5000,
+      notifiedAt: 0,
+    };
+    sched.enqueueDevCompletion({ ...baseJob, id: 10, title: '独处实验', notifyTargetKey: '' });
+    assert.equal(lifeStore.listThoughts({ status: 'ready' }).length, 1);
+    assert.deepEqual(notifiedIds, [10]);
+
+    // While sleeping, QQ dev-done waits, while WebUI dev-done flushes immediately
+    sched.enqueueDevCompletion({ ...baseJob, id: 11, title: '群需求', notifyTargetKey: 'group:60001' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(runtime.prompts.length, 2);
+
+    sched.enqueueDevCompletion({ ...baseJob, id: 12, title: '控制台需求', notifyTargetKey: 'webui' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(runtime.prompts.length, 3);
+    assert.equal(runtime.prompts[2].trigger, 'dev-done');
+    assert.ok(runtime.prompts[2].text.includes('控制台需求'));
+    assert.deepEqual(notifiedIds, [10, 12]);
+
+    // Waking up delivers held QQ dev-done
+    sched.setSleeping(false);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(runtime.prompts.length, 4);
+    assert.equal(runtime.prompts[3].trigger, 'dev-done');
+    assert.ok(runtime.prompts[3].text.includes('group:60001'));
+    assert.deepEqual(notifiedIds, [10, 12, 11]);
+  } finally {
+    sched.stop();
+    lifeStore.close();
+  }
 });

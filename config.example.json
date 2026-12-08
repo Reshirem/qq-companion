@@ -52,6 +52,21 @@
       "wakeTime": ""
     }
   },
+  "autonomy": {
+    "enabled": false,
+    "minIntervalMin": 180,
+    "maxIntervalMin": 360,
+    "model": "",
+    "reasoningEffort": "",
+    "readOnlyGuard": true,
+    "timeoutMs": 300000,
+    "proactiveAllowPrivate": true,
+    "proactiveAllowGroups": [],
+    "proactiveCooldownMin": 180,
+    "maxDailyProactivePerKey": 2,
+    "requireReplyBeforeFollowup": true,
+    "defaultThoughtTtlHours": 12
+  },
   "llmProviders": {
     "providers": [
       {
@@ -102,5 +117,18 @@
     "maxResults": 5,
     "maxFetchChars": 5000,
     "timeoutMs": 25000
+  },
+  "dev": {
+    "enabled": false,
+    "cli": "agy",
+    "model": "gemini-4-neon-xhigh",
+    "permissionMode": "auto",
+    "sandbox": false,
+    "defaultProjectsDir": "state/grok-workspace/projects",
+    "maxConcurrent": 1,
+    "timeoutMin": 20,
+    "min5hPct": 20,
+    "minWeeklyPct": 15,
+    "usageCacheSec": 60
   }
 }

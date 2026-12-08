@@ -21,7 +21,7 @@ type McpContentBlock = { type: 'text'; text: string } | { type: 'image'; mimeTyp
 const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_status',
-    description: '查询当前桌面 QQ 通道、只读历史库就绪状态、登录账号及配置的 ownerQQ（号主账号，非 QQ 群主）标识。',
+    description: '查询当前桌面 QQ 通道与只读历史库状态。本机登录号只属于角色；ownerQQ 是号主自己的另一个 QQ（仅用于 isOwner 认人，不是本登录号，也不是群主）。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -41,7 +41,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_get_conversation_history',
     description:
-      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔仅表示配置的号主 ownerQQ，非 QQ 群主〕、isSelf、cards、forwardIds、replyTo、id:/seq: 及出场/提及人物的 people 画像字典）。推荐默认省略 count，系统会按未读量自动增量拉取并省略近期刚看过的重复消息与未变更人物画像；需要翻更早上下文时再传 count 或 messageId 或 includeSeen=true。读取最新页时自动标记已读。',
+      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔号主自己的另一个 QQ，即 ownerQQ，不是本登录号，也不是群主〕、isSelf、cards、forwardIds、replyTo、id:/seq: 及出场/提及人物的 people 画像字典）。推荐默认省略 count，系统会按未读量自动增量拉取并省略近期刚看过的重复消息与未变更人物画像；需要翻更早上下文时再传 count 或 messageId 或 includeSeen=true。读取最新页时自动标记已读。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -446,7 +446,10 @@ async function handleRequest(msg: Record<string, unknown>): Promise<void> {
     return;
   }
   if (method === 'ping') { sendFrame({ jsonrpc: '2.0', id, result: {} }); return; }
-  if (method === 'tools/list') { sendFrame({ jsonrpc: '2.0', id, result: { tools: TOOLS } }); return; }
+  if (method === 'tools/list') {
+    sendFrame({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    return;
+  }
   if (method === 'tools/call') {
     const toolName = String(params.name ?? '');
     const toolArgs = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;

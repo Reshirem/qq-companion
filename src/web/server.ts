@@ -10,6 +10,10 @@ import {
   saveConfig,
   type CompanionConfig,
 } from '../config.ts';
+import type { AgyDevRunner } from '../dev/agy-runner.ts';
+import type { DevJobStore } from '../dev/store.ts';
+import type { SoloLifeRunner } from '../life/solo-runner.ts';
+import type { LifeStore } from '../life/store.ts';
 import type { AMemorixGateway } from '../memory/a-memorix.ts';
 import type { AMemorixServiceManager } from '../memory/service.ts';
 import type { QQChannel } from '../qq/channel.ts';
@@ -21,6 +25,8 @@ import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 import type { DecisionGate } from '../scheduler/decision-gate.ts';
 import type { WebSearchService } from '../web-search/service.ts';
+import { handleDevRoutes } from './dev-routes.ts';
+import { buildLifeStatusSnapshot, handleLifeRoutes } from './life-routes.ts';
 import { handleMediaRoutes } from './media-routes.ts';
 import { handleMemoryRoutes } from './memory-routes.ts';
 import { handleQQRoutes, serializeSafeProviders } from './qq-routes.ts';
@@ -42,6 +48,10 @@ export interface WebServerDeps {
   webSearch?: WebSearchService;
   scheduler?: AttentionScheduler;
   decisionGate?: DecisionGate;
+  lifeStore?: LifeStore;
+  soloRunner?: SoloLifeRunner;
+  devStore?: DevJobStore;
+  devRunner?: AgyDevRunner;
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -138,8 +148,25 @@ export function createWebServer(deps: WebServerDeps): http.Server {
   for (const evName of ['status', 'turn_start', 'text_delta', 'thought_delta', 'tool_call', 'tool_update', 'turn_end']) {
     deps.runtime.on(evName, (payload: unknown) => broadcast(evName, payload));
   }
+  const broadcastLife = () => {
+    const snap = buildLifeStatusSnapshot({
+      getConfig: deps.getConfig,
+      lifeStore: deps.lifeStore,
+      soloRunner: deps.soloRunner,
+      qqChannel: deps.qqChannel,
+    });
+    if (snap) broadcast('life_status', snap);
+  };
   deps.qqChannel?.on('status', (payload: unknown) => broadcast('qq_status', payload));
   deps.scheduler?.on('status', (payload: unknown) => broadcast('scheduler_status', payload));
+  deps.soloRunner?.on('status', () => broadcastLife());
+  for (const evName of ['solo_turn_start', 'solo_text_delta', 'solo_thought_delta', 'solo_tool_call', 'solo_tool_update', 'solo_turn_end']) {
+    deps.soloRunner?.on(evName, (payload: unknown) => broadcast(evName, payload));
+  }
+  deps.devRunner?.on('status', (payload: unknown) => broadcast('dev_status', payload));
+  deps.devRunner?.on('job_start', (payload: unknown) => broadcast('dev_job_start', payload));
+  deps.devRunner?.on('job_log', (payload: unknown) => broadcast('dev_job_log', payload));
+  deps.devRunner?.on('job_done', (payload: unknown) => broadcast('dev_job_done', payload));
 
   const keepalive = setInterval(() => {
     for (const res of sseClients) {
@@ -223,6 +250,13 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           memoryService: deps.memoryService ? await deps.memoryService.getStatus() : null,
           webSearch: deps.webSearch?.getStatus() ?? null,
           people: deps.peopleStore?.getStats() ?? null,
+          life: buildLifeStatusSnapshot({
+            getConfig: deps.getConfig,
+            lifeStore: deps.lifeStore,
+            soloRunner: deps.soloRunner,
+            qqChannel: deps.qqChannel,
+          }),
+          dev: deps.devRunner?.getStatus() ?? null,
           config: {
             port: cfg.port,
             activeRole: cfg.activeRole,
@@ -230,6 +264,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
             grok: cfg.grok,
             qq: cfg.qq,
             scheduler: cfg.scheduler,
+            autonomy: cfg.autonomy,
+            dev: cfg.dev,
             decisionGate: cfg.decisionGate,
             providers: serializeSafeProviders(cfg),
           },
@@ -389,6 +425,37 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           'Cache-Control': 'no-store',
         });
         res.end(content);
+        return;
+      }
+
+      if (
+        await handleDevRoutes(req, res, url, {
+          rootDir: deps.rootDir,
+          getConfig: deps.getConfig,
+          setConfig: deps.setConfig,
+          devStore: deps.devStore,
+          devRunner: deps.devRunner,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleLifeRoutes(req, res, url, {
+          rootDir: deps.rootDir,
+          getConfig: deps.getConfig,
+          setConfig: deps.setConfig,
+          lifeStore: deps.lifeStore,
+          soloRunner: deps.soloRunner,
+          qqChannel: deps.qqChannel,
+          scheduler: deps.scheduler,
+          onLifeChange: broadcastLife,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
         return;
       }
 

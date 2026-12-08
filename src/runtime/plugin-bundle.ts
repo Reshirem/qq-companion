@@ -10,6 +10,7 @@ export interface McpServerEntry {
 export interface PluginBundleOptions {
   rootDir: string;
   readOnlyGuard: boolean;
+  pluginDirName?: string;
   mcpServers?: Record<string, McpServerEntry>;
 }
 
@@ -32,6 +33,12 @@ const BLOCKED_SHELL = new Set([
   'pwsh',
   'shell',
   'monitor',
+]);
+
+const BLOCKED_SCHEDULER = new Set([
+  'scheduler_create',
+  'scheduler_list',
+  'scheduler_delete',
 ]);
 
 const WORKSPACE_WRITE_TOOLS = new Set([
@@ -85,6 +92,11 @@ if (BLOCKED_SHELL.has(toolName)) {
     decision: 'deny',
     reason: '主会话禁止执行终端或后台脚本命令。',
   }) + '\\n');
+} else if (BLOCKED_SCHEDULER.has(toolName)) {
+  process.stdout.write(JSON.stringify({
+    decision: 'deny',
+    reason: '禁止使用 CLI 内置定时器，请统一使用 life MCP 的 self_schedule_* 管理预约提醒。',
+  }) + '\\n');
 } else if (WORKSPACE_WRITE_TOOLS.has(toolName)) {
   const inputObj = toolInput && typeof toolInput === 'object' ? toolInput : {};
   const rawPath =
@@ -111,7 +123,11 @@ if (BLOCKED_SHELL.has(toolName)) {
 
 export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBundlePaths {
   const stateDir = path.join(options.rootDir, 'state');
-  const pluginDir = path.join(stateDir, 'grok-plugin');
+  const rawDirName = String(options.pluginDirName ?? 'grok-plugin').trim();
+  const safeDirName = /^[A-Za-z0-9._-]+$/.test(rawDirName) && rawDirName !== '.' && rawDirName !== '..'
+    ? rawDirName
+    : 'grok-plugin';
+  const pluginDir = path.join(stateDir, safeDirName);
   const workspaceDir = path.join(stateDir, 'grok-workspace');
 
   fs.mkdirSync(path.join(pluginDir, '.claude-plugin'), { recursive: true });
