@@ -161,6 +161,35 @@ def read(db, action, params, account, self_uid):
             if len(cards) >= limit:
                 break
         return cards
+    if action == "range":
+        table = TABLES[params["kind"]]
+        peer_expr = peer_column(table)
+        peer = int(params["peer"])
+        count = max(1, min(500, int(params.get("count", 200))))
+        after_sec = int(params.get("afterUnixSec", 0))
+        after_id = str(params.get("afterNativeId", "") or "").strip()
+        if after_id:
+            sql = (
+                f"SELECT [40001] FROM {table} WHERE {peer_expr}=? AND ([40050],[40001]) > (?,?) "
+                f"ORDER BY [40050] ASC,[40001] ASC LIMIT ?"
+            )
+            bind = [peer, after_sec, int(after_id), count]
+        else:
+            sql = (
+                f"SELECT [40001] FROM {table} WHERE {peer_expr}=? AND [40050] > ? "
+                f"ORDER BY [40050] ASC,[40001] ASC LIMIT ?"
+            )
+            bind = [peer, after_sec, count]
+        ids = [row[0] for row in db.execute(sql, bind)]
+        rows = [
+            db.execute(
+                f"SELECT [40001],[40033],[40050],[40800],[40027] FROM {table} WHERE [40001]=? AND {peer_expr}=?",
+                (mid, peer),
+            ).fetchone()
+            for mid in ids
+        ]
+        reply_cache = {}
+        return [format_row(db, table, peer, row, account, self_uid, reply_cache=reply_cache) for row in rows if row]
     if action != "history":
         raise ValueError("未知的 QQ 数据库查询")
     table = TABLES[params["kind"]]

@@ -14,8 +14,7 @@ import type { AgyDevRunner } from '../dev/agy-runner.ts';
 import type { DevJobStore } from '../dev/store.ts';
 import type { SoloLifeRunner } from '../life/solo-runner.ts';
 import type { LifeStore } from '../life/store.ts';
-import type { AMemorixGateway } from '../memory/a-memorix.ts';
-import type { AMemorixServiceManager } from '../memory/service.ts';
+import type { MemoryStore } from '../memory/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
@@ -43,8 +42,7 @@ export interface WebServerDeps {
   mediaService?: QQMediaService;
   marketStickers?: MarketStickerStore;
   peopleStore?: PeopleStore;
-  memoryGateway?: AMemorixGateway;
-  memoryService?: AMemorixServiceManager;
+  memoryStore?: MemoryStore;
   webSearch?: WebSearchService;
   scheduler?: AttentionScheduler;
   decisionGate?: DecisionGate;
@@ -239,15 +237,14 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (req.method === 'GET' && pathname === '/api/status') {
         const roles = listRoleCards(deps.rootDir, cfg);
-        const promptInfo = buildSystemPrompt(deps.rootDir, cfg);
+        const promptInfo = buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true });
         sendJson(res, 200, {
           runtime: deps.runtime.getStatus(),
           activeTurn: deps.runtime.getActiveTurn?.() ?? null,
           qq: deps.qqChannel?.getStatus() ?? null,
           scheduler: deps.scheduler?.getStatus() ?? null,
-          decisionRoleProfile: deps.decisionGate?.getRoleProfileStatus() ?? null,
-          memory: deps.memoryGateway?.getStatus() ?? null,
-          memoryService: deps.memoryService ? await deps.memoryService.getStatus() : null,
+          decisionBaseRole: deps.decisionGate?.getBaseRoleSnapshot() ?? null,
+          memory: deps.memoryStore?.getStatus() ?? null,
           webSearch: deps.webSearch?.getStatus() ?? null,
           people: deps.peopleStore?.getStats() ?? null,
           life: buildLifeStatusSnapshot({
@@ -273,6 +270,9 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           promptMeta: {
             coreBytes: promptInfo.coreBytes,
             roleBytes: promptInfo.roleBytes,
+            baseRoleBytes: promptInfo.baseRoleBytes,
+            extendedRoleBytes: promptInfo.extendedRoleBytes,
+            hasExtendedRole: promptInfo.hasExtendedRole,
             coreOverBudget: promptInfo.coreOverBudget,
           },
           stats: deps.evalStore.getStats(),
@@ -281,7 +281,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       }
 
       if (req.method === 'GET' && pathname === '/api/prompt') {
-        sendJson(res, 200, buildSystemPrompt(deps.rootDir, cfg));
+        sendJson(res, 200, buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true }));
         return;
       }
 
@@ -338,7 +338,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         const activeRole = String(body.activeRole ?? '').trim();
         const resetSession = body.resetSession === true;
         const nextCfg: CompanionConfig = { ...cfg, activeRole };
-        const built = buildSystemPrompt(deps.rootDir, nextCfg);
+        const built = buildSystemPrompt(deps.rootDir, nextCfg, { includeExtended: true });
         const status = await deps.runtime.reloadSystemPrompt(
           {
             systemPrompt: built.prompt,
@@ -355,13 +355,13 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         sendJson(res, 200, {
           ok: true,
           runtime: status,
-          decisionRoleProfile: deps.decisionGate?.getRoleProfileStatus() ?? null,
+          decisionBaseRole: deps.decisionGate?.getBaseRoleSnapshot() ?? null,
         });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/runtime/session/reset') {
-        const built = buildSystemPrompt(deps.rootDir, cfg);
+        const built = buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true });
         const status = await deps.runtime.reloadSystemPrompt(
           {
             systemPrompt: built.prompt,
@@ -447,6 +447,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
+          runtime: deps.runtime,
+          evalStore: deps.evalStore,
           lifeStore: deps.lifeStore,
           soloRunner: deps.soloRunner,
           qqChannel: deps.qqChannel,
@@ -478,8 +480,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
           peopleStore: deps.peopleStore,
-          memoryGateway: deps.memoryGateway,
-          memoryService: deps.memoryService,
+          memoryStore: deps.memoryStore,
           readJsonBody,
           sendJson,
         })

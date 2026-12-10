@@ -34,6 +34,13 @@ export interface QQTransportLike extends EventEmitter {
     anchorId?: string;
     reverseOrder?: boolean;
   }): Promise<RawQQMessage[]>;
+  getHistoryRange?(params: {
+    kind: QQChatKind;
+    peerId: string;
+    afterUnixSec: number;
+    afterNativeId?: string;
+    count?: number;
+  }): Promise<RawQQMessage[]>;
   catchup(params: {
     kind: QQChatKind;
     start: number;
@@ -59,6 +66,7 @@ export interface IncomingQQEvent {
   time: number;
   unreadCount: number;
   directWakeReason: string | null;
+  replyTargetIsSelf?: boolean;
   isPoke: boolean;
 }
 
@@ -88,6 +96,7 @@ export interface QQChannelOptions {
   transport?: QQTransportLike;
   openReminders?: (file: string) => NativeRemindersStore;
   peopleStore?: PeopleStore;
+  getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
   now?: () => number;
 }
 
@@ -98,7 +107,7 @@ const MAX_SEEN_IN_CONTEXT_IDS = 120;
 
 function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHistoryReadAt'>, now: number): number {
   const recent = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
-  if (recent) return Math.min(500, Math.max(3, conv.unreadCount + 2));
+  if (recent) return Math.min(500, Math.max(8, conv.unreadCount + 4));
   return Math.min(500, Math.max(12, conv.unreadCount + 5));
 }
 
@@ -118,6 +127,7 @@ export class QQChannel extends EventEmitter {
   private readonly getSecrets: () => readonly string[];
   private readonly openRemindersFn: (file: string) => NativeRemindersStore;
   private readonly peopleStore?: PeopleStore;
+  private readonly getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
   private readonly nowFn: () => number;
   private readonly injectedTransport: boolean;
   private transport: QQTransportLike | null = null;
@@ -125,6 +135,7 @@ export class QQChannel extends EventEmitter {
   private reminders: NativeRemindersStore | null = null;
   private bufferId: string = randomUUID();
   private conversations = new Map<string, ConvState>();
+  private hintedMemoryScopes = new Map<string, number>();
   private started = false;
 
   constructor(options: QQChannelOptions) {
@@ -134,6 +145,7 @@ export class QQChannel extends EventEmitter {
     this.getSecrets = options.getSecrets;
     this.openRemindersFn = options.openReminders ?? openNativeReminders;
     this.peopleStore = options.peopleStore;
+    this.getMemoryScopeMeta = options.getMemoryScopeMeta;
     this.nowFn = options.now ?? (() => Date.now());
     this.injectedTransport = Boolean(options.transport);
     if (options.transport) this.transport = options.transport;
@@ -141,6 +153,7 @@ export class QQChannel extends EventEmitter {
 
   /** Clear per-conversation context dedup caches (called after session compaction or reset). */
   resetReadContextCache(): void {
+    this.hintedMemoryScopes.clear();
     for (const conv of this.conversations.values()) {
       conv.lastHistoryReadAt = 0;
       conv.seenInContextIds = [];
@@ -409,6 +422,7 @@ export class QQChannel extends EventEmitter {
       time,
       unreadCount: conv.unreadCount,
       directWakeReason,
+      replyTargetIsSelf: extracted.replyTargetIsSelf,
       isPoke,
     };
     this.emit('incoming', incoming);
@@ -625,6 +639,19 @@ export class QQChannel extends EventEmitter {
       people = filtered;
     }
 
+    let memoryHint = '';
+    if (this.getMemoryScopeMeta && cfg.memory.enabled) {
+      const lastHintAt = this.hintedMemoryScopes.get(key) ?? 0;
+      if (!lastHintAt || now - lastHintAt > PEOPLE_RECENT_WINDOW_MS) {
+        const meta = this.getMemoryScopeMeta(key);
+        if (meta?.exists && meta.bytes > 0) {
+          const kb = meta.bytes >= 1024 ? `${(meta.bytes / 1024).toFixed(1)} KB` : `${meta.bytes} B`;
+          memoryHint = `已存长期笔记（${kb}），涉及旧事或背景可调用 memory_read(target="${key}")`;
+          this.hintedMemoryScopes.set(key, now);
+        }
+      }
+    }
+
     return {
       key,
       name: conv.name || peerId,
@@ -632,9 +659,40 @@ export class QQChannel extends EventEmitter {
       ...(omittedSeen > 0 ? { omittedSeen } : {}),
       ...(previousHandledAt ? { previousHandledAgo: describeAge(previousHandledAt, now) } : {}),
       ...(conv.lastAiReplyAt ? { lastAiReplyAgo: describeAge(conv.lastAiReplyAt, now) } : {}),
+      ...(memoryHint ? { memoryHint } : {}),
       ...(people && Object.keys(people).length ? { people } : {}),
       messages,
     };
+  }
+
+  /**
+   * Read-only chronological scan directly against the live NTQQ database for background memory consolidation.
+   * Never mutates unread queues, seenInContextIds, or reminder watermarks.
+   */
+  async readScopeMessagesSince(
+    rawKey: string,
+    cursor: { afterUnixSec: number; afterNativeId?: string },
+    limit = 300,
+  ): Promise<Array<{ nativeId: string; unixSec: number; message: ModelMessageView }>> {
+    const { key, kind, peerId } = parseQQKey(rawKey);
+    if (!this.isAllowed(kind, peerId)) return [];
+    if (!this.transport?.getHistoryRange) return [];
+    const rows = await this.transport.getHistoryRange({
+      kind,
+      peerId,
+      afterUnixSec: cursor.afterUnixSec,
+      afterNativeId: cursor.afterNativeId ?? '',
+      count: Math.max(1, Math.min(500, Math.round(limit))),
+    });
+    const cfg = this.getConfig();
+    const selfId = this.transport.account;
+    return rows.map((row) => {
+      const nativeId = String(row.message_id ?? '');
+      const rawTime = Number(row.time ?? 0);
+      const unixSec = rawTime > 1e11 ? Math.floor(rawTime / 1000) : Math.max(0, Math.floor(rawTime));
+      const message = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 1200 });
+      return { nativeId, unixSec, message };
+    });
   }
 
   async getRecentContext(key: string, count = 10): Promise<{ messages: ModelMessageView[]; lastAiReplyAgo: string; unreadCount: number }> {

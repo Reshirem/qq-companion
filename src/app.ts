@@ -12,8 +12,7 @@ import { AgyDevRunner } from './dev/agy-runner.ts';
 import { DevJobStore } from './dev/store.ts';
 import { SoloLifeRunner } from './life/solo-runner.ts';
 import { LifeStore } from './life/store.ts';
-import { AMemorixGateway } from './memory/a-memorix.ts';
-import { AMemorixServiceManager } from './memory/service.ts';
+import { MemoryStore } from './memory/store.ts';
 import { QQChannel } from './qq/channel.ts';
 import { MarketStickerStore } from './qq/market-stickers.ts';
 import { QQMediaService } from './qq/media-service.ts';
@@ -32,7 +31,7 @@ const ROOT = path.resolve(__dirname, '..');
 let config = loadConfig(ROOT);
 const consoleToken = ensureConsoleToken(ROOT, config);
 const savedState = loadRuntimeState(ROOT);
-const promptInfo = buildSystemPrompt(ROOT, config);
+const promptInfo = buildSystemPrompt(ROOT, config, { includeExtended: true });
 
 if (promptInfo.coreOverBudget) {
   console.warn(`[warn] prompts/core.md (${promptInfo.coreBytes} B) 超过 5 KB 硬预算，请及时精简。`);
@@ -70,6 +69,7 @@ const dbPath = path.join(ROOT, 'state', 'companion.sqlite');
 const evalStore = new EvalStore(dbPath, getSecrets);
 const lifeStore = new LifeStore(dbPath);
 const devStore = new DevJobStore(dbPath, { getSecrets });
+const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
 
 const runtime = new GrokAcpRuntime({
   cli: config.grok.cli,
@@ -83,19 +83,55 @@ const runtime = new GrokAcpRuntime({
   roleBytes: promptInfo.roleBytes,
   coreOverBudget: promptInfo.coreOverBudget,
   sessionId: savedState.sessionId,
+  pendingCarryover: savedState.pendingCarryover,
   evalStore: config.eval.enabled ? evalStore : undefined,
   onSessionIdChange: (sessionId) => saveRuntimeState(ROOT, { sessionId }),
+  onCarryoverChange: (pendingCarryover) => saveRuntimeState(ROOT, { pendingCarryover }),
 });
 
 const peopleStore = new PeopleStore(path.join(ROOT, 'state', 'qq-people.json'));
-const memoryGateway = new AMemorixGateway({ getConfig: () => config });
-const memoryService = new AMemorixServiceManager({ rootDir: ROOT });
 const webSearch = new WebSearchService({ getConfig: () => config });
-const qqChannel = new QQChannel({ rootDir: ROOT, getConfig: () => config, getSecrets, peopleStore });
+const qqChannel = new QQChannel({
+  rootDir: ROOT,
+  getConfig: () => config,
+  getSecrets,
+  peopleStore,
+  getMemoryScopeMeta: (key) => memoryStore.getScopeMeta(key),
+});
 runtime.on('context_reset', () => qqChannel.resetReadContextCache());
 const marketStickers = new MarketStickerStore({ rootDir: ROOT });
 const mediaService = new QQMediaService({ channel: qqChannel, marketStickers, peopleStore });
 const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
+
+let pendingPromptReload = false;
+function schedulePromptReload(): void {
+  const apply = () => {
+    pendingPromptReload = false;
+    const built = buildSystemPrompt(ROOT, config, { includeExtended: true });
+    runtime
+      .reloadSystemPrompt(
+        {
+          systemPrompt: built.prompt,
+          roleName: built.roleName,
+          coreBytes: built.coreBytes,
+          roleBytes: built.roleBytes,
+          coreOverBudget: built.coreOverBudget,
+        },
+        { resetSession: false },
+      )
+      .catch((err: unknown) => {
+        console.warn(`[prompt-optimize] 热重载系统提示词失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+  };
+  const st = runtime.getStatus().state;
+  if (st === 'busy' || st === 'starting') {
+    if (pendingPromptReload) return;
+    pendingPromptReload = true;
+    runtime.once('turn_end', () => apply());
+    return;
+  }
+  apply();
+}
 
 const scheduler = new AttentionScheduler({
   getConfig: () => config,
@@ -120,9 +156,14 @@ const devRunner = new AgyDevRunner({
 const soloRunner = new SoloLifeRunner({
   rootDir: ROOT,
   getConfig: () => config,
+  setConfig: (next) => { config = next; },
+  getSecrets,
   lifeStore,
+  memoryStore,
+  qqChannel,
   evalStore,
   onThoughtsReady: () => scheduler.notifyProactiveReady(),
+  onPromptFilesChanged: () => schedulePromptReload(),
 });
 
 const server = createWebServer({
@@ -136,8 +177,7 @@ const server = createWebServer({
   mediaService,
   marketStickers,
   peopleStore,
-  memoryGateway,
-  memoryService,
+  memoryStore,
   webSearch,
   scheduler,
   decisionGate,
@@ -158,6 +198,7 @@ function shutdown(signal: string): void {
   qqChannel.stop();
   peopleStore.flush();
   runtime.stop();
+  memoryStore.close();
   devStore.close();
   lifeStore.close();
   evalStore.close();
@@ -171,15 +212,10 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`[qq-companion] 控制台已启动：http://127.0.0.1:${config.port}/#token=${consoleToken}`);
   console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${config.grok.model} / ${config.grok.reasoningEffort})…`);
+  const memSt = memoryStore.getStatus();
+  console.log(`[qq-companion] 本地活页纸记忆就绪 (${memSt.docCount} 篇, ${(memSt.totalBytes / 1024).toFixed(1)} KB)`);
   scheduler.start();
   soloRunner.start();
-  if (config.memory.enabled && memoryService.isInstalled()) {
-    memoryService.ensureRunning().then((st) => {
-      console.log(`[qq-companion] 本地 A_Memorix 就绪 (gRPC=${st.grpcPort}, HTTP=${st.httpPort})`);
-    }).catch((err: unknown) => {
-      console.error(`[qq-companion] 本地 A_Memorix 启动失败：${err instanceof Error ? err.message : String(err)}`);
-    });
-  }
   if (config.qq.enabled) {
     qqChannel.start().catch((err: unknown) => {
       console.error(`[qq-companion] QQ 通道启动失败：${err instanceof Error ? err.message : String(err)}`);

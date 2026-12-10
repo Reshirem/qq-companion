@@ -381,6 +381,24 @@ export class NativeQQ extends EventEmitter {
     })) as RawQQMessage[];
   }
 
+  async getHistoryRange(params: {
+    kind: QQChatKind;
+    peerId: string;
+    afterUnixSec: number;
+    afterNativeId?: string;
+    count?: number;
+  }): Promise<RawQQMessage[]> {
+    if (!this.read) return [];
+    const count = Math.max(1, Math.min(500, Math.round(Number(params.count) || 200)));
+    return (await this.read('range', {
+      kind: params.kind,
+      peer: String(params.peerId),
+      afterUnixSec: Math.max(0, Math.floor(Number(params.afterUnixSec) || 0)),
+      afterNativeId: String(params.afterNativeId ?? '').trim(),
+      count,
+    })) as RawQQMessage[];
+  }
+
   async catchup(params: {
     kind: QQChatKind;
     start: number;

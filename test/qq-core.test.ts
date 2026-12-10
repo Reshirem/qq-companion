@@ -441,7 +441,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       message: [{ type: 'at', data: { qq: '10001' } }, { type: 'text', data: { text: '第五条' } }],
     });
     const list1 = channel.listConversations({ onlyUnread: true }) as { conversations: Array<{ suggestedReadCount: number }> };
-    assert.equal(list1.conversations[0].suggestedReadCount, 3);
+    assert.equal(list1.conversations[0].suggestedReadCount, 8);
 
     transport.historyRows = [
       { message_id: 'm5', user_id: '20002', time: 1750000050, message: [{ type: 'text', data: { text: '第五条' } }] },
@@ -474,7 +474,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       people?: Record<string, { impression?: string }>;
       messages: Array<{ messageId: string }>;
     };
-    assert.equal(requestedCounts[2], 3);
+    assert.equal(requestedCounts[2], 8);
     assert.deepEqual(
       h3.messages.map((m) => m.messageId),
       ['id:m6', 'id:m5'],

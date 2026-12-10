@@ -310,6 +310,13 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 400, { error: `供应商「${id}」正被决策守门员使用，请先切换守门员供应商后再删除` });
       return true;
     }
+    if (
+      cfg.autonomy.routines.memory_consolidate.providerId === id ||
+      cfg.autonomy.routines.prompt_optimize.providerId === id
+    ) {
+      ctx.sendJson(res, 400, { error: `供应商「${id}」正被后台定时任务使用，请先切换任务渠道后再删除` });
+      return true;
+    }
     const nextList = cfg.llmProviders.providers.filter((p) => p.id !== id);
     const nextCfg: CompanionConfig = { ...cfg, llmProviders: { providers: nextList } };
     ctx.setConfig(nextCfg);
@@ -336,23 +343,6 @@ export async function handleQQRoutes(
     if (req.method === 'POST' && pathname === '/api/scheduler/retry') {
       const status = ctx.scheduler.clearBackoff({ flushNow: true });
       ctx.sendJson(res, 200, { ok: true, scheduler: status });
-      return true;
-    }
-    if (req.method === 'POST' && pathname === '/api/scheduler/gate/distill') {
-      if (!ctx.decisionGate) {
-        ctx.sendJson(res, 503, { error: '决策守门员未初始化' });
-        return true;
-      }
-      const body = await ctx.readJsonBody(req);
-      const resDistill = await ctx.decisionGate.getRoleProfile({
-        forceRefresh: true,
-        providerId: typeof body.providerId === 'string' && body.providerId.trim() ? body.providerId.trim() : undefined,
-        model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
-      });
-      ctx.sendJson(res, 200, {
-        ...resDistill,
-        roleProfile: ctx.decisionGate.getRoleProfileStatus(),
-      });
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/scheduler/gate/test') {
@@ -388,13 +378,7 @@ export async function handleQQRoutes(
       if (body.timeoutMs !== undefined) gate.timeoutMs = clampInt(body.timeoutMs, gate.timeoutMs, 1000, 30_000);
       if (typeof body.includeImages === 'boolean') gate.includeImages = body.includeImages;
       if (typeof body.ignoreIdleLoneSticker === 'boolean') gate.ignoreIdleLoneSticker = body.ignoreIdleLoneSticker;
-      if (typeof body.roleProfileEnabled === 'boolean') gate.roleProfileEnabled = body.roleProfileEnabled;
-      if (typeof body.roleProfileProviderId === 'string') {
-        gate.roleProfileProviderId = body.roleProfileProviderId.trim().toLowerCase().slice(0, 64);
-      }
-      if (typeof body.roleProfileModel === 'string' && body.roleProfileModel.trim()) {
-        gate.roleProfileModel = body.roleProfileModel.trim().slice(0, 120);
-      }
+      if (typeof body.useBaseRoleCard === 'boolean') gate.useBaseRoleCard = body.useBaseRoleCard;
       if (typeof body.roleWakeHint === 'string') gate.roleWakeHint = body.roleWakeHint.trim().slice(0, 600);
 
       const reminders = { ...cfg.qq.reminders };
@@ -432,7 +416,7 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 200, {
         ok: true,
         decisionGate: gate,
-        decisionRoleProfile: ctx.decisionGate?.getRoleProfileStatus() ?? null,
+        decisionBaseRole: ctx.decisionGate?.getBaseRoleSnapshot() ?? null,
         schedulerConfig: sched,
         scheduler: ctx.scheduler.getStatus(),
       });

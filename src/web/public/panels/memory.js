@@ -5,69 +5,94 @@ import { apiFetch } from '../api.js';
 
 const html = htm.bind(h);
 
+const KIND_GROUPS = [
+  { kind: 'self', label: '自我笔记（self.md）' },
+  { kind: 'scope', label: '群聊 / 私聊（scopes/）' },
+  { kind: 'person', label: '人物备注（people/）' },
+  { kind: 'diary', label: '月度记录（diary/）' },
+];
+
+const TEXT_ENCODER = new TextEncoder();
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+}
+
+function fmtDateTime(ms) {
+  if (!ms) return '-';
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 export function MemoryPanel({ statusData, onRefresh, onError }) {
-  const [cfgDraft, setCfgDraft] = useState(null);
-  const [testResult, setTestResult] = useState(null);
+  const [docs, setDocs] = useState([]);
+  const [selectedTarget, setSelectedTarget] = useState('');
+  const [activeDoc, setActiveDoc] = useState(null);
+  const [editText, setEditText] = useState('');
+  const [newTargetInput, setNewTargetInput] = useState('');
   const [query, setQuery] = useState('');
-  const [origin, setOrigin] = useState('');
-  const [mode, setMode] = useState('SEARCH_MODE_SEARCH');
-  const [timeStart, setTimeStart] = useState('');
-  const [timeEnd, setTimeEnd] = useState('');
+  const [scopeFilter, setScopeFilter] = useState('');
   const [searchResult, setSearchResult] = useState(null);
-  const [newMem, setNewMem] = useState({ content: '', origin: 'assistant', tags: '', sourceContext: '' });
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
 
   const memStatus = statusData?.memory || null;
-  const memSvc = statusData?.memoryService || null;
+  const enabled = Boolean(memStatus?.enabled);
+  const liveBytes = TEXT_ENCODER.encode(editText).length;
+  const isDirty = Boolean(activeDoc && editText !== activeDoc.content);
 
-  async function controlLocalService(action) {
-    setBusy(true);
-    setNotice('');
+  async function loadIndex(keepSelection = true) {
     try {
-      await apiFetch(`/api/memory/service/${action}`, { method: 'POST' });
-      await onRefresh();
-      setNotice(action === 'start' ? '本地 A_Memorix 服务已启动' : action === 'stop' ? '本地 A_Memorix 服务已停止' : '本地 A_Memorix 服务已重启');
+      const res = await apiFetch('/api/memory/index?admin=1');
+      const items = res?.result?.items || [];
+      setDocs(items);
+      if (!keepSelection || !selectedTarget) {
+        const first = items[0]?.target || '';
+        if (first) await openTarget(first);
+      }
     } catch (err) {
       onError(err.message);
-    } finally {
-      setBusy(false);
+    }
+  }
+
+  async function openTarget(target) {
+    const clean = String(target || '').trim();
+    if (!clean) return;
+    setNotice('');
+    try {
+      const res = await apiFetch('/api/memory/read', {
+        method: 'POST',
+        body: { target: clean, admin: true },
+      });
+      const doc = res?.result;
+      if (!doc) return;
+      setSelectedTarget(doc.target);
+      setActiveDoc(doc);
+      setEditText(doc.content || '');
+    } catch (err) {
+      onError(err.message);
     }
   }
 
   useEffect(() => {
-    if (!memStatus) return;
-    setCfgDraft({
-      enabled: Boolean(memStatus.enabled),
-      baseUrl: memStatus.baseUrl || 'http://127.0.0.1:8080',
-      namespace: memStatus.namespace || 'qq-companion',
-      apiKey: '',
-      apiKeyEnv: memStatus.apiKeyEnv || 'AMEMORIX_API_KEY',
-      clearApiKey: false,
-      timeoutMs: Number(memStatus.timeoutMs ?? 45000),
-    });
-  }, [memStatus?.enabled, memStatus?.baseUrl, memStatus?.namespace, memStatus?.hasSavedConfigKey, memStatus?.apiKeyEnv, memStatus?.timeoutMs]);
+    loadIndex(false);
+  }, []);
 
-  async function saveMemoryConfig() {
-    if (!cfgDraft) return;
+  async function toggleEnabled(nextEnabled) {
     setBusy(true);
     setNotice('');
     try {
       await apiFetch('/api/memory/config', {
         method: 'POST',
-        body: {
-          enabled: cfgDraft.enabled,
-          baseUrl: cfgDraft.baseUrl,
-          namespace: cfgDraft.namespace,
-          apiKey: cfgDraft.apiKey,
-          apiKeyEnv: cfgDraft.apiKeyEnv,
-          clearApiKey: cfgDraft.clearApiKey,
-          timeoutMs: Number(cfgDraft.timeoutMs),
-        },
+        body: { enabled: nextEnabled },
       });
       await onRefresh();
-      setCfgDraft((prev) => (prev ? { ...prev, apiKey: '', clearApiKey: false } : prev));
-      setNotice('长期记忆（A_Memorix）配置已保存');
+      setNotice(nextEnabled ? '已启用本地长期记忆（MCP 工具已放行）' : '已关闭本地长期记忆（MCP 读写暂停，控制台仍可查看编辑）');
     } catch (err) {
       onError(err.message);
     } finally {
@@ -75,22 +100,14 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     }
   }
 
-  async function runTest() {
-    if (!cfgDraft) return;
+  async function rebuildIndex() {
     setBusy(true);
-    setTestResult(null);
+    setNotice('');
     try {
-      const res = await apiFetch('/api/memory/test', {
-        method: 'POST',
-        body: {
-          baseUrl: cfgDraft.baseUrl,
-          namespace: cfgDraft.namespace,
-          apiKey: cfgDraft.apiKey,
-          apiKeyEnv: cfgDraft.apiKeyEnv,
-          timeoutMs: Number(cfgDraft.timeoutMs),
-        },
-      });
-      setTestResult(res);
+      const res = await apiFetch('/api/memory/reindex', { method: 'POST' });
+      await onRefresh();
+      await loadIndex(true);
+      setNotice(`已完成 FTS5 全文索引重建（共 ${res.docCount ?? 0} 篇文档）`);
     } catch (err) {
       onError(err.message);
     } finally {
@@ -99,21 +116,24 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
   }
 
   async function runSearch() {
+    const q = query.trim();
+    if (!q) {
+      setSearchResult(null);
+      return;
+    }
     setBusy(true);
     setNotice('');
     try {
       const res = await apiFetch('/api/memory/search', {
         method: 'POST',
         body: {
-          query,
-          origin: origin || undefined,
-          mode,
-          timeStart: timeStart.trim() || undefined,
-          timeEnd: timeEnd.trim() || undefined,
+          query: q,
+          scope: scopeFilter.trim() || undefined,
           limit: 15,
+          admin: true,
         },
       });
-      setSearchResult(res.result);
+      setSearchResult(res?.result || { query: q, scope: scopeFilter.trim(), hits: [] });
     } catch (err) {
       onError(err.message);
     } finally {
@@ -121,23 +141,19 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     }
   }
 
-  async function saveNewMemory() {
-    if (!newMem.content.trim()) return;
+  async function saveDoc() {
+    if (!activeDoc) return;
     setBusy(true);
     setNotice('');
     try {
-      const tags = newMem.tags.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
-      const res = await apiFetch('/api/memory/save', {
+      await apiFetch('/api/memory/write', {
         method: 'POST',
-        body: {
-          content: newMem.content.trim(),
-          origin: newMem.origin,
-          tags,
-          metadata: newMem.sourceContext.trim() ? { sourceContext: newMem.sourceContext.trim() } : {},
-        },
+        body: { target: activeDoc.target, content: editText },
       });
-      setNewMem({ content: '', origin: 'assistant', tags: '', sourceContext: '' });
-      setNotice(`已写入长期记忆：${(res.result?.storedIds || []).join(', ')}`);
+      await onRefresh();
+      await loadIndex(true);
+      await openTarget(activeDoc.target);
+      setNotice(`已保存 ${activeDoc.relPath} 并更新索引`);
     } catch (err) {
       onError(err.message);
     } finally {
@@ -145,19 +161,35 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     }
   }
 
-  async function forgetMemory(memoryId) {
-    if (!confirm(`确定永久删除记忆 ${memoryId} 吗？`)) return;
+  async function deleteDoc() {
+    if (!activeDoc || !activeDoc.found) return;
+    if (!window.confirm(`确定删除长期记忆文件 ${activeDoc.relPath} 吗？删除后无法在页面直接恢复。`)) return;
     setBusy(true);
     setNotice('');
     try {
-      await apiFetch('/api/memory/forget', { method: 'POST', body: { memoryId, reason: 'Deleted in WebUI' } });
-      setNotice(`已删除记忆 ${memoryId}`);
-      if (searchResult) await runSearch();
+      const removedPath = activeDoc.relPath;
+      await apiFetch('/api/memory/delete', {
+        method: 'POST',
+        body: { target: activeDoc.target },
+      });
+      setActiveDoc(null);
+      setSelectedTarget('');
+      setEditText('');
+      await onRefresh();
+      await loadIndex(false);
+      setNotice(`已删除 ${removedPath}`);
     } catch (err) {
       onError(err.message);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleOpenNewTarget() {
+    const clean = newTargetInput.trim();
+    if (!clean) return;
+    await openTarget(clean);
+    setNewTargetInput('');
   }
 
   return html`
@@ -165,176 +197,145 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
       <div class="runtime-grid">
         ${notice ? html`<div class="ok-banner" style="grid-column:1 / -1">${notice}</div>` : null}
 
-        ${memSvc ? html`
-          <div class="card" style="grid-column:1 / -1">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>本地 A_Memorix 记忆服务（state/a-memorix）</h3>
-              <div class="topbar-group">
-                <span class="pill ${memSvc.running ? 'ok' : memSvc.installed ? 'warn' : ''}">
-                  ${memSvc.running ? '运行中' : memSvc.installed ? '已安装 · 未运行' : '未安装'}
-                </span>
-                <span class="pill mono ${memSvc.serverListening ? 'ok' : ''}">
-                  gRPC :${memSvc.grpcPort}${memSvc.serverPid ? ` (PID ${memSvc.serverPid})` : ''}
-                </span>
-                <span class="pill mono ${memSvc.gatewayHealthy ? 'ok' : ''}">
-                  HTTP :${memSvc.httpPort}${memSvc.gatewayPid ? ` (PID ${memSvc.gatewayPid})` : ''}
-                </span>
-              </div>
-            </div>
-            <div class="msg-meta mono">数据目录：${memSvc.stateDir}</div>
+        <div class="card" style="grid-column:1 / -1">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <h3>本地长期记忆（活页纸 Markdown + SQLite FTS5）</h3>
             <div class="topbar-group">
-              <button class="btn primary" disabled=${busy || !memSvc.installed || memSvc.running} onClick=${() => controlLocalService('start')}>启动服务</button>
-              <button class="btn" disabled=${busy || !memSvc.installed} onClick=${() => controlLocalService('restart')}>重启服务</button>
-              <button class="btn danger" disabled=${busy || !memSvc.installed || (!memSvc.running && !memSvc.serverPid && !memSvc.gatewayPid)} onClick=${() => controlLocalService('stop')}>停止服务</button>
+              <span class="pill ${enabled ? 'ok' : ''}">${enabled ? '已启用' : '已关闭'}</span>
+              <span class="pill mono">${memStatus?.docCount ?? docs.length} 篇 · ${fmtBytes(memStatus?.totalBytes ?? 0)}</span>
+              <button class="btn sm" disabled=${busy} onClick=${rebuildIndex}>重建索引</button>
+              <button class="btn sm" disabled=${busy} onClick=${() => { onRefresh(); loadIndex(true); }}>刷新</button>
             </div>
           </div>
-        ` : null}
-
-        ${cfgDraft ? html`
-          <div class="card" style="grid-column:1 / -1">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>A_Memorix 长期记忆网关（挂载独立 memory MCP · 5 个工具）</h3>
-              <span class="pill ${memStatus?.configured ? 'ok' : memStatus?.enabled ? 'warn' : ''}">
-                ${memStatus?.configured
-                  ? `已就绪 · ${memStatus.namespace}`
-                  : memStatus?.enabled
-                    ? (memStatus.error || '配置不完整')
-                    : '未启用'}
-              </span>
-            </div>
-
-            <div class="check-row">
-              <label>
-                <input type="checkbox" checked=${cfgDraft.enabled} onChange=${(e) => setCfgDraft({ ...cfgDraft, enabled: e.target.checked })} />
-                启用 A_Memorix 长期记忆
-              </label>
-            </div>
-
-            <div class="form-grid">
-              <label class="field">
-                <span>A_Memorix Gateway 地址</span>
-                <input class="mono" placeholder="http://127.0.0.1:8080" value=${cfgDraft.baseUrl} onInput=${(e) => setCfgDraft({ ...cfgDraft, baseUrl: e.target.value })} />
-              </label>
-              <label class="field">
-                <span>Namespace（可填 qq-bridge 复用旧记忆，或 qq-companion 独立空间）</span>
-                <div class="topbar-group">
-                  <input class="mono" style="flex:1" value=${cfgDraft.namespace} onInput=${(e) => setCfgDraft({ ...cfgDraft, namespace: e.target.value })} />
-                  <button class="btn sm mono" onClick=${() => setCfgDraft({ ...cfgDraft, namespace: 'qq-bridge' })}>qq-bridge</button>
-                  <button class="btn sm mono" onClick=${() => setCfgDraft({ ...cfgDraft, namespace: 'qq-companion' })}>qq-companion</button>
-                </div>
-              </label>
-              <label class="field">
-                <span>Namespace API Key（留空保持不变，绝不回显 · 当前：${memStatus?.hasApiKey ? (memStatus.keySource === 'env' ? memStatus.matchedEnv : '已保存') : '未配置'}）</span>
-                <input type="password" placeholder="粘贴 A_Memorix namespace API Key…" value=${cfgDraft.apiKey} onInput=${(e) => setCfgDraft({ ...cfgDraft, apiKey: e.target.value, clearApiKey: false })} />
-              </label>
-              <label class="field">
-                <span>环境变量回退名 / 请求超时(ms)</span>
-                <div class="topbar-group">
-                  <input class="mono" style="flex:1" value=${cfgDraft.apiKeyEnv} onInput=${(e) => setCfgDraft({ ...cfgDraft, apiKeyEnv: e.target.value })} />
-                  <input class="mono" style="width:96px" type="number" min="1000" max="120000" step="1000" value=${cfgDraft.timeoutMs} onInput=${(e) => setCfgDraft({ ...cfgDraft, timeoutMs: e.target.value })} />
-                </div>
-              </label>
-            </div>
-
-            ${memStatus?.hasSavedConfigKey ? html`
-              <div class="check-row">
-                <label>
-                  <input type="checkbox" checked=${cfgDraft.clearApiKey} onChange=${(e) => setCfgDraft({ ...cfgDraft, clearApiKey: e.target.checked, apiKey: e.target.checked ? '' : cfgDraft.apiKey })} />
-                  清除 config.json 中保存的 API Key（改用环境变量）
-                </label>
-              </div>
-            ` : null}
-
-            <div class="topbar-group">
-              <button class="btn primary" disabled=${busy} onClick=${saveMemoryConfig}>保存记忆配置</button>
-              <button class="btn" disabled=${busy} onClick=${runTest}>测试 A_Memorix 连通性</button>
-            </div>
-
-            ${testResult ? html`
-              <div class=${testResult.ok ? 'ok-banner' : 'error-banner'}>
-                ${testResult.ok
-                  ? `连通正常（${testResult.baseUrl} / ${testResult.namespace} · 耗时 ${testResult.latencyMs}ms · 样例命中 ${testResult.sampleHits ?? 0} 条）`
-                  : `连通失败（${testResult.latencyMs}ms）：${testResult.message}`}
-              </div>
-            ` : null}
+          <div class="check-row" style="margin-top:8px">
+            <label>
+              <input
+                type="checkbox"
+                checked=${enabled}
+                disabled=${busy}
+                onChange=${(e) => toggleEnabled(e.target.checked)}
+              />
+              启用长期记忆 MCP 工具（memory_index / memory_read / memory_search / memory_note）
+            </label>
           </div>
-        ` : null}
+          <div class="msg-meta" style="margin-top:4px;font-size:12px">
+            真源目录：<span class="mono">state/memory/</span>（可直接用外部编辑器修改，读取或检索时自动同步索引；聊天原文保留在只读 QQ 数据库，不重复拷贝）。
+          </div>
+        </div>
 
-        <div class="card">
-          <h3>检索与浏览长期记忆</h3>
-          <div class="topbar-group">
+        <div class="card" style="grid-column:1 / -1">
+          <h3>全文检索（支持中文 3 字以上 trigram 索引与 1～2 字子串回退）</h3>
+          <div style="display:grid;grid-template-columns:2fr 1fr auto auto;gap:8px;margin-top:8px">
             <input
-              style="flex:1;min-width:180px"
-              placeholder="输入自然语言关键词检索…"
+              placeholder="输入关键词（空格分隔多词）…"
               value=${query}
               onInput=${(e) => setQuery(e.target.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') runSearch(); }}
             />
-            <select value=${origin} onChange=${(e) => setOrigin(e.target.value)}>
-              <option value="">全部来源</option>
-              <option value="qq">qq</option>
-              <option value="assistant">assistant</option>
-            </select>
-            <select value=${mode} onChange=${(e) => setMode(e.target.value)}>
-              <option value="SEARCH_MODE_SEARCH">语义检索</option>
-              <option value="SEARCH_MODE_HYBRID">混合(词+时间)</option>
-              <option value="SEARCH_MODE_TIME">按时间</option>
-            </select>
-            <button class="btn primary" disabled=${busy} onClick=${runSearch}>检索</button>
+            <input
+              class="mono"
+              placeholder="可选作用域：self / group:群号 / private:QQ号"
+              value=${scopeFilter}
+              onInput=${(e) => setScopeFilter(e.target.value)}
+              onKeyDown=${(e) => { if (e.key === 'Enter') runSearch(); }}
+            />
+            <button class="btn primary" disabled=${busy || !query.trim()} onClick=${runSearch}>检索</button>
+            ${searchResult ? html`<button class="btn" onClick=${() => setSearchResult(null)}>清空</button>` : null}
           </div>
-
-          ${mode !== 'SEARCH_MODE_SEARCH' ? html`
-            <div class="form-grid">
-              <input class="mono" placeholder="起始 ISO 时间（如 2026-12-01T00:00:00Z）" value=${timeStart} onInput=${(e) => setTimeStart(e.target.value)} />
-              <input class="mono" placeholder="结束 ISO 时间（可选）" value=${timeEnd} onInput=${(e) => setTimeEnd(e.target.value)} />
-            </div>
-          ` : null}
-
           ${searchResult ? html`
-            <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto">
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto">
+              <div class="msg-meta mono">
+                关键词「${searchResult.query}」${searchResult.scope ? ` · 作用域 ${searchResult.scope}` : ''} · 命中 ${(searchResult.hits || []).length} 篇
+              </div>
               ${!(searchResult.hits || []).length
-                ? html`<div class="empty">没有命中相关记忆。</div>`
-                : (searchResult.hits || []).map((hit) => html`
-                  <div style="border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px">
+                ? html`<div class="empty">没有匹配的记忆片段</div>`
+                : searchResult.hits.map((hit) => html`
+                  <div
+                    style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer"
+                    onClick=${() => openTarget(hit.target)}
+                  >
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                      <span class="mono" style="font-size:11px;color:var(--muted)">
-                        ${hit.memoryId} · score=${Number(hit.score || 0).toFixed(2)} · origin=${hit.metadata?.origin || hit.source || '-'}
-                      </span>
-                      <button class="btn sm danger" disabled=${busy} onClick=${() => forgetMemory(hit.memoryId)}>删</button>
+                      <strong class="mono" style="font-size:12.5px">${hit.relPath}</strong>
+                      <span class="pill mono">${hit.target}</span>
                     </div>
-                    <div style="font-size:13px;white-space:pre-wrap">${hit.content}</div>
-                    ${hit.metadata?.sourceContext ? html`<div style="font-size:11px;color:var(--muted)">来源：${hit.metadata.sourceContext}</div>` : null}
+                    ${(hit.snippets || []).map((line) => html`
+                      <div style="font-size:12px;margin-top:4px;opacity:0.9;line-height:1.45">${line}</div>
+                    `)}
                   </div>
                 `)}
             </div>
-          ` : html`<div class="empty">输入关键词点「检索」查看当前 namespace 中的长期记忆。</div>`}
+          ` : null}
         </div>
 
-        <div class="card">
-          <h3>手动补录一条记忆</h3>
-          <label class="field">
-            <span>记忆正文</span>
-            <textarea rows="4" placeholder="写清人物、事实、来源和上下文…" value=${newMem.content} onInput=${(e) => setNewMem({ ...newMem, content: e.target.value })}></textarea>
-          </label>
-          <div class="form-grid">
-            <label class="field">
-              <span>来源类别</span>
-              <select value=${newMem.origin} onChange=${(e) => setNewMem({ ...newMem, origin: e.target.value })}>
-                <option value="assistant">assistant（角色自身/号主交代）</option>
-                <option value="qq">qq（来自 QQ 对话）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>标签（逗号分隔，可选）</span>
-              <input placeholder="例如 喜好, 约定" value=${newMem.tags} onInput=${(e) => setNewMem({ ...newMem, tags: e.target.value })} />
-            </label>
-          </div>
-          <label class="field">
-            <span>来源上下文（可选，QQ 记忆建议注明 group:群号 或 private:QQ号）</span>
-            <input placeholder="例如 private:123456 哥哥交代" value=${newMem.sourceContext} onInput=${(e) => setNewMem({ ...newMem, sourceContext: e.target.value })} />
-          </label>
-          <div class="topbar-group">
-            <button class="btn primary" disabled=${busy || !newMem.content.trim()} onClick=${saveNewMemory}>写入记忆</button>
+        <div class="card" style="grid-column:1 / -1">
+          <div style="display:grid;grid-template-columns:280px 1fr;gap:14px;min-height:420px">
+            <div style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:8px;padding:8px;max-height:600px;overflow:auto">
+              <div style="display:flex;gap:6px">
+                <input
+                  class="mono"
+                  style="font-size:12px"
+                  placeholder="新建/打开，如 group:12345"
+                  value=${newTargetInput}
+                  onInput=${(e) => setNewTargetInput(e.target.value)}
+                  onKeyDown=${(e) => { if (e.key === 'Enter') handleOpenNewTarget(); }}
+                />
+                <button class="btn sm" disabled=${busy || !newTargetInput.trim()} onClick=${handleOpenNewTarget}>打开</button>
+              </div>
+              ${KIND_GROUPS.map((grp) => {
+                const list = docs.filter((d) => d.kind === grp.kind);
+                return html`
+                  <div>
+                    <div class="msg-meta" style="font-size:11.5px;margin:4px 2px"><strong>${grp.label}</strong>（${list.length}）</div>
+                    ${!list.length
+                      ? html`<div style="font-size:11.5px;color:var(--muted);padding:2px 6px">暂无文件</div>`
+                      : list.map((d) => {
+                        const overSoft = d.softLimitBytes > 0 && d.bytes > d.softLimitBytes;
+                        return html`
+                          <button
+                            class="btn sm ${selectedTarget === d.target ? 'primary' : ''}"
+                            style="width:100%;justify-content:space-between;margin-bottom:4px;text-align:left;gap:6px"
+                            onClick=${() => openTarget(d.target)}
+                          >
+                            <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.target}</span>
+                            <span class="mono" style="font-size:11px;opacity:${overSoft ? '1' : '0.75'};color:${overSoft ? 'var(--warn, #e0a030)' : 'inherit'}">
+                              ${fmtBytes(d.bytes)}${d.softLimitBytes > 0 ? `/${fmtBytes(d.softLimitBytes)}` : ''}
+                            </span>
+                          </button>
+                        `;
+                      })}
+                  </div>
+                `;
+              })}
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+              ${activeDoc ? html`
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <div>
+                    <strong class="mono">${activeDoc.relPath}</strong>
+                    <span class="msg-meta mono" style="margin-left:8px;font-size:12px">
+                      ${fmtBytes(liveBytes)}${activeDoc.softLimitBytes > 0 ? ` / 软上限 ${fmtBytes(activeDoc.softLimitBytes)}` : ''}
+                      ${activeDoc.found ? ` · 更新于 ${fmtDateTime(activeDoc.updatedAt)}` : ' · 尚未创建（保存即新建）'}
+                    </span>
+                    ${isDirty ? html`<span class="pill warn" style="margin-left:6px">未保存</span>` : null}
+                  </div>
+                  <div class="topbar-group">
+                    <button class="btn sm primary" disabled=${busy || !isDirty} onClick=${saveDoc}>保存</button>
+                    <button class="btn sm" disabled=${busy || !isDirty} onClick=${() => setEditText(activeDoc.content || '')}>还原</button>
+                    ${activeDoc.found ? html`<button class="btn sm danger" disabled=${busy} onClick=${deleteDoc}>删除</button>` : null}
+                  </div>
+                </div>
+                <textarea
+                  class="mono"
+                  style="width:100%;flex:1;min-height:380px;resize:vertical;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;line-height:1.6"
+                  value=${editText}
+                  placeholder="在此编写或修订 Markdown 活页纸笔记…"
+                  onInput=${(e) => setEditText(e.target.value)}
+                ></textarea>
+              ` : html`
+                <div class="empty" style="margin:auto">点击左侧活页纸查看或编辑，也可在左上角输入目标（如 self、group:群号、private:QQ号、person:QQ号、diary:YYYY-MM）新建。</div>
+              `}
+            </div>
           </div>
         </div>
       </div>

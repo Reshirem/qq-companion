@@ -11,6 +11,8 @@ export type EvalTrigger =
   | 'qq-p3'
   | 'decision-gate'
   | 'solo-life'
+  | 'memory-consolidate'
+  | 'prompt-optimize'
   | 'self-intent'
   | 'self-thought'
   | 'dev-done'
@@ -236,6 +238,10 @@ export class EvalStore {
       CREATE INDEX IF NOT EXISTS idx_eval_turns_created ON eval_turns(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_eval_turns_model ON eval_turns(model);
     `);
+    const cols = this.db.prepare('PRAGMA table_info(eval_turns)').all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === 'review_updated_at')) {
+      this.db.exec('ALTER TABLE eval_turns ADD COLUMN review_updated_at INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   recordTurn(input: EvalTurnInput): EvalTurnRow {
@@ -361,8 +367,72 @@ export class EvalStore {
       throw new Error(`无效的标评标签：${tag}`);
     }
     const note = patch.reviewNote !== undefined ? String(patch.reviewNote).slice(0, 1000) : existing.reviewNote;
-    this.db.prepare('UPDATE eval_turns SET review_tag = ?, review_note = ? WHERE id = ?').run(tag, note, id);
+    this.db
+      .prepare('UPDATE eval_turns SET review_tag = ?, review_note = ?, review_updated_at = ? WHERE id = ?')
+      .run(tag, note, Date.now(), id);
     return this.getTurn(id);
+  }
+
+  getMaxTurnId(): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM eval_turns').get() as { m?: number };
+    return Number(row?.m ?? 0);
+  }
+
+  /** Completed WebUI direct chats and regular solo-life turns for consolidating self.md without duplicating text. */
+  listSelfTurnsSince(afterId: number, limit = 60): EvalTurnRow[] {
+    const safeLimit = Math.min(200, Math.max(1, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM eval_turns
+         WHERE id > ?
+           AND trigger IN ('webui', 'solo-life')
+           AND LOWER(stop_reason) NOT IN ('error', 'canceled', 'cancelled')
+           AND error_text = ''
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+      .all(Math.max(0, Math.floor(afterId)), safeLimit) as Array<Record<string, unknown>>;
+    return rows.map(mapRow);
+  }
+
+  /** Foreground & decision-gate turns newer than afterId plus retroactively reviewed older turns. */
+  listTurnsForOptimization(options: { afterId: number; sinceReviewUpdatedAt?: number; limit?: number }): {
+    newTurns: EvalTurnRow[];
+    newlyReviewed: EvalTurnRow[];
+  } {
+    const afterId = Math.max(0, Math.floor(options.afterId));
+    const sinceReview = Math.max(0, Math.floor(options.sinceReviewUpdatedAt ?? 0));
+    const safeLimit = Math.min(200, Math.max(1, Math.round(options.limit ?? 120)));
+    const eligible = "('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought', 'dev-done', 'decision-gate')";
+    const newRows = this.db
+      .prepare(`SELECT * FROM eval_turns WHERE id > ? AND trigger IN ${eligible} ORDER BY id DESC LIMIT ?`)
+      .all(afterId, safeLimit) as Array<Record<string, unknown>>;
+    const reviewedRows =
+      sinceReview > 0
+        ? (this.db
+            .prepare(
+              `SELECT * FROM eval_turns
+               WHERE review_updated_at > ?
+                 AND (review_tag != '' OR review_note != '')
+                 AND trigger IN ${eligible}
+               ORDER BY review_updated_at DESC
+               LIMIT 40`,
+            )
+            .all(sinceReview) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(
+              `SELECT * FROM eval_turns
+               WHERE id > ?
+                 AND (review_tag != '' OR review_note != '')
+                 AND trigger IN ${eligible}
+               ORDER BY id DESC
+               LIMIT 40`,
+            )
+            .all(afterId) as Array<Record<string, unknown>>);
+    return {
+      newTurns: newRows.map(mapRow).reverse(),
+      newlyReviewed: reviewedRows.map(mapRow),
+    };
   }
 
   getStats(): { totalTurns: number; byModel: EvalModelSummary[] } {

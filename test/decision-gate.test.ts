@@ -260,83 +260,64 @@ test('DecisionGate marks unread boundary, sends multimodal images to gemini-deci
   assert.equal(typeof sentBodies[1].state, 'string');
 });
 
-test('DecisionGate uses manual role profile distillation, flags role/core SHA-256 changes as stale without auto-calling LLM, and never leaks raw card body', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-role-distill-'));
+test('DecisionGate injects base role card directly, isolates .ext.md, respects useBaseRoleCard toggle and max-char truncation, and includes role section in testConnectivity', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-role-base-'));
   try {
     const rolesDir = path.join(tmpDir, 'roles');
-    const promptsDir = path.join(tmpDir, 'prompts');
     fs.mkdirSync(rolesDir, { recursive: true });
-    fs.mkdirSync(promptsDir, { recursive: true });
-    const cardPath = path.join(rolesDir, '小热狗.md');
-    const corePath = path.join(promptsDir, 'core.md');
-    fs.writeFileSync(cardPath, '# 角色卡：小热狗\nRAW_PRIVATE_BODY_NEVER_SEND_DIRECTLY\n喜欢游戏机制与硬件。', 'utf8');
-    fs.writeFileSync(corePath, '# 核心提示词 v1', 'utf8');
+    const baseBody = '# 角色卡：小热狗\nBASE_ROLE_INTEREST_GPU_AND_GAMES';
+    const extBody = 'EXTENDED_PRIVATE_CONTENT_MUST_NEVER_ENTER_GATE';
+    fs.writeFileSync(path.join(rolesDir, '小热狗.md'), baseBody, 'utf8');
+    fs.writeFileSync(path.join(rolesDir, '小热狗.ext.md'), extBody, 'utf8');
 
-    const cfg: CompanionConfig = {
+    let cfg: CompanionConfig = {
       ...makeConfig({
         dryRun: false,
-        roleProfileEnabled: true,
-        roleProfileModel: 'gemini-4-argon',
+        useBaseRoleCard: true,
         roleWakeHint: '近期关注新游戏测试',
       }),
       rolesDir: './roles',
       activeRole: '小热狗',
     };
 
-    let distillCalls = 0;
-    let distillShouldFail = false;
     const gatePrompts: string[] = [];
-
-    const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
-      const u = String(url);
+    const fakeFetch = (async (_url: string | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      if (u.endsWith('/chat/completions')) {
-        distillCalls += 1;
-        if (distillShouldFail) return jsonResponse({ error: 'upstream 503' }, 503);
-        const userText = String((body.messages as Array<{ content?: string }> | undefined)?.[1]?.content ?? '');
-        const tag = userText.includes('新增美食喜好') ? 'v2-美食与游戏' : 'v1-游戏与硬件';
-        return jsonResponse({
-          choices: [{
-            message: {
-              content: `**【身份与指代】**小热狗（${tag}）\n【高兴趣/应唤醒】游戏与硬件\n【低兴趣/应忽略】纯水群\n【其他边界】不当工具人`,
-            },
-          }],
-        });
-      }
       gatePrompts.push(String(body.state ?? ''));
       return jsonResponse({ answers: { action: { choice: 'wake', confidence: 0.9 } } });
     }) as typeof fetch;
 
-    const gate1 = new DecisionGate({ rootDir: tmpDir, getConfig: () => cfg, fetchImpl: fakeFetch });
-    assert.equal(gate1.getRoleProfileStatus().state, 'pending');
+    const gate = new DecisionGate({ rootDir: tmpDir, getConfig: () => cfg, fetchImpl: fakeFetch });
+    const snap = gate.getBaseRoleSnapshot();
+    assert.equal(snap.enabled, true);
+    assert.equal(snap.roleName, '小热狗');
+    assert.equal(snap.hasExtended, true);
+    assert.equal(snap.truncated, false);
 
-    // 1. Before manual distill, evaluateGroupWake makes 0 distill calls and never leaks raw card body or group ID
-    await gate1.evaluateGroupWake({
+    // 1. Base role card + wake hint injected; .ext.md and raw group ID excluded
+    await gate.evaluateGroupWake({
       scopeKey: 'group:88888',
       mode: 'cold',
       unreadCount: 1,
-      messages: [
-        { messageId: 'id:1', userId: '20002', sender: '友', text: '聊显卡超频', time: 1_750_000_030_000 },
-      ],
+      messages: [{ messageId: 'id:1', userId: '20002', sender: '友', text: '聊显卡超频', time: 1_750_000_030_000 }],
       lastAiReplyAgo: '',
       roleName: '小热狗',
     });
-    assert.equal(distillCalls, 0);
-    assert.equal(gate1.getRoleProfileStatus().state, 'pending');
+    assert.ok(gatePrompts[0].includes('BASE_ROLE_INTEREST_GPU_AND_GAMES'));
+    assert.ok(gatePrompts[0].includes('近期关注新游戏测试'));
+    assert.ok(!gatePrompts[0].includes('EXTENDED_PRIVATE_CONTENT_MUST_NEVER_ENTER_GATE'));
     assert.ok(!gatePrompts[0].includes('group:88888'));
-    assert.ok(!gatePrompts[0].includes('RAW_PRIVATE_BODY_NEVER_SEND_DIRECTLY'));
 
-    // 2. Manual distill caches to disk, strips Markdown bold, and marks status fresh
-    const manual1 = await gate1.getRoleProfile({ forceRefresh: true });
-    assert.equal(manual1.ok, true);
-    assert.equal(distillCalls, 1);
-    assert.equal(gate1.getRoleProfileStatus().state, 'fresh');
-    assert.deepEqual(gate1.getRoleProfileStatus().changedSources, []);
+    // 2. testConnectivity() also embeds the base role section (without .ext.md)
+    const conn = await gate.testConnectivity();
+    assert.equal(conn.ok, true);
+    assert.ok(gatePrompts[1].includes('BASE_ROLE_INTEREST_GPU_AND_GAMES'));
+    assert.ok(!gatePrompts[1].includes('EXTENDED_PRIVATE_CONTENT_MUST_NEVER_ENTER_GATE'));
 
-    // 3. Fresh DecisionGate instance loads disk cache -> injects profile with 0 extra distill calls
-    const gate2 = new DecisionGate({ rootDir: tmpDir, getConfig: () => cfg, fetchImpl: fakeFetch });
-    assert.equal(gate2.getRoleProfileStatus().state, 'fresh');
-    await gate2.evaluateGroupWake({
+    // 3. Disabling useBaseRoleCard omits base body while retaining roleName and roleWakeHint
+    cfg = { ...cfg, decisionGate: { ...cfg.decisionGate, useBaseRoleCard: false } };
+    assert.equal(gate.getBaseRoleSnapshot().enabled, false);
+    await gate.evaluateGroupWake({
       scopeKey: 'group:88888',
       mode: 'hot',
       unreadCount: 1,
@@ -344,51 +325,25 @@ test('DecisionGate uses manual role profile distillation, flags role/core SHA-25
       lastAiReplyAgo: '10s',
       roleName: '小热狗',
     });
-    assert.equal(distillCalls, 1);
-    assert.ok(gatePrompts[1].includes('v1-游戏与硬件'));
-    assert.ok(gatePrompts[1].includes('近期关注新游戏测试'));
-    assert.ok(!gatePrompts[1].includes('**【身份与指代】**'));
+    assert.ok(gatePrompts[2].includes('小热狗'));
+    assert.ok(gatePrompts[2].includes('近期关注新游戏测试'));
+    assert.ok(!gatePrompts[2].includes('BASE_ROLE_INTEREST_GPU_AND_GAMES'));
 
-    // 4. Editing role card and core.md marks stale with changedSources, but does NOT auto-distill during eval
-    fs.writeFileSync(cardPath, '# 角色卡：小热狗\nRAW_PRIVATE_BODY_NEVER_SEND_DIRECTLY\n新增美食喜好。', 'utf8');
-    assert.equal(gate2.getRoleProfileStatus().state, 'stale');
-    assert.deepEqual(gate2.getRoleProfileStatus().changedSources, ['role']);
-
-    fs.writeFileSync(corePath, '# 核心提示词 v2', 'utf8');
-    assert.deepEqual(gate2.getRoleProfileStatus().changedSources, ['role', 'core']);
-
-    await gate2.evaluateGroupWake({
+    // 4. Oversized base card is deterministically truncated at MAX_GATE_BASE_ROLE_CHARS
+    cfg = { ...cfg, decisionGate: { ...cfg.decisionGate, useBaseRoleCard: true } };
+    fs.writeFileSync(path.join(rolesDir, '小热狗.md'), '字'.repeat(3500) + 'TAIL_MARKER', 'utf8');
+    const truncSnap = gate.getBaseRoleSnapshot();
+    assert.equal(truncSnap.truncated, true);
+    assert.ok(truncSnap.chars > truncSnap.maxChars);
+    await gate.evaluateGroupWake({
       scopeKey: 'group:88888',
       mode: 'hot',
       unreadCount: 1,
-      messages: [{ messageId: 'id:3', userId: '20002', sender: '友', text: '吃啥夜宵', time: 3000 }],
+      messages: [{ messageId: 'id:3', userId: '20002', sender: '友', text: '测试截断', time: 3000 }],
       lastAiReplyAgo: '20s',
       roleName: '小热狗',
     });
-    assert.equal(distillCalls, 1);
-    assert.ok(gatePrompts[2].includes('v1-游戏与硬件'));
-
-    // 5. Manual refresh updates to v2 and clears changedSources
-    const manual2 = await gate2.getRoleProfile({ forceRefresh: true });
-    assert.equal(manual2.ok, true);
-    assert.equal(distillCalls, 2);
-    assert.equal(gate2.getRoleProfileStatus().state, 'fresh');
-    assert.deepEqual(gate2.getRoleProfileStatus().changedSources, []);
-
-    // 6. Core-only edit also flags stale with ['core'] without auto-distill
-    fs.writeFileSync(corePath, '# 核心提示词 v3', 'utf8');
-    assert.equal(gate2.getRoleProfileStatus().state, 'stale');
-    assert.deepEqual(gate2.getRoleProfileStatus().changedSources, ['core']);
-
-    // 7. Manual refresh failure preserves stale v2 cache (never leaks raw card body) and records lastError
-    distillShouldFail = true;
-    const manualFail = await gate2.getRoleProfile({ forceRefresh: true });
-    assert.equal(manualFail.ok, false);
-    assert.equal(manualFail.stale, true);
-    assert.equal(distillCalls, 3);
-    assert.ok(manualFail.profileText.includes('v2-美食与游戏'));
-    assert.ok(!manualFail.profileText.includes('RAW_PRIVATE_BODY_NEVER_SEND_DIRECTLY'));
-    assert.ok(gate2.getRoleProfileStatus().lastError.includes('503'));
+    assert.ok(!gatePrompts[3].includes('TAIL_MARKER'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

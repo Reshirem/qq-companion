@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, formatRoleProfileNotice } from '../api.js';
+import { apiFetch } from '../api.js';
 
 const html = htm.bind(h);
 
@@ -9,12 +9,6 @@ const MODEL_PRESETS = [
   { id: 'gemini-decision-1', label: 'gemini-decision-1（推荐 · 精准读空气）' },
   { id: 'jev-1.14', label: 'jev-1.14（极速省流 · 推荐兜底）' },
   { id: 'gpt-6-luna-decision', label: 'gpt-6-luna-decision（备选）' },
-];
-
-const DISTILL_PRESETS = [
-  { id: 'gemini-4-argon', label: 'gemini-4-argon（推荐 · 0风控）' },
-  { id: 'qwen3.8-flash', label: 'qwen3.8-flash' },
-  { id: 'glm-5.3-flash', label: 'glm-5.3-flash' },
 ];
 
 const EMPTY_PROVIDER = {
@@ -37,11 +31,10 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [testResult, setTestResult] = useState(null);
-  const [distillResult, setDistillResult] = useState(null);
 
   const providers = statusData?.config?.providers || [];
   const gs = statusData?.scheduler?.gateStats || {};
-  const rp = statusData?.decisionRoleProfile || null;
+  const baseRole = statusData?.decisionBaseRole || null;
   const ws = statusData?.webSearch || null;
 
   useEffect(() => {
@@ -77,9 +70,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
       timeoutMs: Number(g.timeoutMs ?? 5000),
       includeImages: g.includeImages !== false,
       ignoreIdleLoneSticker: g.ignoreIdleLoneSticker !== false,
-      roleProfileEnabled: g.roleProfileEnabled !== false,
-      roleProfileProviderId: g.roleProfileProviderId || '',
-      roleProfileModel: g.roleProfileModel || 'gemini-4-argon',
+      useBaseRoleCard: g.useBaseRoleCard !== false,
       roleWakeHint: g.roleWakeHint || '',
     });
   }, [statusData?.config?.decisionGate]);
@@ -160,35 +151,12 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
           timeoutMs: Number(gateDraft.timeoutMs),
           includeImages: gateDraft.includeImages,
           ignoreIdleLoneSticker: gateDraft.ignoreIdleLoneSticker,
-          roleProfileEnabled: gateDraft.roleProfileEnabled,
-          roleProfileProviderId: gateDraft.roleProfileProviderId,
-          roleProfileModel: gateDraft.roleProfileModel,
+          useBaseRoleCard: gateDraft.useBaseRoleCard,
           roleWakeHint: gateDraft.roleWakeHint,
         },
       });
       await onRefresh();
       setNotice('决策守门员配置已保存');
-    } catch (err) {
-      onError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function runRoleDistill() {
-    if (!gateDraft) return;
-    setBusy(true);
-    setDistillResult(null);
-    try {
-      const res = await apiFetch('/api/scheduler/gate/distill', {
-        method: 'POST',
-        body: {
-          providerId: gateDraft.roleProfileProviderId || gateDraft.providerId,
-          model: gateDraft.roleProfileModel,
-        },
-      });
-      setDistillResult(res);
-      await onRefresh();
     } catch (err) {
       onError(err.message);
     } finally {
@@ -351,81 +319,29 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
 
             <div class="check-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
               <label>
-                <input type="checkbox" checked=${gateDraft.roleProfileEnabled} onChange=${(e) => setGateDraft({ ...gateDraft, roleProfileEnabled: e.target.checked })} />
-                启用角色卡唤醒画像（手动提炼，修改角色卡 / core.md 时仅提醒不自动消耗额度，缓存至 state/decision-role-profile.json）
+                <input type="checkbox" checked=${gateDraft.useBaseRoleCard} onChange=${(e) => setGateDraft({ ...gateDraft, useBaseRoleCard: e.target.checked })} />
+                注入活跃角色基础卡（直读 roles/&lt;名&gt;.md，不含 .ext.md，上限 ${baseRole?.maxChars ?? 3000} 字）
               </label>
-              ${rp ? html`
-                <span class="pill ${rp.state === 'fresh' ? 'ok' : rp.state === 'disabled' ? '' : 'warn'}">
-                  ${rp.state === 'fresh'
-                    ? `画像已同步 · ${rp.roleName} (${rp.chars}字)`
-                    : rp.state === 'stale'
-                      ? `待手动更新 · ${rp.roleName}`
-                      : rp.state === 'pending'
-                        ? `待手动提炼 · ${rp.roleName}`
-                        : rp.state === 'disabled'
-                          ? '画像已关闭'
-                          : '无活跃角色卡'}
+              ${baseRole ? html`
+                <span class="pill ${!baseRole.enabled ? '' : !baseRole.roleName ? 'warn' : baseRole.truncated ? 'warn' : 'ok'}">
+                  ${!baseRole.enabled
+                    ? '基础卡已关闭'
+                    : !baseRole.roleName
+                      ? '无活跃角色卡'
+                      : `${baseRole.roleName} · ${baseRole.chars} 字${baseRole.truncated ? '（已截断）' : ''}${baseRole.hasExtended ? ' · 扩展卡已隔离' : ''}`}
                 </span>
               ` : null}
             </div>
 
-            ${gateDraft.roleProfileEnabled && formatRoleProfileNotice(rp) ? html`
-              <div class="warn-banner" style="margin:6px 0">${formatRoleProfileNotice(rp)}</div>
-            ` : null}
-
-            ${gateDraft.roleProfileEnabled ? html`
-              <div class="form-grid">
-                <label class="field">
-                  <span>画像提炼供应商</span>
-                  <select value=${gateDraft.roleProfileProviderId} onChange=${(e) => setGateDraft({ ...gateDraft, roleProfileProviderId: e.target.value })}>
-                    <option value="">自动复用守门员供应商（${gateDraft.providerId || 'opencode-go'}）</option>
-                    ${providers.map((p) => html`
-                      <option value=${p.id}>
-                        ${p.name} (${p.id})${p.hasApiKey ? ' · Key已就绪' : ' · 未配Key'}
-                      </option>
-                    `)}
-                  </select>
-                </label>
-                <label class="field">
-                  <span>画像提炼模型（需支持 OpenAI Chat Completions）</span>
-                  <input class="mono" value=${gateDraft.roleProfileModel} onInput=${(e) => setGateDraft({ ...gateDraft, roleProfileModel: e.target.value })} />
-                </label>
-              </div>
-              <div class="topbar-group">
-                <span style="font-size:12px;color:var(--muted)">提炼模型快捷填：</span>
-                ${DISTILL_PRESETS.map((m) => html`
-                  <button class="btn sm" onClick=${() => setGateDraft({ ...gateDraft, roleProfileModel: m.id })}>${m.label}</button>
-                `)}
-              </div>
-              ${rp?.profileText ? html`
-                <details style="margin:6px 0">
-                  <summary style="cursor:pointer;font-size:12px;color:var(--muted)">查看当前喂给守门员的唤醒画像缓存（${rp.chars} 字 · 模型 ${rp.model}${rp.state === 'stale' ? ' · 旧缓存待更新' : ''}）</summary>
-                  <pre class="mono" style="white-space:pre-wrap;font-size:12px;margin-top:6px;padding:8px;border-radius:6px;background:var(--bg);border:1px solid var(--border)">${rp.profileText}</pre>
-                </details>
-              ` : null}
-              ${rp?.lastError ? html`<div class="error-banner">最近提炼失败：${rp.lastError}</div>` : null}
-            ` : null}
-
             <label class="field">
-              <span>额外手动补充偏好（可选，会附在自动画像之后）</span>
+              <span>额外手动补充偏好（可选，上限 600 字，会附在基础角色卡之后）</span>
               <input placeholder="例如：最近对某新游戏特别感兴趣；纯早安晚安水群忽略" value=${gateDraft.roleWakeHint} onInput=${(e) => setGateDraft({ ...gateDraft, roleWakeHint: e.target.value })} />
             </label>
 
             <div class="topbar-group">
               <button class="btn primary" disabled=${busy} onClick=${saveGate}>保存守门员配置</button>
               <button class="btn" disabled=${busy} onClick=${runGateTest}>测试当前供应商与模型连通性</button>
-              <button class="btn ${rp?.enabled && (rp.state === 'stale' || rp.state === 'pending') ? 'primary' : ''}" disabled=${busy} onClick=${runRoleDistill}>
-                ${rp?.state === 'pending' ? '手动提炼画像' : '手动重新提炼画像'}
-              </button>
             </div>
-
-            ${distillResult ? html`
-              <div class=${distillResult.ok ? 'ok-banner' : 'error-banner'}>
-                ${distillResult.ok
-                  ? `${distillResult.message}（耗时 ${distillResult.latencyMs}ms）`
-                  : `画像提炼失败（${distillResult.latencyMs}ms）：${distillResult.message}${distillResult.stale ? '（暂沿用旧缓存）' : ''}`}
-              </div>
-            ` : null}
 
             ${testResult ? html`
               <div class=${testResult.ok ? 'ok-banner' : 'error-banner'}>

@@ -8,7 +8,8 @@
     "model": "grok-4.7",
     "reasoningEffort": "low",
     "readOnlyGuard": true,
-    "compactPrompt": "请用轻松自然的生活与聊天回忆视角总结近期对话、人物互动和未完话题，保留关键事实与气氛，不要写成软件工程任务报告。"
+    "compactPrompt": "",
+    "autoCompactTokens": 90000
   },
   "eval": {
     "enabled": true
@@ -65,7 +66,25 @@
     "proactiveCooldownMin": 180,
     "maxDailyProactivePerKey": 2,
     "requireReplyBeforeFollowup": true,
-    "defaultThoughtTtlHours": 12
+    "defaultThoughtTtlHours": 12,
+    "routines": {
+      "memory_consolidate": {
+        "enabled": false,
+        "time": "04:00",
+        "providerId": "",
+        "model": "",
+        "reasoningEffort": "",
+        "useGroupWhitelist": false,
+        "groups": []
+      },
+      "prompt_optimize": {
+        "enabled": false,
+        "time": "05:00",
+        "providerId": "",
+        "model": "",
+        "reasoningEffort": ""
+      }
+    }
   },
   "llmProviders": {
     "providers": [
@@ -91,18 +110,11 @@
     "timeoutMs": 5000,
     "includeImages": true,
     "ignoreIdleLoneSticker": true,
-    "roleProfileEnabled": true,
-    "roleProfileProviderId": "",
-    "roleProfileModel": "gemini-4-argon",
+    "useBaseRoleCard": true,
     "roleWakeHint": ""
   },
   "memory": {
-    "enabled": false,
-    "baseUrl": "http://127.0.0.1:8080",
-    "namespace": "qq-companion",
-    "apiKey": "",
-    "apiKeyEnv": "AMEMORIX_API_KEY",
-    "timeoutMs": 45000
+    "enabled": true
   },
   "webSearch": {
     "enabled": true,

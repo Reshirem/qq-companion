@@ -1,26 +1,40 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import {
+  buildSystemPrompt,
+  HHMM_RE,
   normalizeOptionalEffort,
   saveConfig,
   type AutonomyConfig,
+  type AutonomyRoutinesConfig,
   type CompanionConfig,
+  type LifeRoutineId,
+  type LifeRoutineScheduleConfig,
+  type MemoryConsolidateRoutineConfig,
 } from '../config.ts';
+import { isRoutineDueToday, resolveConsolidateQQScopes } from '../life/memory-consolidate.ts';
+import { rollbackPromptChange } from '../life/prompt-optimizer.ts';
 import type { SoloLifeRunner } from '../life/solo-runner.ts';
 import {
+  formatLocalDateKey,
   listWorkspaceFiles,
   readWorkspaceFile,
   type IntentStatus,
   type LifeActor,
   type LifeStore,
+  type PromptChangeRow,
 } from '../life/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
+import type { EvalStore } from '../runtime/eval-store.ts';
+import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
 export interface LifeRouteContext {
   rootDir: string;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
+  runtime?: GrokAcpRuntime;
+  evalStore?: EvalStore;
   lifeStore?: LifeStore;
   soloRunner?: SoloLifeRunner;
   qqChannel?: QQChannel;
@@ -28,6 +42,37 @@ export interface LifeRouteContext {
   onLifeChange?: () => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+}
+
+/** Never expose local disk backup paths in WebUI API payloads. */
+function serializeSafePromptChange(row: PromptChangeRow): Omit<PromptChangeRow, 'backupPath'> {
+  const { backupPath: _omit, ...rest } = row;
+  return rest;
+}
+
+function parseRoutineSchedule(
+  raw: unknown,
+  prev: LifeRoutineScheduleConfig,
+  validProviderIds: Set<string>,
+  label: string,
+): LifeRoutineScheduleConfig {
+  if (!raw || typeof raw !== 'object') return prev;
+  const obj = raw as Record<string, unknown>;
+  const time = obj.time !== undefined ? String(obj.time ?? '').trim() : prev.time;
+  if (!HHMM_RE.test(time)) throw new Error(`${label}触发时间格式无效（需为 HH:MM）`);
+  const providerId = obj.providerId !== undefined ? String(obj.providerId ?? '').trim().toLowerCase().slice(0, 64) : prev.providerId;
+  if (providerId && !validProviderIds.has(providerId)) {
+    throw new Error(`${label}所选供应商不存在：${providerId}`);
+  }
+  const model = obj.model !== undefined ? String(obj.model ?? '').trim().slice(0, 120) : prev.model;
+  const reasoningEffort = obj.reasoningEffort !== undefined ? normalizeOptionalEffort(obj.reasoningEffort) : prev.reasoningEffort;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : prev.enabled,
+    time,
+    providerId,
+    model,
+    reasoningEffort,
+  };
 }
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -77,6 +122,7 @@ export function buildLifeStatusSnapshot(deps: {
   return {
     solo: deps.soloRunner?.getStatus() ?? null,
     activeSoloTurn: deps.soloRunner?.getActiveTurn?.() ?? null,
+    routines: deps.soloRunner?.getRoutinesStatus() ?? [],
     state: deps.lifeStore.getState(),
     counts: deps.lifeStore.getCounts(),
     ownerQQ: cfg.qq.ownerQQ || '',
@@ -133,6 +179,32 @@ export async function handleLifeRoutes(
       }
     }
 
+    let nextRoutines: AutonomyRoutinesConfig = prev.routines;
+    if (body.routines && typeof body.routines === 'object') {
+      const rObj = body.routines as Record<string, unknown>;
+      const validProviderIds = new Set(cfg.llmProviders.providers.map((p) => p.id));
+      try {
+        const prevMem = prev.routines.memory_consolidate;
+        const rawMem = rObj.memory_consolidate && typeof rObj.memory_consolidate === 'object'
+          ? (rObj.memory_consolidate as Record<string, unknown>)
+          : undefined;
+        const baseMem = parseRoutineSchedule(rawMem, prevMem, validProviderIds, '记忆整理任务');
+        const nextMem: MemoryConsolidateRoutineConfig = {
+          ...baseMem,
+          useGroupWhitelist: typeof rawMem?.useGroupWhitelist === 'boolean' ? rawMem.useGroupWhitelist : prevMem.useGroupWhitelist,
+          groups: rawMem?.groups !== undefined ? normalizeGroupIds(rawMem.groups) : prevMem.groups,
+        };
+        const nextOpt = parseRoutineSchedule(rObj.prompt_optimize, prev.routines.prompt_optimize, validProviderIds, '提示词自优化任务');
+        nextRoutines = {
+          memory_consolidate: nextMem,
+          prompt_optimize: nextOpt,
+        };
+      } catch (err) {
+        ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return true;
+      }
+    }
+
     const nextAutonomy: AutonomyConfig = {
       enabled: typeof body.enabled === 'boolean' ? body.enabled : prev.enabled,
       minIntervalMin,
@@ -147,9 +219,40 @@ export async function handleLifeRoutes(
       maxDailyProactivePerKey: clampInt(body.maxDailyProactivePerKey, prev.maxDailyProactivePerKey, 1, 20),
       requireReplyBeforeFollowup: typeof body.requireReplyBeforeFollowup === 'boolean' ? body.requireReplyBeforeFollowup : prev.requireReplyBeforeFollowup,
       defaultThoughtTtlHours: clampInt(body.defaultThoughtTtlHours, prev.defaultThoughtTtlHours, 1, 168),
+      routines: nextRoutines,
     };
 
+    const nowMs = Date.now();
+    const todayKey = formatLocalDateKey(nowMs);
+    for (const id of ['memory_consolidate', 'prompt_optimize'] as const) {
+      const prevR = prev.routines[id];
+      const nextR = nextRoutines[id];
+      if (nextR.enabled && isRoutineDueToday(nextR, '', nowMs) && (!prevR.enabled || nextR.time !== prevR.time)) {
+        ctx.lifeStore.markRoutineAutoDate(id, todayKey);
+      }
+    }
+
     const nextCfg: CompanionConfig = { ...cfg, autonomy: nextAutonomy };
+    const prevMem = prev.routines.memory_consolidate;
+    const nextMem = nextRoutines.memory_consolidate;
+    const addedGroup = nextMem.groups.some((g) => !prevMem.groups.includes(g));
+    if (
+      (!prevMem.enabled && nextMem.enabled) ||
+      (nextMem.enabled && prevMem.useGroupWhitelist && !nextMem.useGroupWhitelist) ||
+      (nextMem.enabled && addedGroup)
+    ) {
+      const nowSec = Math.floor(nowMs / 1000);
+      for (const key of resolveConsolidateQQScopes(nextCfg, ctx.qqChannel)) {
+        ctx.lifeStore.seedMemoryScopeCursorIfMissing(key, nowSec, nowMs);
+      }
+      if (ctx.evalStore) {
+        ctx.lifeStore.seedRoutineCursorIfZero('memory_consolidate', ctx.evalStore.getMaxTurnId(), nowMs);
+      }
+    }
+    if (!prev.routines.prompt_optimize.enabled && nextRoutines.prompt_optimize.enabled && ctx.evalStore) {
+      ctx.lifeStore.seedRoutineCursorIfZero('prompt_optimize', ctx.evalStore.getMaxTurnId(), nowMs);
+    }
+
     saveConfig(ctx.rootDir, nextCfg);
     ctx.setConfig(nextCfg);
     ctx.soloRunner?.reschedule();
@@ -361,6 +464,79 @@ export async function handleLifeRoutes(
     }
     const canceled = await ctx.soloRunner.cancel();
     ctx.sendJson(res, 200, { ok: true, canceled, solo: ctx.soloRunner.getStatus() });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/life/routines/run') {
+    if (!ctx.soloRunner) {
+      ctx.sendJson(res, 503, { error: '后台任务运行器未初始化' });
+      return true;
+    }
+    const body = await ctx.readJsonBody(req);
+    const id = String(body.id ?? '').trim() as LifeRoutineId;
+    if (id !== 'memory_consolidate' && id !== 'prompt_optimize') {
+      ctx.sendJson(res, 400, { error: '无效的定时任务 id' });
+      return true;
+    }
+    if (ctx.soloRunner.getStatus().running) {
+      ctx.sendJson(res, 409, { error: '后台任务正在运行中，请稍后再试' });
+      return true;
+    }
+    void ctx.soloRunner.runRoutineNow(id);
+    ctx.sendJson(res, 202, {
+      ok: true,
+      started: true,
+      solo: ctx.soloRunner.getStatus(),
+      routines: ctx.soloRunner.getRoutinesStatus(),
+    });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/life/prompt-changes') {
+    const status = url.searchParams.get('status') || 'all';
+    const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 30;
+    const items = ctx.lifeStore.listPromptChanges({ status, limit }).map(serializeSafePromptChange);
+    ctx.sendJson(res, 200, { items });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/life/prompt-changes/rollback') {
+    const body = await ctx.readJsonBody(req);
+    const id = Number(body.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      ctx.sendJson(res, 400, { error: '无效的变更记录 id' });
+      return true;
+    }
+    const result = await rollbackPromptChange(id, {
+      rootDir: ctx.rootDir,
+      getConfig: ctx.getConfig,
+      setConfig: ctx.setConfig,
+      lifeStore: ctx.lifeStore,
+      isRuntimeBusy: () => ctx.runtime?.getStatus().state === 'busy',
+      reloadRuntime: async () => {
+        if (!ctx.runtime) return;
+        const built = buildSystemPrompt(ctx.rootDir, ctx.getConfig(), { includeExtended: true });
+        await ctx.runtime.reloadSystemPrompt(
+          {
+            systemPrompt: built.prompt,
+            roleName: built.roleName,
+            coreBytes: built.coreBytes,
+            roleBytes: built.roleBytes,
+            coreOverBudget: built.coreOverBudget,
+          },
+          { resetSession: false },
+        );
+      },
+    });
+    if (!result.ok) {
+      ctx.sendJson(res, result.statusCode, { error: result.error || '回滚失败' });
+      return true;
+    }
+    ctx.onLifeChange?.();
+    ctx.sendJson(res, 200, {
+      ok: true,
+      item: result.item ? serializeSafePromptChange(result.item) : null,
+    });
     return true;
   }
 

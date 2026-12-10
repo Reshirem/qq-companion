@@ -278,7 +278,7 @@ export function AgyDevSection({ statusData, devLogEvent, onRefresh, onError }) {
           </div>
         </div>
         <div class="msg-meta" style="margin:6px 0">
-          前台主会话<strong>不挂载</strong>开发工具；实际写代码统一由前台通过 <span class="mono">kind="solo"</span> 派给后台自主活动。简单脚本/MVP 由后台 Grok 自己完成，多文件/构建测试闭环再异步交接给 <span class="mono">agy -p --output-format stream-json</span>。非号主群友派单自动禁用 <span class="mono">agy</span>。
+          前台主会话<strong>不挂载</strong>开发工具；实际写代码统一由前台通过 <span class="mono">kind="solo"</span> 派给后台自主活动。涉及写功能代码/页面/原型（含 MVP）默认优先交接给 <span class="mono">agy -p --output-format stream-json</span> 异步完成（仅改几行配置/笔记或配额不足时由 Grok 顺手处理）。非号主群友派单自动禁用 <span class="mono">agy</span> 并强制开启终端守卫。
         </div>
         ${usage?.ok && groups.length
           ? html`

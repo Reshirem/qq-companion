@@ -31,6 +31,51 @@ const THOUGHT_KIND_LABELS = {
   checkin: '打招呼',
 };
 
+const ROUTINE_STATUS_LABELS = {
+  ok: ['完成', 'ok'],
+  skipped: ['跳过', ''],
+  error: ['失败', 'danger'],
+  canceled: ['已中止', 'warn'],
+  never: ['未运行', ''],
+};
+
+const PROMPT_TARGET_LABELS = {
+  core: 'core.md',
+  role_base: '基础角色卡',
+  role_ext: '扩展角色卡',
+  gate_hint: '门卫偏好',
+  code_note: '代码观察',
+};
+
+const PROMPT_STATUS_LABELS = {
+  applied: ['已生效', 'ok'],
+  rolled_back: ['已回滚', 'warn'],
+  note: ['只读观察', ''],
+};
+
+function defaultRoutinesDraft(raw) {
+  const mem = raw?.memory_consolidate || {};
+  const opt = raw?.prompt_optimize || {};
+  return {
+    memory_consolidate: {
+      enabled: Boolean(mem.enabled),
+      time: mem.time || '04:00',
+      providerId: mem.providerId || '',
+      model: mem.model || '',
+      reasoningEffort: mem.reasoningEffort || '',
+      useGroupWhitelist: Boolean(mem.useGroupWhitelist),
+      groups: Array.isArray(mem.groups) ? [...mem.groups] : [],
+    },
+    prompt_optimize: {
+      enabled: Boolean(opt.enabled),
+      time: opt.time || '05:00',
+      providerId: opt.providerId || '',
+      model: opt.model || '',
+      reasoningEffort: opt.reasoningEffort || '',
+    },
+  };
+}
+
 function fmtDateTime(ms) {
   if (!ms) return '-';
   const d = new Date(ms);
@@ -63,6 +108,8 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
   const [subTab, setSubTab] = useState('solo');
   const [cfgDraft, setCfgDraft] = useState(null);
   const [manualGroupInput, setManualGroupInput] = useState('');
+  const [memManualGroupInput, setMemManualGroupInput] = useState('');
+  const [promptChanges, setPromptChanges] = useState([]);
   const [stateDraft, setStateDraft] = useState({ statusText: '', focus: '' });
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
@@ -78,6 +125,8 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
 
   const life = statusData?.life || null;
   const solo = life?.solo || null;
+  const routines = Array.isArray(life?.routines) ? life.routines : [];
+  const providers = Array.isArray(statusData?.config?.providers) ? statusData.config.providers : [];
   const autoCfg = statusData?.config?.autonomy || null;
   const knownGroups = Array.isArray(life?.knownGroups) ? life.knownGroups : [];
   const availableModels = Array.isArray(statusData?.runtime?.availableModels)
@@ -100,14 +149,16 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
 
   async function loadDetails() {
     try {
-      const [inRes, thRes, wsRes] = await Promise.all([
+      const [inRes, thRes, wsRes, pcRes] = await Promise.all([
         apiFetch('/api/life/intents?status=all&limit=40'),
         apiFetch('/api/life/thoughts?status=all&limit=30'),
         apiFetch('/api/life/workspace'),
+        apiFetch('/api/life/prompt-changes?limit=30'),
       ]);
       setIntents(inRes.items || []);
       setThoughts(thRes.items || []);
       setWsFiles(wsRes.files || []);
+      setPromptChanges(pcRes.items || []);
     } catch (err) {
       onError(err.message);
     }
@@ -143,6 +194,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
       maxDailyProactivePerKey: Number(autoCfg.maxDailyProactivePerKey ?? 2),
       requireReplyBeforeFollowup: autoCfg.requireReplyBeforeFollowup !== false,
       defaultThoughtTtlHours: Number(autoCfg.defaultThoughtTtlHours ?? 12),
+      routines: defaultRoutinesDraft(autoCfg.routines),
     });
   }, [JSON.stringify(autoCfg)]);
 
@@ -181,6 +233,85 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
     setManualGroupInput('');
   }
 
+  function updateRoutineDraft(id, patch) {
+    setCfgDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        routines: {
+          ...prev.routines,
+          [id]: { ...prev.routines[id], ...patch },
+        },
+      };
+    });
+  }
+
+  function toggleMemoryGroup(groupId) {
+    setCfgDraft((prev) => {
+      if (!prev) return prev;
+      const cur = prev.routines.memory_consolidate.groups;
+      const next = cur.includes(groupId) ? cur.filter((id) => id !== groupId) : [...cur, groupId];
+      return {
+        ...prev,
+        routines: {
+          ...prev.routines,
+          memory_consolidate: { ...prev.routines.memory_consolidate, groups: next },
+        },
+      };
+    });
+  }
+
+  function addMemoryManualGroup() {
+    const clean = memManualGroupInput.trim().replace(/^group:/i, '');
+    if (!/^[1-9]\d{4,19}$/.test(clean)) {
+      onError('请输入有效的纯数字 QQ 群号');
+      return;
+    }
+    setCfgDraft((prev) => {
+      if (!prev) return prev;
+      const cur = prev.routines.memory_consolidate.groups;
+      if (cur.includes(clean)) return prev;
+      return {
+        ...prev,
+        routines: {
+          ...prev.routines,
+          memory_consolidate: { ...prev.routines.memory_consolidate, groups: [...cur, clean] },
+        },
+      };
+    });
+    setMemManualGroupInput('');
+  }
+
+  async function triggerRoutineNow(id, label) {
+    setBusy(true);
+    setNotice('');
+    try {
+      await apiFetch('/api/life/routines/run', { method: 'POST', body: { id } });
+      await onRefresh();
+      setNotice(`已启动后台定时任务「${label}」（无工具执行，不阻塞前台对话）`);
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRollbackChange(item) {
+    if (!window.confirm(`确定回滚提示词变更 #${item.id}（${item.title}）吗？`)) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await apiFetch('/api/life/prompt-changes/rollback', { method: 'POST', body: { id: item.id } });
+      await onRefresh();
+      await loadDetails();
+      setNotice(`已回滚变更 #${item.id}：${item.title}`);
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveAutonomyConfig() {
     if (!cfgDraft) return;
     setBusy(true);
@@ -189,7 +320,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
       await apiFetch('/api/life/config', { method: 'POST', body: cfgDraft });
       await onRefresh();
       await loadDetails();
-      setNotice('自主生活配置已保存（下次后台独处立即生效，无需重启）');
+      setNotice('后台任务配置已保存（立即生效，无需重启）');
     } catch (err) {
       onError(err.message);
     } finally {
@@ -319,6 +450,10 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
   const allListedGroupIds = cfgDraft
     ? [...new Set([...knownGroups.map((g) => g.id), ...cfgDraft.proactiveAllowGroups])]
     : [];
+  const allMemoryGroupIds = cfgDraft
+    ? [...new Set([...knownGroups.map((g) => g.id), ...cfgDraft.routines.memory_consolidate.groups])]
+    : [];
+  const routineMap = new Map(routines.map((r) => [r.id, r]));
 
   const devRunning = statusData?.dev?.runningCount || 0;
   const devEnabled = Boolean(statusData?.dev?.enabled);
@@ -327,7 +462,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
     <div class="runtime-wrap">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap">
         <button class="btn sm ${subTab === 'solo' ? 'primary' : ''}" onClick=${() => setSubTab('solo')}>
-          独处与日程
+          定时与独处
         </button>
         <button class="btn sm ${subTab === 'dev' ? 'primary' : ''}" onClick=${() => setSubTab('dev')}>
           开发协作 (agy)
@@ -375,11 +510,213 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
           </div>
         </div>
 
+        ${cfgDraft ? html`
+          <div class="card" style="grid-column:1 / -1">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+              <h3>固定定时任务（独立于随机独处开关 · 强制无工具）</h3>
+              <button class="btn primary sm" disabled=${busy} onClick=${saveAutonomyConfig}>保存定时配置</button>
+            </div>
+            <div class="msg-meta" style="margin:6px 0 10px;font-size:12px">
+              每天到点串行执行一次（各自可单独指定走 <span class="mono">Grok ACP</span> 或任意已配置的 OpenAI 兼容供应商与模型）。关闭上方随机独处时，此处勾选的固定任务仍会准点运行。
+            </div>
+            <div style="display:flex;flex-direction:column;gap:12px">
+              ${[
+                {
+                  id: 'memory_consolidate',
+                  label: '夜间爬楼与记忆整理',
+                  desc: '只读增量扫描 QQ 数据库与近期 WebUI/独处留底，原地更新本地 Markdown 活页纸（覆写前自动落盘备份）。',
+                },
+                {
+                  id: 'prompt_optimize',
+                  label: '提示词自优化',
+                  desc: '复盘近期回合与人工标评，按 core / role_base / role_ext / gate_hint / code_note 分类局部修订（自动备份含 core.md 后生效，支持下方一键回滚）。',
+                },
+              ].map((meta) => {
+                const draft = cfgDraft.routines[meta.id];
+                const snap = routineMap.get(meta.id);
+                const stKey = snap?.state?.lastStatus || 'never';
+                const stMeta = ROUTINE_STATUS_LABELS[stKey] || [stKey, ''];
+                const isAcp = !draft.providerId;
+                return html`
+                  <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+                        <input
+                          type="checkbox"
+                          checked=${draft.enabled}
+                          onChange=${(e) => updateRoutineDraft(meta.id, { enabled: e.target.checked })}
+                        />
+                        <strong>${meta.label}</strong>
+                      </label>
+                      <div class="topbar-group">
+                        <span class="pill ${stMeta[1]}">${stMeta[0]}</span>
+                        ${snap ? html`<span class="pill mono">${snap.effectiveChannel} · ${snap.effectiveModel}</span>` : null}
+                        ${meta.id === 'memory_consolidate' && snap
+                          ? html`<span class="pill mono">水位 ${snap.trackedScopeCount ?? 0} 会话</span>`
+                          : null}
+                        ${meta.id === 'prompt_optimize' && snap
+                          ? html`<span class="pill mono">新回合 ${snap.newTurnsSinceBaseline ?? 0}/${snap.minNewTurns ?? 15}</span>`
+                          : null}
+                        <button
+                          class="btn sm"
+                          disabled=${busy || solo?.running}
+                          onClick=${() => triggerRoutineNow(meta.id, meta.label)}
+                        >立即运行</button>
+                      </div>
+                    </div>
+                    <div class="msg-meta" style="margin:4px 0 8px;font-size:12px">${meta.desc}</div>
+                    <div style="display:grid;grid-template-columns:120px 1.2fr 1.2fr ${isAcp ? '140px' : ''};gap:8px;align-items:end">
+                      <label class="field">
+                        <span>每日时间</span>
+                        <input
+                          type="time"
+                          value=${draft.time}
+                          onInput=${(e) => updateRoutineDraft(meta.id, { time: e.target.value })}
+                        />
+                      </label>
+                      <label class="field">
+                        <span>执行渠道</span>
+                        <select
+                          value=${draft.providerId}
+                          onChange=${(e) => updateRoutineDraft(meta.id, { providerId: e.target.value })}
+                        >
+                          <option value="">Grok ACP（默认）</option>
+                          ${providers.map((p) => html`
+                            <option value=${p.id}>
+                              ${p.name} (${p.id})${p.hasApiKey ? '' : ' · 未配Key'}
+                            </option>
+                          `)}
+                        </select>
+                      </label>
+                      <label class="field">
+                        <span>${isAcp ? '模型（留空继承独处/主会话）' : '模型 ID（必填）'}</span>
+                        <input
+                          class="mono"
+                          list=${isAcp ? 'solo-models' : undefined}
+                          placeholder=${isAcp ? '留空继承默认模型' : '例如 gemini-4-argon'}
+                          value=${draft.model}
+                          onInput=${(e) => updateRoutineDraft(meta.id, { model: e.target.value })}
+                        />
+                      </label>
+                      ${isAcp ? html`
+                        <label class="field">
+                          <span>思考档</span>
+                          <select
+                            value=${draft.reasoningEffort}
+                            onChange=${(e) => updateRoutineDraft(meta.id, { reasoningEffort: e.target.value })}
+                          >
+                            <option value="">继承默认</option>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                            <option value="xhigh">xhigh</option>
+                          </select>
+                        </label>
+                      ` : null}
+                    </div>
+                    ${meta.id === 'memory_consolidate' ? html`
+                      <div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">
+                        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px">
+                          <input
+                            type="checkbox"
+                            checked=${draft.useGroupWhitelist}
+                            onChange=${(e) => updateRoutineDraft('memory_consolidate', { useGroupWhitelist: e.target.checked })}
+                          />
+                          <span>仅整理白名单内勾选的群（默认关闭：整理所有 QQ 通道允许的群；允许的私聊与自我笔记始终整理）</span>
+                        </label>
+                        ${draft.useGroupWhitelist ? html`
+                          <div style="margin-top:8px">
+                            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                              ${allMemoryGroupIds.length === 0
+                                ? html`<span class="msg-meta">暂未发现已知群，可在下方手动添加群号</span>`
+                                : allMemoryGroupIds.map((gid) => html`
+                                  <label class="pill ${draft.groups.includes(gid) ? 'ok' : ''}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+                                    <input
+                                      type="checkbox"
+                                      checked=${draft.groups.includes(gid)}
+                                      onChange=${() => toggleMemoryGroup(gid)}
+                                    />
+                                    <span>${groupNameMap.get(gid) && groupNameMap.get(gid) !== gid ? `${groupNameMap.get(gid)} (${gid})` : gid}</span>
+                                  </label>
+                                `)}
+                            </div>
+                            <div style="display:flex;gap:8px;max-width:360px">
+                              <input
+                                placeholder="手动输入群号…"
+                                value=${memManualGroupInput}
+                                onInput=${(e) => setMemManualGroupInput(e.target.value)}
+                                onKeyDown=${(e) => { if (e.key === 'Enter') addMemoryManualGroup(); }}
+                              />
+                              <button class="btn sm" onClick=${addMemoryManualGroup}>加入勾选</button>
+                            </div>
+                          </div>
+                        ` : null}
+                      </div>
+                    ` : null}
+                    ${snap?.state?.lastRunAt ? html`
+                      <div class="msg-meta mono" style="margin-top:8px;font-size:12px">
+                        上次：${fmtDateTime(snap.state.lastRunAt)}（${((snap.state.lastDurationMs || 0) / 1000).toFixed(1)}s）
+                        ${snap.state.lastSummary ? ` · ${snap.state.lastSummary}` : ''}
+                      </div>
+                    ` : null}
+                    ${snap?.state?.lastError ? html`
+                      <div class="warn-banner" style="margin-top:6px">${snap.state.lastError}</div>
+                    ` : null}
+                  </div>
+                `;
+              })}
+            </div>
+
+            <details style="margin-top:12px">
+              <summary class="msg-meta" style="cursor:pointer">
+                <strong>近期提示词自优化记录（${promptChanges.length} 条）</strong>
+              </summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;max-height:360px;overflow:auto">
+                ${!promptChanges.length
+                  ? html`<div class="empty">暂无自动优化或代码观察记录</div>`
+                  : promptChanges.map((item) => {
+                    const sm = PROMPT_STATUS_LABELS[item.status] || [item.status, ''];
+                    return html`
+                      <div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                          <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <span class="mono" style="font-size:12px">#${item.id}</span>
+                            <span class="pill">${PROMPT_TARGET_LABELS[item.target] || item.target}</span>
+                            <span class="pill mono">${item.op}</span>
+                            <span class="pill ${sm[1]}">${sm[0]}</span>
+                            <strong>${item.title}</strong>
+                          </div>
+                          ${item.status === 'applied' && item.target !== 'code_note' ? html`
+                            <button class="btn sm danger" disabled=${busy} onClick=${() => handleRollbackChange(item)}>回滚</button>
+                          ` : null}
+                        </div>
+                        <div class="msg-meta" style="margin-top:4px;font-size:12px">
+                          来源：${item.sourceKind === 'owner_review' ? '人工标评/号主反馈' : '重复模式'}
+                          ${(item.evidenceIds || []).length ? ` · 证据回合 ${item.evidenceIds.map((id) => `#${id}`).join(', ')}` : ''}
+                          · ${fmtDateTime(item.createdAt)}
+                        </div>
+                        ${item.rationale ? html`<div style="font-size:12.5px;margin-top:4px">${item.rationale}</div>` : null}
+                        ${item.antiPatternCheck ? html`<div class="msg-meta" style="font-size:11.5px;margin-top:2px">工程自检：${item.antiPatternCheck}</div>` : null}
+                        ${(item.findText || item.replaceText) ? html`
+                          <details style="margin-top:6px">
+                            <summary class="msg-meta" style="cursor:pointer;font-size:11.5px">查看改动片段</summary>
+                            ${item.findText ? html`<pre class="mono" style="margin:4px 0 0;padding:6px;border-radius:6px;border:1px solid var(--border);white-space:pre-wrap;font-size:11.5px;opacity:0.8">- ${item.findText}</pre>` : null}
+                            ${item.replaceText ? html`<pre class="mono" style="margin:4px 0 0;padding:6px;border-radius:6px;border:1px solid var(--border);white-space:pre-wrap;font-size:11.5px">+ ${item.replaceText}</pre>` : null}
+                          </details>
+                        ` : null}
+                      </div>
+                    `;
+                  })}
+              </div>
+            </details>
+          </div>
+        ` : null}
+
         <div class="card" style="grid-column:1 / -1">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <h3>自主会话预览（实时 + 近期记录）</h3>
+            <h3>后台会话预览（实时 + 近期记录）</h3>
             <div class="topbar-group">
-              ${['solo-life', 'self-intent', 'self-thought'].map((tk) => html`
+              ${['solo-life', 'memory-consolidate', 'prompt-optimize', 'self-intent', 'self-thought'].map((tk) => html`
                 <button
                   class="btn sm ${sessionFilter === tk ? 'primary' : ''}"
                   onClick=${() => setSessionFilter(tk)}
@@ -530,7 +867,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
         ${cfgDraft ? html`
           <div class="card" style="grid-column:1 / -1">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>自主生活配置与群主动冒泡白名单</h3>
+              <h3>后台独处配置与群主动冒泡白名单</h3>
               <button class="btn primary" disabled=${busy} onClick=${saveAutonomyConfig}>保存配置</button>
             </div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:10px">

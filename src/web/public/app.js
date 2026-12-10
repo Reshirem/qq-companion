@@ -1,7 +1,7 @@
 import { h, render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, bootstrapTokenFromHash, formatRoleProfileNotice, openEventStream, setToken } from './api.js';
+import { apiFetch, bootstrapTokenFromHash, openEventStream, setToken } from './api.js';
 import { ChatPanel } from './panels/chat.js';
 import { EvalPanel } from './panels/eval.js';
 import { LifePanel } from './panels/life.js';
@@ -67,8 +67,6 @@ function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [retryingBackoff, setRetryingBackoff] = useState(false);
-  const [distillingProfile, setDistillingProfile] = useState(false);
-  const [dismissedProfileKey, setDismissedProfileKey] = useState('');
 
   async function refreshAll() {
     try {
@@ -154,19 +152,6 @@ function App() {
     }
   }
 
-  async function manualDistillRoleProfile() {
-    setDistillingProfile(true);
-    try {
-      const res = await apiFetch('/api/scheduler/gate/distill', { method: 'POST', body: {} });
-      await refreshAll();
-      if (!res?.ok && res?.message) setErrorMsg(`唤醒画像提炼失败：${res.message}`);
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setDistillingProfile(false);
-    }
-  }
-
   if (!tokenReady) {
     return html`
       <div class="auth-screen">
@@ -198,11 +183,9 @@ function App() {
   }
 
   const rt = statusData?.runtime;
-  const rp = statusData?.decisionRoleProfile;
-  const rpNeedsManual = Boolean(rp?.enabled && (rp.state === 'stale' || rp.state === 'pending'));
-  const rpNoticeKey = rpNeedsManual ? `${rp.roleName}|${rp.state}|${(rp.changedSources || []).join(',')}` : '';
-  const showRpBanner = Boolean(rpNeedsManual && rpNoticeKey !== dismissedProfileKey);
   const gateEnabled = Boolean(statusData?.config?.decisionGate?.enabled);
+  const anyRoutineEnabled = (statusData?.life?.routines || []).some((r) => r.enabled);
+  const bgActive = Boolean(statusData?.life?.solo?.enabled || statusData?.dev?.enabled || anyRoutineEnabled);
 
   return html`
     <div class="shell">
@@ -228,12 +211,10 @@ function App() {
           </button>
           <button class=${tab === 'providers' ? 'active' : ''} onClick=${() => setTab('providers')}>
             <span>供应商与决策</span>
-            <span class="pill ${rpNeedsManual && gateEnabled ? 'warn' : gateEnabled ? 'ok' : ''}">
-              ${rpNeedsManual && gateEnabled
-                ? '待提炼'
-                : gateEnabled
-                  ? (statusData?.config?.decisionGate?.dryRun ? '影子' : '开启')
-                  : '关闭'}
+            <span class="pill ${gateEnabled ? 'ok' : ''}">
+              ${gateEnabled
+                ? (statusData?.config?.decisionGate?.dryRun ? '影子' : '开启')
+                : '关闭'}
             </span>
           </button>
           <button class=${tab === 'stickers' ? 'active' : ''} onClick=${() => setTab('stickers')}>
@@ -245,20 +226,20 @@ function App() {
           </button>
           <button class=${tab === 'memory' ? 'active' : ''} onClick=${() => setTab('memory')}>
             <span>长期记忆</span>
-            <span class="pill ${statusData?.memory?.configured ? 'ok' : statusData?.memory?.enabled ? 'warn' : ''}">
-              ${statusData?.memory?.configured ? '就绪' : statusData?.memory?.enabled ? '待配' : '关闭'}
+            <span class="pill mono ${statusData?.memory?.enabled ? 'ok' : ''}">
+              ${statusData?.memory?.enabled ? `${statusData?.memory?.docCount ?? 0} 篇` : '关闭'}
             </span>
           </button>
           <button class=${tab === 'life' ? 'active' : ''} onClick=${() => setTab('life')}>
-            <span>自主生活</span>
-            <span class="pill ${(statusData?.dev?.runningCount || 0) > 0 || statusData?.life?.solo?.running ? 'warn' : (statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : statusData?.life?.solo?.enabled || statusData?.dev?.enabled ? 'ok' : ''}">
+            <span>后台任务</span>
+            <span class="pill ${(statusData?.dev?.runningCount || 0) > 0 || statusData?.life?.solo?.running ? 'warn' : (statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : bgActive ? 'ok' : ''}">
               ${(statusData?.dev?.runningCount || 0) > 0
                 ? `agy:${statusData.dev.runningCount}`
                 : statusData?.life?.solo?.running
-                  ? '探索中'
+                  ? '运行中'
                   : (statusData?.life?.counts?.readyThoughts || 0) > 0
                     ? `${statusData.life.counts.readyThoughts}念头`
-                    : statusData?.life?.solo?.enabled || statusData?.dev?.enabled
+                    : bgActive
                       ? '开启'
                       : '关闭'}
             </span>
@@ -291,23 +272,6 @@ function App() {
                   模型请求连续失败 ${sched.consecutiveErrors} 次，已指数退避（${fmtCountdown(sched.backoffUntil, nowMs)}后重试）${sched.lastFailureReason ? `：${sched.lastFailureReason}` : ''}
                 </span>
                 <button class="btn sm primary" disabled=${retryingBackoff} onClick=${retrySchedulerBackoff}>立即重试</button>
-              </div>
-            </div>`
-          : null}
-        ${showRpBanner
-          ? html`
-            <div style="padding:10px 20px 0">
-              <div class="warn-banner" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-                <span>${formatRoleProfileNotice(rp)}</span>
-                <span style="display:inline-flex;gap:6px;flex-shrink:0">
-                  <button class="btn sm primary" disabled=${distillingProfile} onClick=${manualDistillRoleProfile}>
-                    ${distillingProfile ? '提炼中…' : '立即手动提炼'}
-                  </button>
-                  ${tab !== 'providers'
-                    ? html`<button class="btn sm" onClick=${() => setTab('providers')}>去设置</button>`
-                    : null}
-                  <button class="btn sm" onClick=${() => setDismissedProfileKey(rpNoticeKey)}>稍后</button>
-                </span>
               </div>
             </div>`
           : null}

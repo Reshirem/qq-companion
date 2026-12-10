@@ -2,12 +2,7 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { saveConfig, type CompanionConfig, type MemoryConfig } from '../config.ts';
-import {
-  normalizeMemoryBaseUrl,
-  normalizeMemoryNamespace,
-  type AMemorixGateway,
-} from '../memory/a-memorix.ts';
-import type { AMemorixServiceManager } from '../memory/service.ts';
+import { MEMORY_SOFT_LIMITS, type MemoryStore } from '../memory/store.ts';
 import type { PeopleStore } from '../qq/people.ts';
 
 export interface MemoryRouteContext {
@@ -15,13 +10,10 @@ export interface MemoryRouteContext {
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
   peopleStore?: PeopleStore;
-  memoryGateway?: AMemorixGateway;
-  memoryService?: AMemorixServiceManager;
+  memoryStore?: MemoryStore;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }
-
-const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 function resolveLegacyPeopleInfo(rootDir: string, cfg: CompanionConfig): { available: boolean; count: number; path: string } {
   const candidate = path.resolve(rootDir, cfg.qq.ntqqStateDir || './state', 'qq-people.json');
@@ -140,155 +132,102 @@ export async function handleMemoryRoutes(
     return false;
   }
 
-  // --- Long-Term Memory (A_Memorix) routes ---
+  // --- Long-Term Memory (local Markdown living notes + SQLite FTS5) routes ---
   if (pathname.startsWith('/api/memory/')) {
-    if (!ctx.memoryGateway) {
-      ctx.sendJson(res, 503, { error: '长期记忆网关未初始化' });
+    if (!ctx.memoryStore) {
+      ctx.sendJson(res, 503, { error: '长期记忆存储未初始化' });
       return true;
     }
 
-    if (req.method === 'GET' && pathname === '/api/memory/status') {
-      ctx.sendJson(res, 200, ctx.memoryGateway.getStatus());
-      return true;
-    }
-
-    if (req.method === 'GET' && pathname === '/api/memory/service') {
-      if (!ctx.memoryService) {
-        ctx.sendJson(res, 503, { error: '本地记忆服务管理器未初始化' });
-        return true;
-      }
-      ctx.sendJson(res, 200, await ctx.memoryService.getStatus());
-      return true;
-    }
-
-    if (req.method === 'POST' && (pathname === '/api/memory/service/start' || pathname === '/api/memory/service/stop' || pathname === '/api/memory/service/restart')) {
-      if (!ctx.memoryService) {
-        ctx.sendJson(res, 503, { error: '本地记忆服务管理器未初始化' });
-        return true;
-      }
-      const service = pathname.endsWith('/start')
-        ? await ctx.memoryService.start()
-        : pathname.endsWith('/stop')
-          ? await ctx.memoryService.stop()
-          : await ctx.memoryService.restart();
-      ctx.sendJson(res, 200, { ok: true, service });
-      return true;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/memory/config') {
-      const body = await ctx.readJsonBody(req);
-      const cfg = ctx.getConfig();
-      const prev = cfg.memory;
-
-      const nextBaseUrl = body.baseUrl !== undefined ? normalizeMemoryBaseUrl(body.baseUrl) : prev.baseUrl;
-      const nextNamespace = body.namespace !== undefined ? normalizeMemoryNamespace(body.namespace) : prev.namespace;
-      const nextApiKeyEnv = body.apiKeyEnv !== undefined ? String(body.apiKeyEnv ?? '').trim() : prev.apiKeyEnv;
-      if (nextApiKeyEnv && !ENV_RE.test(nextApiKeyEnv)) {
-        ctx.sendJson(res, 400, { error: '环境变量名格式无效' });
+    try {
+      if (req.method === 'GET' && pathname === '/api/memory/status') {
+        ctx.sendJson(res, 200, ctx.memoryStore.getStatus());
         return true;
       }
 
-      let nextApiKey = prev.apiKey;
-      if (body.clearApiKey === true) nextApiKey = '';
-      else if (typeof body.apiKey === 'string' && body.apiKey.trim()) nextApiKey = body.apiKey.trim();
+      if (req.method === 'POST' && pathname === '/api/memory/config') {
+        const body = await ctx.readJsonBody(req);
+        const cfg = ctx.getConfig();
+        const nextMemory: MemoryConfig = {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : cfg.memory.enabled,
+        };
+        const nextCfg: CompanionConfig = { ...cfg, memory: nextMemory };
+        ctx.setConfig(nextCfg);
+        saveConfig(ctx.rootDir, nextCfg);
+        ctx.sendJson(res, 200, { ok: true, memory: ctx.memoryStore.getStatus() });
+        return true;
+      }
 
-      const rawTimeout = Number(body.timeoutMs);
-      const nextTimeout = Number.isFinite(rawTimeout)
-        ? Math.max(1_000, Math.min(120_000, Math.round(rawTimeout)))
-        : prev.timeoutMs;
+      if (req.method === 'GET' && pathname === '/api/memory/index') {
+        const scope = url.searchParams.get('scope') || undefined;
+        const bypassEnabled = url.searchParams.get('admin') === '1';
+        const items = ctx.memoryStore.listIndex({ scope, bypassEnabled });
+        ctx.sendJson(res, 200, {
+          ok: true,
+          result: { scope: scope || '', items, softLimits: MEMORY_SOFT_LIMITS },
+          status: ctx.memoryStore.getStatus(),
+        });
+        return true;
+      }
 
-      const nextMemory: MemoryConfig = {
-        enabled: typeof body.enabled === 'boolean' ? body.enabled : prev.enabled,
-        baseUrl: nextBaseUrl,
-        namespace: nextNamespace,
-        apiKey: nextApiKey,
-        apiKeyEnv: nextApiKeyEnv,
-        timeoutMs: nextTimeout,
-      };
-      const nextCfg: CompanionConfig = { ...cfg, memory: nextMemory };
-      ctx.setConfig(nextCfg);
-      saveConfig(ctx.rootDir, nextCfg);
-      ctx.sendJson(res, 200, { ok: true, memory: ctx.memoryGateway.getStatus() });
-      return true;
-    }
+      if (req.method === 'POST' && pathname === '/api/memory/read') {
+        const body = await ctx.readJsonBody(req);
+        const result = ctx.memoryStore.readTarget({
+          target: String(body.target ?? ''),
+          scope: typeof body.scope === 'string' && body.scope ? body.scope : undefined,
+          bypassEnabled: body.admin === true,
+        });
+        ctx.sendJson(res, 200, { ok: true, result });
+        return true;
+      }
 
-    if (req.method === 'POST' && pathname === '/api/memory/test') {
-      const body = await ctx.readJsonBody(req);
-      const override: Partial<MemoryConfig> = {};
-      if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) override.baseUrl = body.baseUrl.trim();
-      if (typeof body.namespace === 'string' && body.namespace.trim()) override.namespace = body.namespace.trim();
-      if (typeof body.apiKey === 'string' && body.apiKey.trim()) override.apiKey = body.apiKey.trim();
-      if (typeof body.apiKeyEnv === 'string') override.apiKeyEnv = body.apiKeyEnv.trim();
-      if (body.timeoutMs !== undefined && Number.isFinite(Number(body.timeoutMs))) override.timeoutMs = Number(body.timeoutMs);
-      const result = await ctx.memoryGateway.testConnectivity(override);
-      ctx.sendJson(res, 200, result);
-      return true;
-    }
+      if (req.method === 'POST' && pathname === '/api/memory/search') {
+        const body = await ctx.readJsonBody(req);
+        const result = ctx.memoryStore.search({
+          query: String(body.query ?? ''),
+          scope: typeof body.scope === 'string' && body.scope ? body.scope : undefined,
+          kind: typeof body.kind === 'string' && body.kind ? body.kind : undefined,
+          limit: body.limit !== undefined ? Number(body.limit) : undefined,
+          bypassEnabled: body.admin === true,
+        });
+        ctx.sendJson(res, 200, { ok: true, result });
+        return true;
+      }
 
-    if (req.method === 'POST' && pathname === '/api/memory/search') {
-      const body = await ctx.readJsonBody(req);
-      const result = await ctx.memoryGateway.search({
-        query: typeof body.query === 'string' ? body.query : undefined,
-        limit: body.limit !== undefined ? Number(body.limit) : undefined,
-        origin: typeof body.origin === 'string' && body.origin ? body.origin : undefined,
-        mode: typeof body.mode === 'string' && body.mode ? body.mode : undefined,
-        timeStart: typeof body.timeStart === 'string' && body.timeStart ? body.timeStart : undefined,
-        timeEnd: typeof body.timeEnd === 'string' && body.timeEnd ? body.timeEnd : undefined,
-      });
-      ctx.sendJson(res, 200, { ok: true, result });
-      return true;
-    }
+      if (req.method === 'POST' && pathname === '/api/memory/note') {
+        const body = await ctx.readJsonBody(req);
+        const result = ctx.memoryStore.appendNote({
+          target: String(body.target ?? ''),
+          text: String(body.text ?? ''),
+          scope: typeof body.scope === 'string' && body.scope ? body.scope : undefined,
+        });
+        ctx.sendJson(res, 200, { ok: true, result });
+        return true;
+      }
 
-    if (req.method === 'POST' && pathname === '/api/memory/save') {
-      const body = await ctx.readJsonBody(req);
-      const result = await ctx.memoryGateway.save({
-        content: String(body.content ?? ''),
-        origin: typeof body.origin === 'string' ? body.origin : undefined,
-        metadata: body.metadata && typeof body.metadata === 'object' ? (body.metadata as Record<string, unknown>) : undefined,
-        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
-        participants: Array.isArray(body.participants) ? body.participants.map(String) : undefined,
-        observedAt: typeof body.observedAt === 'string' ? body.observedAt : undefined,
-        externalId: typeof body.externalId === 'string' ? body.externalId : undefined,
-      });
-      ctx.sendJson(res, 200, { ok: true, result });
-      return true;
-    }
+      if (req.method === 'POST' && pathname === '/api/memory/write') {
+        const body = await ctx.readJsonBody(req);
+        const target = String(body.relPath ?? body.target ?? '').trim();
+        const doc = ctx.memoryStore.writeDoc(target, String(body.content ?? ''), { bypassEnabled: true });
+        ctx.sendJson(res, 200, { ok: true, doc, memory: ctx.memoryStore.getStatus() });
+        return true;
+      }
 
-    if (req.method === 'POST' && pathname === '/api/memory/read') {
-      const body = await ctx.readJsonBody(req);
-      const result = await ctx.memoryGateway.read({
-        memoryId: typeof body.memoryId === 'string' ? body.memoryId : undefined,
-        externalId: typeof body.externalId === 'string' ? body.externalId : undefined,
-      });
-      ctx.sendJson(res, 200, { ok: true, result });
-      return true;
-    }
+      if (req.method === 'POST' && pathname === '/api/memory/delete') {
+        const body = await ctx.readJsonBody(req);
+        const target = String(body.relPath ?? body.target ?? '').trim();
+        const deleted = ctx.memoryStore.deleteDoc(target);
+        ctx.sendJson(res, 200, { ok: true, deleted, memory: ctx.memoryStore.getStatus() });
+        return true;
+      }
 
-    if (req.method === 'POST' && pathname === '/api/memory/replace') {
-      const body = await ctx.readJsonBody(req);
-      const result = await ctx.memoryGateway.replace({
-        memoryId: typeof body.memoryId === 'string' ? body.memoryId : undefined,
-        memoryIds: body.memoryIds as string | string[] | undefined,
-        content: String(body.content ?? ''),
-        origin: typeof body.origin === 'string' ? body.origin : undefined,
-        metadata: body.metadata && typeof body.metadata === 'object' ? (body.metadata as Record<string, unknown>) : undefined,
-        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
-        participants: Array.isArray(body.participants) ? body.participants.map(String) : undefined,
-        observedAt: typeof body.observedAt === 'string' ? body.observedAt : undefined,
-        externalId: typeof body.externalId === 'string' ? body.externalId : undefined,
-        reason: typeof body.reason === 'string' ? body.reason : undefined,
-      });
-      ctx.sendJson(res, 200, { ok: true, result });
-      return true;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/memory/forget') {
-      const body = await ctx.readJsonBody(req);
-      const result = await ctx.memoryGateway.remove({
-        memoryId: String(body.memoryId ?? ''),
-        reason: typeof body.reason === 'string' ? body.reason : undefined,
-      });
-      ctx.sendJson(res, 200, { ok: true, result });
+      if (req.method === 'POST' && pathname === '/api/memory/reindex') {
+        const summary = ctx.memoryStore.syncIndex(true);
+        ctx.sendJson(res, 200, { ok: true, ...summary, memory: ctx.memoryStore.getStatus() });
+        return true;
+      }
+    } catch (err) {
+      ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
       return true;
     }
   }

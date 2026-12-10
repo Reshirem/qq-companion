@@ -1,182 +1,139 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { collectConfigSecrets, loadConfig, type CompanionConfig } from '../src/config.ts';
-import { AMemorixGateway } from '../src/memory/a-memorix.ts';
-import { AMemorixServiceManager } from '../src/memory/service.ts';
+import { loadConfig, type CompanionConfig } from '../src/config.ts';
+import {
+  MemoryStore,
+  parseMemoryRelPath,
+  parseMemoryTarget,
+  splicePersonScopeSection,
+} from '../src/memory/store.ts';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-function makeMemConfig(overrides: Partial<CompanionConfig['memory']> = {}): CompanionConfig {
-  const base = loadConfig(ROOT);
-  return {
+function makeStore(tmpDir: string, options: { enabled?: boolean; secrets?: string[] } = {}) {
+  const base = loadConfig(tmpDir);
+  let cfg: CompanionConfig = {
     ...base,
-    memory: {
-      ...base.memory,
-      enabled: true,
-      baseUrl: 'http://127.0.0.1:8080',
-      namespace: 'qq-companion',
-      apiKey: 'amx_secret_key_for_test_123456',
-      ...overrides,
+    memory: { enabled: options.enabled ?? true },
+  };
+  const store = new MemoryStore({
+    rootDir: tmpDir,
+    dbPath: path.join(tmpDir, 'state', 'companion.sqlite'),
+    getConfig: () => cfg,
+    getSecrets: () => options.secrets ?? [],
+    now: () => Date.parse('2026-12-10T10:00:00Z'),
+  });
+  return {
+    store,
+    setEnabled(enabled: boolean) {
+      cfg = { ...cfg, memory: { enabled } };
     },
   };
 }
 
-test('AMemorixGateway handles search dedup/supersedes, save, read 404, replace same-QQ-source guard, and secret collection', async () => {
-  const cfg = makeMemConfig();
-  assert.ok(collectConfigSecrets(cfg, 'tok-1234567890123456').includes('amx_secret_key_for_test_123456'));
+test('MemoryStore enforces strict relative path and target whitelists', () => {
+  assert.equal(parseMemoryRelPath('self.md').target, 'self');
+  assert.equal(parseMemoryRelPath('scopes/group-12345.md').scopeKey, 'group:12345');
+  assert.equal(parseMemoryRelPath('scopes/private-67890.md').scopeKey, 'private:67890');
+  assert.equal(parseMemoryRelPath('people/10001.md').target, 'person:10001');
+  assert.equal(parseMemoryRelPath('diary/2026-12.md').target, 'diary:2026-12');
 
-  const records = new Map<string, Record<string, unknown>>([
-    ['mem-old-1', {
-      memoryId: 'mem-old-1',
-      sourceType: 'qq',
-      content: '旧记录：哥哥喜欢蓝莓',
-      metadata: { origin: 'qq', sourceContext: 'group:88888 哥哥提到' },
-      tags: ['喜好'],
-      participants: ['哥哥'],
-      observedAt: '2026-12-01T00:00:00.000Z',
-    }],
-    ['mem-old-2', {
-      memoryId: 'mem-old-2',
-      sourceType: 'qq',
-      content: '旧记录：另一个群的事',
-      metadata: { origin: 'qq', sourceContext: 'group:99999 路人提到' },
-      tags: ['闲聊'],
-      participants: ['路人'],
-      observedAt: '2026-12-01T00:00:00.000Z',
-    }],
-  ]);
-  const deletedIds: string[] = [];
-
-  const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
-    const s = String(url);
-    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-    assert.equal((init?.headers as Record<string, string>)?.authorization, 'Bearer amx_secret_key_for_test_123456');
-
-    if (s.endsWith('/memories:search')) {
-      return new Response(JSON.stringify({
-        summary: 'raw summary',
-        retrievalReady: true,
-        retrievalMode: 'hybrid',
-        hits: [
-          { memoryId: 'mem-superseded', content: '过时内容', score: 0.9, metadata: { origin: 'qq' } },
-          { memoryId: 'mem-new', content: '最新内容', score: 0.95, metadata: { origin: 'qq', supersedes: 'mem-superseded' } },
-          { memoryId: 'mem-dup', content: '最新内容', score: 0.8, metadata: { origin: 'qq' } },
-          { memoryId: 'mem-other-origin', content: '助手笔记', score: 0.7, metadata: { origin: 'assistant' } },
-        ],
-      }), { status: 200 });
-    }
-    if (s.endsWith('/memories:ingest')) {
-      const id = `mem-saved-${records.size + 1}`;
-      records.set(id, { memoryId: id, content: body.text, metadata: body.metadata, sourceType: body.sourceType });
-      return new Response(JSON.stringify({ storedIds: [id], skippedIds: [], warnings: [] }), { status: 200 });
-    }
-    if (s.endsWith('/memories:get')) {
-      const rec = records.get(String(body.memoryId ?? ''));
-      if (!rec) return new Response(JSON.stringify({ code: 'not_found', message: 'memory not found' }), { status: 404 });
-      return new Response(JSON.stringify({ memory: rec }), { status: 200 });
-    }
-    if (s.endsWith('/memories:delete')) {
-      const id = String(body.memoryId ?? '');
-      deletedIds.push(id);
-      records.delete(id);
-      return new Response(JSON.stringify({ deletedCount: 1, deletedMemoryIds: [id], operationId: 'op-1' }), { status: 200 });
-    }
-    return new Response('{}', { status: 404 });
-  }) as typeof fetch;
-
-  const gw = new AMemorixGateway({ getConfig: () => cfg, fetchImpl: fakeFetch });
-  assert.equal(gw.getStatus().configured, true);
-
-  // Search filters out superseded hits, duplicate content, and respects origin
-  const srch = await gw.search({ query: '最新', origin: 'qq' });
-  assert.equal(srch.hits.length, 1);
-  assert.equal(srch.hits[0].memoryId, 'mem-new');
-
-  // Read missing returns null cleanly instead of throwing
-  assert.equal(await gw.read({ memoryId: 'nonexistent-id' }), null);
-
-  // Save validates storedIds
-  const saved = await gw.save({ content: '记得明天提醒哥哥喝水', origin: 'assistant', tags: ['提醒'] });
-  assert.equal(saved.storedIds.length, 1);
-
-  // Replace rejects cross-group merge
-  await assert.rejects(
-    () => gw.replace({ memoryIds: ['mem-old-1', 'mem-old-2'], content: '非法跨群合并' }),
-    /相同来源/,
-  );
-
-  // Replace single record preserving QQ source deletes old record after saving new one
-  const rep = await gw.replace({
-    memoryIds: ['mem-old-1'],
-    content: '更新：哥哥更喜欢草莓和蓝莓',
-    metadata: { sourceContext: 'group:88888 哥哥补充' },
-  });
-  assert.ok(rep.memoryId.startsWith('mem-saved-'));
-  assert.deepEqual(rep.replacedIds, ['mem-old-1']);
-  assert.deepEqual(deletedIds, ['mem-old-1']);
-
-  // Connectivity test succeeds
-  const ping = await gw.testConnectivity();
-  assert.equal(ping.ok, true);
-  assert.equal(ping.namespace, 'qq-companion');
+  assert.throws(() => parseMemoryRelPath('../config.json'));
+  assert.throws(() => parseMemoryRelPath('scopes/evil.md'));
+  assert.throws(() => parseMemoryRelPath('notes/random.md'));
+  assert.throws(() => parseMemoryTarget('group:abc'));
+  assert.throws(() => parseMemoryTarget('diary:2026-13'));
 });
 
-test('memory stdio MCP server responds to initialize and exposes the 5 memory tools', async () => {
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'memory', 'mcp-server.ts')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  const replies: Array<Record<string, unknown>> = [];
-  rl.on('line', (line) => {
-    try { replies.push(JSON.parse(line) as Record<string, unknown>); } catch {}
-  });
-
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-
-  const deadline = Date.now() + 5000;
-  while (replies.length < 2 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  child.kill();
-
-  assert.equal(replies.length, 2);
-  const tools = ((replies[1].result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
-  assert.deepEqual(tools, ['memory_search', 'memory_save', 'memory_replace', 'memory_read', 'memory_forget']);
-});
-
-test('AMemorixServiceManager detects installation layout and reports stopped status cleanly', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-amemorix-svc-'));
+test('MemoryStore isolates person sections by scope without clobbering other groups', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-mem-iso-'));
   try {
-    const mgr = new AMemorixServiceManager({
-      rootDir: tmpDir,
-      grpcPort: 59951,
-      httpPort: 59980,
-      fetchImpl: (async () => { throw new Error('offline'); }) as typeof fetch,
-    });
-    assert.equal(mgr.isInstalled(), false);
-    await assert.rejects(() => mgr.start(), /尚未安装/);
+    const { store } = makeStore(tmpDir);
+    store.appendNote({ target: 'person:20001', scope: 'group:10001', text: 'A群里爱打怪物猎人' });
+    store.appendNote({ target: 'person:20001', scope: 'group:10002', text: 'B群里是音响发烧友' });
 
-    // Populate minimal installed layout
-    fs.mkdirSync(path.dirname(mgr.pythonExe), { recursive: true });
-    fs.mkdirSync(path.dirname(mgr.gatewayExe), { recursive: true });
-    fs.writeFileSync(mgr.configPath, '[server]\nport = 59951\n', 'utf8');
-    fs.writeFileSync(mgr.pythonExe, '', 'utf8');
-    fs.writeFileSync(mgr.gatewayExe, '', 'utf8');
+    const viewA = store.readTarget({ target: 'person:20001', scope: 'group:10001' });
+    assert.ok(viewA.content.includes('怪物猎人'));
+    assert.ok(!viewA.content.includes('音响发烧友'));
 
-    assert.equal(mgr.isInstalled(), true);
-    const st = await mgr.getStatus();
-    assert.equal(st.installed, true);
-    assert.equal(st.running, false);
-    assert.equal(st.serverPid, null);
-    assert.equal(st.gatewayPid, null);
+    const viewB = store.readTarget({ target: 'person:20001', scope: 'group:10002' });
+    assert.ok(viewB.content.includes('音响发烧友'));
+    assert.ok(!viewB.content.includes('怪物猎人'));
+
+    // Splicing basic impression + group:10001 preserves group:10002 verbatim
+    const raw = store.readRawRel('people/20001.md');
+    const spliced = splicePersonScopeSection(raw, '20001', 'group:10001', '- 2026-12-10: A群改玩黑魂', '语气温和的熟人');
+    assert.ok(spliced.includes('语气温和的熟人'));
+    assert.ok(spliced.includes('黑魂'));
+    assert.ok(!spliced.includes('怪物猎人'));
+    assert.ok(spliced.includes('音响发烧友'));
+
+    // Cross-scope direct read throws
+    store.appendNote({ target: 'group:10001', text: '周末团建去吃老火锅' });
+    assert.throws(() => store.readTarget({ target: 'group:10001', scope: 'group:10002' }));
+    store.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MemoryStore supports trigram FTS5 search, 1-2 char LIKE fallback, scope filter, and auto-sync after disk edit', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-mem-fts-'));
+  try {
+    const { store, setEnabled } = makeStore(tmpDir);
+    store.writeDoc('group:10001', '# 群聊笔记：10001\n\n- 2026-12-10: 约了周五去吃老火锅 (id:9001)\n');
+    store.writeDoc('group:10002', '# 群聊笔记：10002\n\n- 2026-12-10: 聊了老火锅和机械键盘\n');
+    store.writeDoc('self', '# 自我笔记\n\n- 2026-12-10: 买了新茶\n');
+
+    // 3+ char Chinese trigram match with scope isolation
+    const hitScoped = store.search({ query: '老火锅', scope: 'group:10001' });
+    assert.deepEqual(hitScoped.hits.map((h) => h.target), ['group:10001']);
+    assert.ok(hitScoped.hits[0].snippets[0].includes('id:9001'));
+
+    // 1-2 char LIKE fallback
+    const hitShort = store.search({ query: '茶', scope: 'self' });
+    assert.deepEqual(hitShort.hits.map((h) => h.target), ['self']);
+
+    // External disk edit is detected automatically on next search
+    const abs = path.join(tmpDir, 'state', 'memory', 'scopes', 'group-10001.md');
+    fs.writeFileSync(abs, '# 群聊笔记：10001\n\n- 2026-12-10: 改成去吃潮汕牛肉锅\n', 'utf8');
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(abs, future, future);
+    const hitEdited = store.search({ query: '潮汕牛肉锅', scope: 'group:10001' });
+    assert.equal(hitEdited.hits.length, 1);
+
+    // Disabled flag blocks agent queries unless bypassEnabled is set
+    setEnabled(false);
+    assert.throws(() => store.listIndex());
+    assert.equal(store.listIndex({ bypassEnabled: true }).length, 3);
+    store.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MemoryStore rejects known secrets and creates collision-free disk backups', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-mem-sec-'));
+  try {
+    const secret = 'sk-super-secret-value-987654';
+    const { store } = makeStore(tmpDir, { secrets: [secret] });
+    assert.throws(() => store.appendNote({ target: 'self', text: `记住密钥 ${secret}` }));
+
+    store.writeDoc('self', '# 自我笔记\n\n- 第一版\n');
+    const fixedNow = Date.parse('2026-12-10T20:00:00Z');
+    const b1 = store.backupDocs(['self.md'], fixedNow);
+    const b2 = store.backupDocs(['self.md'], fixedNow);
+    assert.ok(b1 && b2 && b1 !== b2);
+    assert.ok(fs.existsSync(path.join(b1, 'self.md')));
+    assert.ok(fs.existsSync(path.join(b2, 'self.md')));
+
+    assert.equal(store.getScopeMeta('group:10001').exists, false);
+    store.writeDoc('group:10001', '# 只有标题\n');
+    assert.equal(store.getScopeMeta('group:10001').exists, false);
+    store.writeDoc('group:10001', '# 群聊\n\n- 有正文\n');
+    assert.equal(store.getScopeMeta('group:10001').exists, true);
+    store.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

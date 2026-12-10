@@ -7,9 +7,12 @@ export interface McpServerEntry {
   env?: Record<string, string>;
 }
 
+export type PluginGuardMode = 'workspace' | 'no_tools';
+
 export interface PluginBundleOptions {
   rootDir: string;
   readOnlyGuard: boolean;
+  guardMode?: PluginGuardMode;
   pluginDirName?: string;
   mcpServers?: Record<string, McpServerEntry>;
 }
@@ -121,6 +124,15 @@ if (BLOCKED_SHELL.has(toolName)) {
 `;
 }
 
+function buildNoToolsGuardScript(): string {
+  return `// PreToolUse hook for Grok CLI: denies all tool invocations so fixed routines return pure JSON text.
+process.stdout.write(JSON.stringify({
+  decision: 'deny',
+  reason: '当前为无工具例行后台任务，禁止调用任何工具，请直接输出严格 JSON。',
+}) + '\\n');
+`;
+}
+
 export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBundlePaths {
   const stateDir = path.join(options.rootDir, 'state');
   const rawDirName = String(options.pluginDirName ?? 'grok-plugin').trim();
@@ -133,7 +145,8 @@ export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBund
   fs.mkdirSync(path.join(pluginDir, '.claude-plugin'), { recursive: true });
   fs.mkdirSync(workspaceDir, { recursive: true });
 
-  const mcpServers = options.mcpServers ?? {};
+  const guardMode: PluginGuardMode = options.guardMode === 'no_tools' ? 'no_tools' : 'workspace';
+  const mcpServers = guardMode === 'no_tools' ? {} : (options.mcpServers ?? {});
   const manifest: Record<string, unknown> = {
     name: 'qq-companion-runtime',
     version: '0.1.0',
@@ -141,11 +154,15 @@ export function ensureGrokPluginBundle(options: PluginBundleOptions): PluginBund
     mcpServers: './.mcp.json',
   };
 
-  if (options.readOnlyGuard) {
+  if (options.readOnlyGuard || guardMode === 'no_tools') {
     const hooksDir = path.join(pluginDir, 'hooks');
     fs.mkdirSync(hooksDir, { recursive: true });
     const guardScript = path.join(hooksDir, 'read-only-guard.mjs');
-    fs.writeFileSync(guardScript, buildWorkspaceGuardScript(workspaceDir), 'utf8');
+    fs.writeFileSync(
+      guardScript,
+      guardMode === 'no_tools' ? buildNoToolsGuardScript() : buildWorkspaceGuardScript(workspaceDir),
+      'utf8',
+    );
 
     const hooksConfig = {
       hooks: {

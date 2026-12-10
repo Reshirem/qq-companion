@@ -25,13 +25,16 @@ export interface QueuedWake {
   at: number;
   gateReason?: string;
   replyBaselineAt?: number;
+  replyTargetIsSelf?: boolean;
+  exchangeStreak?: number;
   needsConfirm?: boolean;
   confirmAttempts?: number;
 }
 
 export interface RuntimeLike {
-  getStatus(): Pick<AcpStatusSnapshot, 'state' | 'roleName'>;
+  getStatus(): Pick<AcpStatusSnapshot, 'state' | 'roleName'> & { context?: { tokens: number } };
   sendPrompt(text: string, options?: { trigger?: EvalTrigger; timeoutMs?: number }): Promise<unknown>;
+  compact?(guidance: string): Promise<unknown>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
 }
@@ -122,27 +125,39 @@ function formatClockHeader(opts?: WakePromptMetaOptions): string {
   return `【当前时间：${formatLocalClockLabel(opts.nowMs)}｜${source}${age}：${status}】`;
 }
 
+function isGroupReplyWake(item: Pick<QueuedWake, 'key' | 'reason' | 'replyTargetIsSelf'>): boolean {
+  if (!item.key.startsWith('group:')) return false;
+  return item.replyTargetIsSelf === undefined ? item.reason === 'reply' : item.replyTargetIsSelf;
+}
+
 /** Format metadata-only QQ wake prompt (Security baseline #2: never include chat body). */
 export function formatMetadataWakePrompt(
   items: readonly QueuedWake[],
   opts?: WakePromptMetaOptions,
 ): string {
   const lines = items.map((it) => {
+    const streakNote = (it.exchangeStreak ?? 0) >= 2
+      ? `，近期已与该发送者连续引用来回 ${it.exchangeStreak} 轮`
+      : '';
     const cleanGate = it.gateReason ? sanitizeGateReason(it.gateReason) : '';
     const gateNote = cleanGate ? `，观察提示：${cleanGate}` : '';
     const confirmNote = it.needsConfirm
       ? '，状态：上一轮处理因网络/超时中断且尚未发出回复，请结合最新上下文确认是否仍适合回应'
       : '';
-    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${gateNote}${confirmNote}）`;
+    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${streakNote}${gateNote}${confirmNote}）`;
   });
 
   const topPriority = items.reduce<WakePriority>(
     (min, it) => (it.priority < min ? it.priority : min),
     3,
   );
+  const p1Items = items.filter((it) => it.priority === 1);
+  const allP1GroupReplies = p1Items.length > 0 && p1Items.every((it) => isGroupReplyWake(it));
   const footer =
     topPriority === 1
-      ? '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
+      ? allP1GroupReplies
+        ? '有人引用了你的消息，请用 qq_get_conversation_history 查看上下文；若有新问题、新信息或值得接的话头就自然回应，若只是顺口附和、客套收尾或同义复读，直接不调发送工具、留一句内心独白收住即可。'
+        : '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
       : topPriority === 2
         ? '群里还在接着刚才的话题聊，用 qq_get_conversation_history 看一眼，顺手接茬或吐槽；话题确实聊完了再自然收住。'
         : '余光瞥见群里在聊可能合你胃口的话题，用 qq_get_conversation_history 瞄一眼；有想搭话、接梗或吐槽的念头就自然插一句，实在无感再略过。';
@@ -256,6 +271,7 @@ export class AttentionScheduler extends EventEmitter {
   private evaluatingPassive = new Set<string>();
   private coldLastWakeAt = new Map<string, number>();
   private gateSeenSeq = new Map<string, number>();
+  private replyExchanges = new Map<string, { count: number; lastPeerAt: number }>();
   private flushTimer: NodeJS.Timeout | null = null;
   private flushDueAt = 0;
   private scheduleTimer: NodeJS.Timeout | null = null;
@@ -266,9 +282,10 @@ export class AttentionScheduler extends EventEmitter {
   private backoffUntil = 0;
   private lastFailureReason = '';
   private lastInjectedStateUpdatedAt = 0;
+  private lastAutoCompactAt = 0;
 
   private readonly onIncomingBound: (ev: IncomingQQEvent) => void;
-  private readonly onTurnEndBound: (ev?: { stopReason?: string; errorText?: string }) => void;
+  private readonly onTurnEndBound: (ev?: { trigger?: string; stopReason?: string; errorText?: string }) => void;
   private readonly onContextResetBound: () => void;
 
   constructor(options: AttentionSchedulerOptions) {
@@ -290,8 +307,8 @@ export class AttentionScheduler extends EventEmitter {
     this.onIncomingBound = (ev) => this.handleIncoming(ev);
     this.onContextResetBound = () => { this.lastInjectedStateUpdatedAt = 0; };
     this.onTurnEndBound = (ev) => {
-      // Turns started by flush() are finalized in flush()'s try/catch/finally.
-      if (this.flushing) return;
+      // Turns started by flush() or rollover compact() finalize in their own try/catch/finally.
+      if (this.flushing || ev?.trigger === 'compact') return;
       const stopReason = typeof ev?.stopReason === 'string' ? ev.stopReason.toLowerCase() : '';
       const isError = stopReason === 'error' || Boolean(ev?.errorText);
       const isCanceled = stopReason === 'canceled' || stopReason === 'cancelled';
@@ -344,6 +361,7 @@ export class AttentionScheduler extends EventEmitter {
     this.hotDebounces.clear();
     this.coldDebounces.clear();
     this.deferredWhileBusy.clear();
+    this.replyExchanges.clear();
     this.flushTimer = null;
     this.flushDueAt = 0;
     this.scheduleTimer = null;
@@ -395,16 +413,26 @@ export class AttentionScheduler extends EventEmitter {
     this.notifyProactiveReady();
   }
 
+  private shouldAutoCompact(nowMs: number): boolean {
+    const limit = this.getConfig().grok.autoCompactTokens;
+    if (!limit || limit <= 0 || !this.runtime.compact) return false;
+    if (nowMs - this.lastAutoCompactAt < 180_000) return false;
+    const st = this.runtime.getStatus();
+    if (st.state !== 'ready') return false;
+    return (st.context?.tokens ?? 0) >= limit;
+  }
+
   private hasEligibleDevReport(): boolean {
     return this.pendingDevReports.some((j) => !this.sleeping || j.notifyTargetKey === 'webui');
   }
 
   notifyProactiveReady(): void {
+    const now = this.nowFn();
     if (this.flushing) return;
-    if (this.sleeping && !this.hasEligibleDevReport()) return;
+    if (this.sleeping && !this.hasEligibleDevReport() && !this.shouldAutoCompact(now)) return;
     if (!this.sleeping && this.pending.size > 0) return;
     if (this.runtime.getStatus().state === 'busy') return;
-    if (this.backoffUntil > this.nowFn()) return;
+    if (this.backoffUntil > now) return;
     void this.flushProactive();
   }
 
@@ -458,11 +486,38 @@ export class AttentionScheduler extends EventEmitter {
     return this.getStatus();
   }
 
+  private recordGroupReplyExchange(ev: IncomingQQEvent, now: number, lastReplyAt: number, windowMs: number): number {
+    const isReply = ev.kind === 'group' && (ev.replyTargetIsSelf === true || ev.directWakeReason === 'reply');
+    if (!isReply || ev.isOwner) return 0;
+    if (this.replyExchanges.size > 200) {
+      for (const [k, v] of this.replyExchanges) {
+        if (now - v.lastPeerAt > windowMs) this.replyExchanges.delete(k);
+      }
+    }
+    const peerKey = `${ev.key}|${ev.userId}`;
+    const prev = this.replyExchanges.get(peerKey);
+    if (!prev || now - prev.lastPeerAt > windowMs || lastReplyAt <= 0 || now - lastReplyAt > windowMs) {
+      this.replyExchanges.set(peerKey, { count: 1, lastPeerAt: now });
+      return 1;
+    }
+    if (lastReplyAt > prev.lastPeerAt) {
+      const nextCount = prev.count + 1;
+      this.replyExchanges.set(peerKey, { count: nextCount, lastPeerAt: now });
+      return nextCount;
+    }
+    prev.lastPeerAt = now;
+    return prev.count;
+  }
+
   handleIncoming(ev: IncomingQQEvent): void {
     const cfg = this.getConfig();
     this.lifeStore?.markIncomingReply(ev.key);
     // P1 direct wake: bypasses decision-gate completely.
     if (ev.directWakeReason) {
+      const now = this.nowFn();
+      const lastReplyAt = this.channel.getLastAiReplyAt(ev.key);
+      const isReply = ev.kind === 'group' && (ev.replyTargetIsSelf === true || ev.directWakeReason === 'reply');
+      const exchangeStreak = this.recordGroupReplyExchange(ev, now, lastReplyAt, cfg.scheduler.hotWindowMs);
       this.cancelDebounces(ev.key);
       this.gateSeenSeq.set(ev.key, Math.max(this.gateSeenSeq.get(ev.key) ?? 0, ev.seq));
       this.enqueue({
@@ -473,8 +528,10 @@ export class AttentionScheduler extends EventEmitter {
         messageId: ev.messageId,
         seq: ev.seq,
         unreadCount: ev.unreadCount,
-        at: this.nowFn(),
-        replyBaselineAt: this.channel.getLastAiReplyAt(ev.key),
+        at: now,
+        replyBaselineAt: lastReplyAt,
+        replyTargetIsSelf: isReply,
+        ...(exchangeStreak >= 2 ? { exchangeStreak } : {}),
       });
       if (!this.sleeping) this.scheduleFlush(this.p1MergeMs);
       return;
@@ -566,6 +623,12 @@ export class AttentionScheduler extends EventEmitter {
       this.deferredWhileBusy.set(ev.key, { mode, entry });
       return;
     }
+    if (mode === 'cold') {
+      const lastReplyAt = this.channel.getLastAiReplyAt(ev.key);
+      if (lastReplyAt > 0 && this.nowFn() - lastReplyAt <= this.getConfig().scheduler.hotWindowMs) {
+        return;
+      }
+    }
     if (this.channel.getUnreadCount?.(ev.key) === 0) return;
 
     this.evaluatingPassive.add(ev.key);
@@ -653,7 +716,11 @@ export class AttentionScheduler extends EventEmitter {
   private enqueue(item: QueuedWake): void {
     const prev = this.pending.get(item.key);
     if (prev && prev.priority < item.priority) return;
-    this.pending.set(item.key, item);
+    const merged =
+      prev && prev.priority === 1 && item.priority === 1 && !isGroupReplyWake(prev)
+        ? { ...item, replyTargetIsSelf: false }
+        : item;
+    this.pending.set(item.key, merged);
     this.emit('status', this.getStatus());
   }
 
@@ -813,6 +880,29 @@ export class AttentionScheduler extends EventEmitter {
     if (this.runtime.getStatus().state === 'busy') return false;
     const now = this.nowFn();
     if (this.backoffUntil > now) return false;
+
+    if (this.shouldAutoCompact(now)) {
+      const cfg = this.getConfig();
+      const before = this.runtime.getStatus().context?.tokens ?? 0;
+      this.lastAutoCompactAt = now;
+      this.flushing = true;
+      this.emit('status', this.getStatus());
+      try {
+        await this.runtime.compact!(cfg.grok.compactPrompt);
+        console.log(`[attention] 主会话上下文达 ${before} >= ${cfg.grok.autoCompactTokens}，已完成中文接续压缩并切换新会话。`);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[attention] 自动接续压缩失败（已保留原会话，3 分钟后再检查）：${msg.slice(0, 200)}`);
+        return false;
+      } finally {
+        this.flushing = false;
+        this.emit('status', this.getStatus());
+        if (this.pending.size > 0 && !this.sleeping && this.runtime.getStatus().state !== 'busy') {
+          this.scheduleFlush(200);
+        }
+      }
+    }
 
     const devIdx = this.pendingDevReports.findIndex((j) => !this.sleeping || j.notifyTargetKey === 'webui');
     if (devIdx >= 0) {

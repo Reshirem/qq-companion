@@ -746,8 +746,128 @@ test('AttentionScheduler tracks owner authorization per turn and routes dev-done
     assert.equal(runtime.prompts[3].trigger, 'dev-done');
     assert.ok(runtime.prompts[3].text.includes('group:60001'));
     assert.deepEqual(notifiedIds, [10, 12, 11]);
+
+    // Idle rollover compact fires when real context.tokens reaches grok.autoCompactTokens (with cooldown)
+    cfg.grok.autoCompactTokens = 80_000;
+    let fakeTokens = 85_000;
+    const compactCalls: string[] = [];
+    runtime.getStatus = () => ({ state: 'ready', roleName: '小热狗', context: { tokens: fakeTokens } });
+    (runtime as unknown as { compact: (g: string) => Promise<void> }).compact = async (g) => {
+      compactCalls.push(g);
+      fakeTokens = 3_000;
+    };
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(compactCalls.length, 1);
+    assert.ok(compactCalls[0].includes('近期接续摘要'));
+    // Inside cooldown -> does not re-trigger compaction (flushes the queued ready thought instead)
+    fakeTokens = 95_000;
+    await sched.flushProactive();
+    assert.equal(compactCalls.length, 1);
   } finally {
     sched.stop();
     lifeStore.close();
+  }
+});
+
+test('Group quote-reply P1 tracks real round-trip exchangeStreak, allows silent exit, and preserves standalone @', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.scheduler.hotWindowMs = 60_000;
+  cfg.qq.ownerQQ = '99999';
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ getConfig: () => cfg });
+  let now = 1_000_000;
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    p1MergeMs: 5_000,
+    now: () => now,
+  });
+
+  try {
+    sched.start();
+    channel.lastReply.set('group:60001', now - 5_000);
+
+    // Round 1 quote-reply: uses quote-reply silent-exit footer, no streak note yet
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 1, messageId: 'r1' }));
+    // Burst second quote-reply before assistant speaks again must NOT increment streak
+    now += 1_000;
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 2, messageId: 'r2' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[0].text.includes('直接不调发送工具、留一句内心独白收住即可'));
+    assert.ok(!runtime.prompts[0].text.includes('连续引用来回'));
+
+    // Assistant replies, then peer sends quote-reply that also carries native @ (classified as atMention)
+    now += 5_000;
+    channel.lastReply.set('group:60001', now);
+    now += 5_000;
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'atMention', replyTargetIsSelf: true, seq: 3, messageId: 'r3' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[1].text.includes('连续引用来回 2 轮'));
+    assert.ok(runtime.prompts[1].text.includes('直接不调发送工具、留一句内心独白收住即可'));
+
+    // Owner quote-replies never emit streak note
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '99999', isOwner: true, directWakeReason: 'reply', replyTargetIsSelf: true, seq: 4, messageId: 'r4' }));
+    assert.equal(await sched.flush(), true);
+    now += 2_000;
+    channel.lastReply.set('group:60001', now);
+    now += 2_000;
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '99999', isOwner: true, directWakeReason: 'reply', replyTargetIsSelf: true, seq: 5, messageId: 'r5' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(!runtime.prompts[3].text.includes('连续引用来回'));
+
+    // Pending standalone @ merged with a later quote-reply keeps the direct-wake footer
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '30003', directWakeReason: 'atMention', replyTargetIsSelf: false, seq: 6, messageId: 'r6' }));
+    now += 500;
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 7, messageId: 'r7' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(runtime.prompts[4].text.includes('有人直接找你'));
+    assert.ok(runtime.prompts[4].text.includes('连续引用来回 3 轮'));
+
+    // After hotWindowMs elapses, streak resets back to 1
+    now += cfg.scheduler.hotWindowMs + 1_000;
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 8, messageId: 'r8' }));
+    assert.equal(await sched.flush(), true);
+    assert.ok(!runtime.prompts[5].text.includes('连续引用来回'));
+  } finally {
+    sched.stop();
+  }
+});
+
+test('AttentionScheduler drops deferred stale cold passive check once group enters hot window', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.qq.reminders.groupActivity = true;
+  cfg.scheduler.coldAggregateMs = 10;
+  cfg.scheduler.hotWindowMs = 60_000;
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ getConfig: () => cfg });
+  let now = 2_000_000;
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    now: () => now,
+  });
+
+  try {
+    sched.start();
+    runtime.state = 'busy';
+    channel.emit('incoming', makeEvent({ key: 'group:60002', userId: '20002', directWakeReason: null, seq: 1, messageId: 'c1' }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Assistant replied while busy, moving the group into the hot window before deferred cold check drains
+    now += 2_000;
+    channel.lastReply.set('group:60002', now);
+    runtime.state = 'ready';
+    runtime.emit('turn_end', { stopReason: 'end_turn' });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(runtime.prompts.length, 0);
+  } finally {
+    sched.stop();
   }
 });

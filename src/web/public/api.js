@@ -80,6 +80,8 @@ export const TRIGGER_LABELS = {
   'qq-p3': 'QQ P3 冷群',
   'decision-gate': '守门员判定',
   'solo-life': '独处探索',
+  'memory-consolidate': '记忆整理',
+  'prompt-optimize': '提示词优化',
   'self-intent': '自预约提醒',
   'self-thought': '念头交接',
   'dev-done': '开发完成回报',
@@ -101,22 +103,3 @@ export const REVIEW_TAGS = [
   { id: 'typo', label: '错字', tone: 'warn' },
   { id: 'drift', label: '漂移/口癖', tone: 'warn' },
 ];
-
-const PROFILE_SOURCE_LABELS = {
-  role: '角色卡',
-  core: '核心提示词',
-  config: '提炼模型/模板',
-};
-
-export function formatRoleProfileNotice(rp) {
-  if (!rp || !rp.enabled) return '';
-  if (rp.state === 'pending') {
-    return `角色「${rp.roleName || '未命名'}」尚未提炼决策唤醒画像，当前不会自动消耗额度；确认编辑完成后请手动提炼。`;
-  }
-  if (rp.state === 'stale') {
-    const names = (rp.changedSources || []).map((k) => PROFILE_SOURCE_LABELS[k] || k);
-    const what = names.length ? names.join('与') : '角色卡或提示词';
-    return `${what}已改动，角色「${rp.roleName || '未命名'}」的决策唤醒画像暂沿用旧缓存；全部改完后请手动重新提炼。`;
-  }
-  return '';
-}

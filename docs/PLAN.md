@@ -47,7 +47,7 @@ flowchart LR
   MCP --> QQ
   MCP --> Media["媒体规范化 / ffmpeg / 商城表情"]
   MCP --> People["人物档案 (qq-people.json)"]
-  MCP --> Mem["A_Memorix 本地长期记忆"]
+  MCP --> Mem["本地 Markdown 活页纸记忆 + SQLite FTS5"]
   MCP --> WebSearch["Tavily / DeepSeek / Bing 检索"]
   Runtime --> DB["SQLite (eval_turns)"]
   Gate --> DB
@@ -60,7 +60,7 @@ flowchart LR
 | 原项目能力 | 旧复杂度 | 当前状态 | 说明 / 后续触发条件（看留底决定） |
 | --- | --- | --- | --- |
 | **34 KB 提示词微操补丁**（拆泡/糊图/防说教/清红点等） | 13 模块 / 34 KB | **持续不引入** | `prompts/core.md` 已通过 `grok-4.6` 真机消融精简至 **`1.6 KB`**；同类坏习惯在留底复现 ≥ 3 次才加 1 句正向原则 |
-| **`decision-service` 外围子模块**（记忆粗筛/表情预筛等） | 原 2,805 行中约 75% | **精简落地** | 保留群聊成本守门员（`decision-gate.ts`）与**手动提炼**角色唤醒画像（监控角色卡与 `core.md` SHA-256 变更提醒，不自动调 LLM）；其余粗筛暂不引入 |
+| **`decision-service` 外围子模块**（记忆粗筛/表情预筛等） | 原 2,805 行中约 75% | **精简落地** | 保留群聊成本守门员（`decision-gate.ts`），移除手动画像提炼链路，按 `useBaseRoleCard` 直读双文件角色卡中的 SFW 基础卡（`roles/<名>.md`，不含 `.ext.md`，上限 `3,000` 字）+ 可选 `roleWakeHint`；其余粗筛暂不引入 |
 | **`compaction-drift.mjs` 自动检测钩子** | 516 行 + DSH 插件 | **暂不做（观察中）** | 依赖 `~/.grok/config.toml` 原生自动压缩（如 `context_window=180000 / auto_compact_threshold_percent=83`、`compaction_mode="segments" / compaction_detail="minimal"`）与 `/compact <生活回忆指引>`；`grok-acp.ts` 通过进程级 `GROK_CONFIG` overlay 关闭 `image_gen`、`video_gen`、`backend_tools`、`web_fetch`、`feedback`、`send_feedback_tool`、`ask_user_question`、`turn_summary`、`session_recap`、`title_refresh`、`codebase_indexing`。若压后上下文常高于 55k 或口癖漂移 >70% 再校准 |
 | **热群被动连发退避（`passiveFollowupStreak`）** | 嵌入调度 | **暂不做（观察中）** | 留底显示与其他 bot 陷入 >4 轮无意义互捧再加简单退避 |
 | **冷群 P3 聚合** | 复杂队列状态机 | **已精简落地** | `attention.ts` 已支持 P1 直通 / P2 热群防抖 / P3 冷群聚合冷却、睡眠作息、失败指数退避与超时未读复核 |
@@ -89,12 +89,12 @@ flowchart LR
 - `src/qq/`（`card.ts`、`forward.ts`、`media-refs.ts`、`media-service.ts`、`native-media.ts`、`market-stickers.ts`）；
 - 决策门卫同步支持拉取未读图片/表情做多模态判断。
 
-### Phase 3（已完成）：长期记忆（`A_Memorix`）+ 人物档案 + 独立联网搜索
-- `src/memory/`（`a-memorix.ts` 网关、`service.ts` 本地托管、`mcp-server.ts` 5 个工具）+ `scripts/a-memorix.ts`；
+### Phase 3（已完成）：本地活页纸长期记忆 + 人物档案 + 独立联网搜索
+- `src/memory/`（`store.ts`：以 `state/memory/` 纯 Markdown 为真源、SQLite FTS5 `trigram` + `LIKE` 回退派生索引、`mcp-server.ts` 4 个无 UUID 工具；已替代原外部 `A_Memorix` 双进程，聊天原文直接只读复用 `nt_msg.db`）；
 - `src/qq/people.ts` 人物档案（名片观察、别名识别、人工锁定、合并）；
 - `src/web-search/`（Tavily / DeepSeek / Bing 检索与安全 `web_fetch`，2 个 MCP 工具）；
-- WebUI 扩展为 8 个独立面板：**对话**、**评估留底**、**QQ 通道**、**供应商与决策**、**商城表情**、**人物档案**、**长期记忆**、**运行与角色**。
+- WebUI 提供独立面板：**对话**、**评估留底**、**QQ 通道**、**供应商与决策**、**商城表情**、**人物档案**、**长期记忆**（活页纸检索与在线编辑）、**运行与角色**（双文件字节拆分预览）。
 
-### Phase 4（进行中）：自主生活闭环与按需演进
-- **已落地（活人闭环 + `agy` 开发协作）**：`src/life/`（SQLite `self_intents` / `self_thoughts` / `self_state` / `proactive_log`、独立一次性后台独处 ACP 运行器 `SoloLifeRunner`、7 工具 `life` MCP，独处不挂 `qq` MCP，仅挂 `web` / `memory` / `life` 与共享工作区）、`src/dev/`（SQLite `agy_jobs`、`AgyDevRunner` 异步 `agy -p --output-format stream-json` + `--conversation` 续跑、`agy usage --json` 双组双窗口软提醒阈值、`agy models` 动态下拉、5 工具 `dev` MCP **仅在号主/独处权限的后台 `solo` 轮次挂载**，前台不挂开发工具）、P1/P2/P3 三档唤醒词 + 门卫理由透传 + 本地时间/状态头（6h TTL + 单次去重）、WebUI 独立「**自主生活**」面板（含「独处与日程 / 开发协作」子切页，维持 9 个侧边栏面板）。
-- **后续预留扩展位**：基于 `eval_turns` 持续观察（遵守 3 次复现门槛）；按需接入 `runtime.cjs` 已有 `friend` / `group_invite` 扩圈审批队列、记忆每日整理或黑话学习。
+### Phase 4（进行中）：后台任务闭环与按需演进
+- **已落地（后台任务 + 固定定时维护 + `agy` 开发协作）**：`src/life/`（SQLite `self_intents` / `self_thoughts` / `self_state` / `proactive_log` / `life_routine_state` / `memory_scope_cursors` / `prompt_proposals`、独立一次性后台 ACP 运行器 `SoloLifeRunner`、7 工具 `life` MCP，独处不挂 `qq` 且仅加载基础角色卡）、两个独立于随机独处开关的每日固定无工具任务（`memory_consolidate.ts` 夜间只读增量爬楼整理活页纸、`prompt-optimizer.ts` 基于留底与反白熊守卫的自动局部修订与一键回滚，各自支持独立渠道/模型选择，覆写前落盘备份且不暴露于 WebUI）、`src/dev/`（SQLite `agy_jobs`、`AgyDevRunner`、5 工具 `dev` MCP **仅在号主/独处权限的后台 `solo` 轮次挂载**）、WebUI 侧栏更名为「**后台任务**」（含「定时与独处 / 开发协作 (agy)」子切页）。
+- **后续预留扩展位**：基于精简后的 5 行 `prompts/core.md` 与 `eval_turns` 持续观察（遵守 3 次复现门槛）；按需接入 `runtime.cjs` 已有 `friend` / `group_invite` 扩圈审批队列或黑话学习。

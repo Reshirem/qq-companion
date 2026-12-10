@@ -1,9 +1,14 @@
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, formatRoleProfileNotice } from '../api.js';
+import { apiFetch } from '../api.js';
 
 const html = htm.bind(h);
+
+function fmtKb(bytes) {
+  const n = Number(bytes) || 0;
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+}
 
 export function RuntimePanel({ statusData, onRefresh, onError }) {
   const [promptPreview, setPromptPreview] = useState(null);
@@ -11,10 +16,15 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
   const [busy, setBusy] = useState(false);
 
   const rt = statusData?.runtime;
-  const rp = statusData?.decisionRoleProfile;
-  const rpNotice = formatRoleProfileNotice(rp);
   const roles = statusData?.roles || [];
-  const meta = statusData?.promptMeta || { coreBytes: 0, roleBytes: 0, coreOverBudget: false };
+  const meta = statusData?.promptMeta || {
+    coreBytes: 0,
+    roleBytes: 0,
+    baseRoleBytes: 0,
+    extendedRoleBytes: 0,
+    hasExtendedRole: false,
+    coreOverBudget: false,
+  };
   const budgetPct = Math.min(100, Math.round((meta.coreBytes / 5120) * 100));
 
   async function loadPrompt() {
@@ -48,19 +58,6 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
     try {
       await apiFetch('/api/runtime/session/reset', { method: 'POST' });
       await onRefresh();
-    } catch (err) {
-      onError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function distillRoleProfile() {
-    setBusy(true);
-    try {
-      const res = await apiFetch('/api/scheduler/gate/distill', { method: 'POST', body: {} });
-      await onRefresh();
-      if (!res?.ok && res?.message) onError(`唤醒画像提炼失败：${res.message}`);
     } catch (err) {
       onError(err.message);
     } finally {
@@ -105,13 +102,15 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
             </span>
           </div>
           <div class="bar"><span class=${meta.coreOverBudget ? 'over' : ''} style="width:${budgetPct}%"></span></div>
-          <div class="msg-meta">当前角色卡：${rt?.roleName || '无'}（${meta.roleBytes} B）</div>
-          ${rpNotice ? html`
-            <div class="warn-banner" style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-              <span>${rpNotice}</span>
-              <button class="btn sm primary" disabled=${busy} onClick=${distillRoleProfile}>手动提炼画像</button>
-            </div>
-          ` : null}
+          <div class="msg-meta">
+            当前角色卡：${rt?.roleName || '无'}
+            ${rt?.roleName
+              ? `（基础 ${fmtKb(meta.baseRoleBytes)}${meta.hasExtendedRole ? ` + 扩展 ${fmtKb(meta.extendedRoleBytes)}` : ' · 扩展卡留空'}）`
+              : ''}
+          </div>
+          <div class="msg-meta" style="margin-top:4px;font-size:12px">
+            基础卡（<span class="mono">.md</span>）用于前台、后台任务与决策守门员；可选扩展卡（<span class="mono">.ext.md</span>）仅前台主会话加载。
+          </div>
         </div>
 
         <div class="card" style="grid-column: 1 / -1">
@@ -142,7 +141,11 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
                 onClick=${() => switchRole(r.name)}
               >
                 <span>${r.name}</span>
-                <span class="pill mono">${(r.bytes / 1024).toFixed(1)} KB</span>
+                <span class="pill mono">
+                  ${r.hasExtended
+                    ? `基础 ${fmtKb(r.baseBytes)} + 扩展 ${fmtKb(r.extendedBytes)}`
+                    : `基础 ${fmtKb(r.baseBytes ?? r.bytes)}`}
+                </span>
               </button>
             `)}
           </div>

@@ -6,13 +6,16 @@ import path from 'node:path';
 import test from 'node:test';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import {
+  buildCarryoverPrompt,
   buildGrokAgentArgs,
   buildGrokChildEnv,
   DISALLOWED_BUILTIN_TOOLS,
   extractAcpUsage,
+  formatAcpRpcError,
   GrokAcpRuntime,
   parseAcpSessionUpdate,
   parseXaiContextUpdate,
+  stripCompactionWrapper,
   syncSessionSummaryModel,
 } from '../src/runtime/grok-acp.ts';
 import { ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
@@ -220,6 +223,7 @@ test('buildGrokChildEnv disables subscription-bound tools, injects models.defaul
   }
   const overlay = JSON.parse(String(env.GROK_CONFIG)) as {
     features: Record<string, unknown>;
+    compaction?: { pruning?: { enabled?: boolean } };
     models?: Record<string, unknown>;
   };
   assert.equal(overlay.features.image_gen, false);
@@ -230,7 +234,19 @@ test('buildGrokChildEnv disables subscription-bound tools, injects models.defaul
   assert.equal(overlay.features.send_feedback_tool, false);
   assert.equal(overlay.features.ask_user_question, false);
   assert.equal(overlay.features.codebase_indexing, false);
+  assert.equal(overlay.compaction?.pruning?.enabled, false);
   assert.equal(overlay.models?.default, 'grok-4.7-relay');
+  assert.equal(stripCompactionWrapper('<compacted-summary>\n## 近期聊天脉络\n- 测试\n</compacted-summary>'), '## 近期聊天脉络\n- 测试');
+  const carried = buildCarryoverPrompt('<summary>旧摘要要点</summary>', '新唤醒');
+  assert.ok(carried.includes('近期接续摘要') && carried.includes('旧摘要要点') && carried.endsWith('新唤醒'));
+  assert.equal(
+    formatAcpRpcError({ code: -32603, message: 'Internal error', data: { message: 'missing field `sequence_number`' } }),
+    'Internal error: missing field `sequence_number`',
+  );
+  assert.equal(
+    formatAcpRpcError({ code: -32603, message: 'Internal error' }, 'serialization error'),
+    'Internal error: serialization error',
+  );
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-grok-home-'));
   try {

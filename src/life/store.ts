@@ -1,11 +1,56 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { CompanionConfig } from '../config.ts';
+import type { CompanionConfig, LifeRoutineId } from '../config.ts';
 
 export type IntentKind = 'reminder' | 'followup' | 'activity' | 'solo';
 export type IntentStatus = 'pending' | 'triggered' | 'done' | 'canceled' | 'expired';
 export type LifeActor = 'foreground' | 'solo' | 'webui' | 'system';
+
+export type RoutineRunStatus = '' | 'ok' | 'skipped' | 'error' | 'canceled';
+
+export interface LifeRoutineStateRow {
+  id: LifeRoutineId;
+  lastAutoDate: string;
+  lastRunAt: number;
+  lastDurationMs: number;
+  lastStatus: RoutineRunStatus;
+  lastSummary: string;
+  lastError: string;
+  cursorId: number;
+}
+
+export interface MemoryScopeCursorRow {
+  sourceKey: string;
+  lastUnixSec: number;
+  lastNativeId: string;
+  updatedAt: number;
+}
+
+export type PromptChangeTarget = 'core' | 'role_base' | 'role_ext' | 'gate_hint' | 'code_note';
+export type PromptChangeOp = 'add' | 'refine' | 'merge' | 'remove';
+export type PromptChangeSourceKind = 'recurring_pattern' | 'owner_review';
+export type PromptChangeStatus = 'applied' | 'rolled_back' | 'note';
+
+export interface PromptChangeRow {
+  id: number;
+  roleName: string;
+  target: PromptChangeTarget;
+  op: PromptChangeOp;
+  sourceKind: PromptChangeSourceKind;
+  evidenceIds: number[];
+  title: string;
+  rationale: string;
+  antiPatternCheck: string;
+  findText: string;
+  replaceText: string;
+  beforeContent: string;
+  afterContent: string;
+  backupPath: string;
+  status: PromptChangeStatus;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export type ThoughtKind = 'share' | 'activity' | 'checkin';
 export type ThoughtStatus = 'ready' | 'handed_off' | 'sent' | 'dismissed' | 'expired';
@@ -221,6 +266,45 @@ export class LifeStore {
         daily_date TEXT NOT NULL DEFAULT '',
         daily_count INTEGER NOT NULL DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS life_routine_state (
+        id TEXT PRIMARY KEY,
+        last_auto_date TEXT NOT NULL DEFAULT '',
+        last_run_at INTEGER NOT NULL DEFAULT 0,
+        last_duration_ms INTEGER NOT NULL DEFAULT 0,
+        last_status TEXT NOT NULL DEFAULT '',
+        last_summary TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        cursor_id INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_scope_cursors (
+        source_key TEXT PRIMARY KEY,
+        last_unix_sec INTEGER NOT NULL,
+        last_native_id TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS prompt_proposals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role_name TEXT NOT NULL DEFAULT '',
+        target TEXT NOT NULL,
+        op TEXT NOT NULL,
+        source_kind TEXT NOT NULL DEFAULT 'recurring_pattern',
+        evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        anti_pattern_check TEXT NOT NULL DEFAULT '',
+        find_text TEXT NOT NULL DEFAULT '',
+        replace_text TEXT NOT NULL DEFAULT '',
+        before_content TEXT NOT NULL DEFAULT '',
+        after_content TEXT NOT NULL DEFAULT '',
+        backup_path TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'applied',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_prompt_proposals_created ON prompt_proposals(id DESC);
     `);
     const intentCols = this.db.prepare('PRAGMA table_info(self_intents)').all() as Array<{ name?: string }>;
     if (!intentCols.some((c) => c.name === 'allow_agy')) {
@@ -378,6 +462,16 @@ export class LifeStore {
     const info = this.db
       .prepare('UPDATE self_intents SET status = ?, updated_at = ? WHERE id = ?')
       .run(status, now, id);
+    if (Number(info.changes) === 0) return null;
+    return this.getIntent(id);
+  }
+
+  requeueIntent(id: number, dueAt: number): SelfIntentRow | null {
+    const now = this.nowFn();
+    const nextDue = Math.max(now, Math.round(dueAt));
+    const info = this.db
+      .prepare("UPDATE self_intents SET status = 'pending', due_at = ?, updated_at = ? WHERE id = ?")
+      .run(nextDue, now, id);
     if (Number(info.changes) === 0) return null;
     return this.getIntent(id);
   }
@@ -587,6 +681,235 @@ export class LifeStore {
       (this.db.prepare("SELECT COUNT(*) AS c FROM self_thoughts WHERE status = 'handed_off'").get() as Record<string, unknown>).c ?? 0,
     );
     return { pendingIntents, readyThoughts, handedOffThoughts };
+  }
+
+  getRoutineState(id: LifeRoutineId): LifeRoutineStateRow {
+    const row = this.db.prepare('SELECT * FROM life_routine_state WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        id,
+        lastAutoDate: '',
+        lastRunAt: 0,
+        lastDurationMs: 0,
+        lastStatus: '',
+        lastSummary: '',
+        lastError: '',
+        cursorId: 0,
+      };
+    }
+    return {
+      id,
+      lastAutoDate: String(row.last_auto_date ?? ''),
+      lastRunAt: Number(row.last_run_at ?? 0),
+      lastDurationMs: Number(row.last_duration_ms ?? 0),
+      lastStatus: String(row.last_status ?? '') as RoutineRunStatus,
+      lastSummary: String(row.last_summary ?? ''),
+      lastError: String(row.last_error ?? ''),
+      cursorId: Number(row.cursor_id ?? 0),
+    };
+  }
+
+  saveRoutineRun(
+    id: LifeRoutineId,
+    patch: Partial<Omit<LifeRoutineStateRow, 'id'>>,
+  ): LifeRoutineStateRow {
+    const prev = this.getRoutineState(id);
+    const next: LifeRoutineStateRow = {
+      id,
+      lastAutoDate: patch.lastAutoDate !== undefined ? String(patch.lastAutoDate) : prev.lastAutoDate,
+      lastRunAt: patch.lastRunAt !== undefined ? Math.max(0, Math.round(patch.lastRunAt)) : prev.lastRunAt,
+      lastDurationMs: patch.lastDurationMs !== undefined ? Math.max(0, Math.round(patch.lastDurationMs)) : prev.lastDurationMs,
+      lastStatus: patch.lastStatus !== undefined ? patch.lastStatus : prev.lastStatus,
+      lastSummary: patch.lastSummary !== undefined ? String(patch.lastSummary).slice(0, 300) : prev.lastSummary,
+      lastError: patch.lastError !== undefined ? String(patch.lastError).slice(0, 400) : prev.lastError,
+      cursorId: patch.cursorId !== undefined ? Math.max(0, Math.floor(patch.cursorId)) : prev.cursorId,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO life_routine_state (id, last_auto_date, last_run_at, last_duration_ms, last_status, last_summary, last_error, cursor_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           last_auto_date = excluded.last_auto_date,
+           last_run_at = excluded.last_run_at,
+           last_duration_ms = excluded.last_duration_ms,
+           last_status = excluded.last_status,
+           last_summary = excluded.last_summary,
+           last_error = excluded.last_error,
+           cursor_id = excluded.cursor_id`,
+      )
+      .run(
+        next.id,
+        next.lastAutoDate,
+        next.lastRunAt,
+        next.lastDurationMs,
+        next.lastStatus,
+        next.lastSummary,
+        next.lastError,
+        next.cursorId,
+      );
+    return next;
+  }
+
+  markRoutineAutoDate(id: LifeRoutineId, dateKey: string): LifeRoutineStateRow {
+    return this.saveRoutineRun(id, { lastAutoDate: dateKey });
+  }
+
+  seedRoutineCursorIfZero(id: LifeRoutineId, cursorId: number, _nowMs = this.nowFn()): LifeRoutineStateRow {
+    const prev = this.getRoutineState(id);
+    if (prev.cursorId > 0 || cursorId <= 0) return prev;
+    return this.saveRoutineRun(id, { cursorId });
+  }
+
+  getMemoryScopeCursor(sourceKey: string): MemoryScopeCursorRow | null {
+    const key = String(sourceKey ?? '').trim().toLowerCase();
+    const row = this.db
+      .prepare('SELECT source_key, last_unix_sec, last_native_id, updated_at FROM memory_scope_cursors WHERE source_key = ?')
+      .get(key) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      sourceKey: String(row.source_key),
+      lastUnixSec: Number(row.last_unix_sec ?? 0),
+      lastNativeId: String(row.last_native_id ?? ''),
+      updatedAt: Number(row.updated_at ?? 0),
+    };
+  }
+
+  listMemoryScopeCursors(): MemoryScopeCursorRow[] {
+    const rows = this.db
+      .prepare('SELECT source_key, last_unix_sec, last_native_id, updated_at FROM memory_scope_cursors ORDER BY updated_at DESC, source_key ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      sourceKey: String(r.source_key),
+      lastUnixSec: Number(r.last_unix_sec ?? 0),
+      lastNativeId: String(r.last_native_id ?? ''),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  seedMemoryScopeCursorIfMissing(sourceKey: string, unixSec: number, nowMs = this.nowFn()): MemoryScopeCursorRow {
+    const key = normalizeTargetKey(sourceKey);
+    if (!key) throw new Error('无效的记忆水位 sourceKey');
+    const existing = this.getMemoryScopeCursor(key);
+    if (existing) return existing;
+    return this.saveMemoryScopeCursor(key, unixSec, '', nowMs);
+  }
+
+  saveMemoryScopeCursor(sourceKey: string, unixSec: number, nativeId: string, nowMs = this.nowFn()): MemoryScopeCursorRow {
+    const key = normalizeTargetKey(sourceKey);
+    if (!key) throw new Error('无效的记忆水位 sourceKey');
+    const sec = Math.max(0, Math.floor(unixSec));
+    const nid = String(nativeId ?? '').trim();
+    this.db
+      .prepare(
+        `INSERT INTO memory_scope_cursors (source_key, last_unix_sec, last_native_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(source_key) DO UPDATE SET
+           last_unix_sec = excluded.last_unix_sec,
+           last_native_id = excluded.last_native_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, sec, nid, Math.round(nowMs));
+    return { sourceKey: key, lastUnixSec: sec, lastNativeId: nid, updatedAt: Math.round(nowMs) };
+  }
+
+  private mapPromptChange(row: Record<string, unknown>): PromptChangeRow {
+    let evidenceIds: number[] = [];
+    try {
+      const parsed = JSON.parse(String(row.evidence_ids_json ?? '[]'));
+      if (Array.isArray(parsed)) evidenceIds = parsed.map(Number).filter(Number.isInteger);
+    } catch {}
+    return {
+      id: Number(row.id),
+      roleName: String(row.role_name ?? ''),
+      target: String(row.target ?? 'core') as PromptChangeTarget,
+      op: String(row.op ?? 'add') as PromptChangeOp,
+      sourceKind: String(row.source_kind ?? 'recurring_pattern') as PromptChangeSourceKind,
+      evidenceIds,
+      title: String(row.title ?? ''),
+      rationale: String(row.rationale ?? ''),
+      antiPatternCheck: String(row.anti_pattern_check ?? ''),
+      findText: String(row.find_text ?? ''),
+      replaceText: String(row.replace_text ?? ''),
+      beforeContent: String(row.before_content ?? ''),
+      afterContent: String(row.after_content ?? ''),
+      backupPath: String(row.backup_path ?? ''),
+      status: String(row.status ?? 'applied') as PromptChangeStatus,
+      createdAt: Number(row.created_at ?? 0),
+      updatedAt: Number(row.updated_at ?? 0),
+    };
+  }
+
+  recordPromptChange(input: Omit<PromptChangeRow, 'id' | 'createdAt' | 'updatedAt'>): PromptChangeRow {
+    const now = this.nowFn();
+    const res = this.db
+      .prepare(
+        `INSERT INTO prompt_proposals (
+           role_name, target, op, source_kind, evidence_ids_json,
+           title, rationale, anti_pattern_check,
+           find_text, replace_text, before_content, after_content,
+           backup_path, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.roleName,
+        input.target,
+        input.op,
+        input.sourceKind,
+        JSON.stringify(input.evidenceIds),
+        input.title,
+        input.rationale,
+        input.antiPatternCheck,
+        input.findText,
+        input.replaceText,
+        input.beforeContent,
+        input.afterContent,
+        input.backupPath,
+        input.status,
+        now,
+        now,
+      );
+    return this.getPromptChange(Number(res.lastInsertRowid))!;
+  }
+
+  getPromptChange(id: number): PromptChangeRow | null {
+    const row = this.db.prepare('SELECT * FROM prompt_proposals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapPromptChange(row) : null;
+  }
+
+  listPromptChanges(options: { status?: string; limit?: number } = {}): PromptChangeRow[] {
+    const limit = Math.min(100, Math.max(1, Math.round(Number(options.limit) || 30)));
+    const st = String(options.status ?? 'all').trim().toLowerCase();
+    const valid = st === 'applied' || st === 'rolled_back' || st === 'note';
+    const rows = (valid
+      ? this.db.prepare('SELECT * FROM prompt_proposals WHERE status = ? ORDER BY id DESC LIMIT ?').all(st, limit)
+      : this.db.prepare('SELECT * FROM prompt_proposals ORDER BY id DESC LIMIT ?').all(limit)) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPromptChange(r));
+  }
+
+  hasRolledBackPromptChange(
+    roleName: string,
+    target: PromptChangeTarget,
+    op: PromptChangeOp,
+    findText: string,
+    replaceText: string,
+  ): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT id FROM prompt_proposals
+         WHERE status = 'rolled_back' AND role_name = ? AND target = ? AND op = ? AND find_text = ? AND replace_text = ?
+         LIMIT 1`,
+      )
+      .get(roleName, target, op, findText, replaceText);
+    return Boolean(row);
+  }
+
+  markPromptChangeRolledBack(id: number): PromptChangeRow | null {
+    const now = this.nowFn();
+    const info = this.db
+      .prepare("UPDATE prompt_proposals SET status = 'rolled_back', updated_at = ? WHERE id = ? AND status = 'applied'")
+      .run(now, id);
+    if (Number(info.changes) === 0) return null;
+    return this.getPromptChange(id);
   }
 }
 
