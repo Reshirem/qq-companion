@@ -139,12 +139,10 @@ export function formatMetadataWakePrompt(
     const streakNote = (it.exchangeStreak ?? 0) >= 2
       ? `，近期已与该发送者连续引用来回 ${it.exchangeStreak} 轮`
       : '';
-    const cleanGate = it.gateReason ? sanitizeGateReason(it.gateReason) : '';
-    const gateNote = cleanGate ? `，观察提示：${cleanGate}` : '';
     const confirmNote = it.needsConfirm
       ? '，状态：上一轮处理因网络/超时中断且尚未发出回复，请结合最新上下文确认是否仍适合回应'
       : '';
-    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${streakNote}${gateNote}${confirmNote}）`;
+    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${streakNote}${confirmNote}）`;
   });
 
   const topPriority = items.reduce<WakePriority>(
@@ -159,8 +157,8 @@ export function formatMetadataWakePrompt(
         ? '有人引用了你的消息，请用 qq_get_conversation_history 查看上下文；若有新问题、新信息或值得接的话头就自然回应，若只是顺口附和、客套收尾或同义复读，直接不调发送工具、留一句内心独白收住即可。'
         : '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
       : topPriority === 2
-        ? '群里还在接着刚才的话题聊，用 qq_get_conversation_history 看一眼，顺手接茬或吐槽；话题确实聊完了再自然收住。'
-        : '余光瞥见群里在聊可能合你胃口的话题，用 qq_get_conversation_history 瞄一眼；有想搭话、接梗或吐槽的念头就自然插一句，实在无感再略过。';
+        ? '你刚才在这个群里说过话，所以这会儿还接着看一会儿，看看后来又聊到了哪里。这条提醒里没有聊天正文，用 qq_get_conversation_history 把后面的消息看一看。看完在控制台留一句独白，说说你刚看到的就行。'
+        : '余光瞥见群里可能有感兴趣的内容，用 qq_get_conversation_history 瞄一眼，无感就略过。';
 
   const header = formatClockHeader(opts);
   return [

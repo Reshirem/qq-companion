@@ -509,9 +509,12 @@ test('formatMetadataWakePrompt differentiates P1/P2/P3 tiers, filters machine ga
   assert.ok(p1.includes('有人直接找你'));
   assert.ok(!p1.includes('觉得无需插嘴可直接安静收尾'));
   assert.ok(!p1Expired.includes('昨晚半夜状态'));
-  assert.ok(p2.includes('观察提示：延续刚才游戏话题'));
-  assert.ok(p2.includes('接着刚才的话题'));
-  assert.ok(p3.includes('观察提示：聊到AI工具兴趣点'));
+  assert.ok(p2.includes('接着看一会儿'));
+  assert.ok(p2.includes('留一句独白'));
+  assert.ok(!p2.includes('延续刚才游戏话题'));
+  assert.ok(!p2.includes('观察提示'));
+  assert.ok(p3.includes('可能有感兴趣的内容'));
+  assert.ok(!p3.includes('聊到AI工具兴趣点'));
   assert.ok(p3.includes('余光瞥见'));
   assert.ok(!p3MachineTag.includes('systemone:ignore'));
   assert.ok(!p3MachineTag.includes('观察提示'));
