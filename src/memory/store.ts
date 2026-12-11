@@ -173,9 +173,91 @@ interface MarkdownSection {
   body: string;
 }
 
-function splitLevel2Sections(raw: string): { preamble: string; sections: MarkdownSection[] } {
+export interface PersonFrontmatterMeta {
+  name: string;
+  aliases: string[];
+  relation: string;
+  userIds: string[];
+}
+
+export interface CompactMemoryPerson {
+  [key: string]: unknown;
+  target: string;
+  name?: string;
+  aliases?: string[];
+  relation?: string;
+  linkedUserIds?: string[];
+  hasNote?: boolean;
+  mentionedByAlias?: boolean;
+}
+
+const GENERIC_ALIAS_STOPWORDS = new Set([
+  '大佬', '群友', '哥们', '兄弟', '姐妹', '朋友', '同学', '老板', '管理', '管理员', '群主',
+  '新人', '萌新', '网友', '大家', '各位', '别人', '对方', '路人', '某人', '老哥', '老铁',
+]);
+
+function foldAlias(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+}
+
+function parseInlineList(raw: string): string[] {
+  const trimmed = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  if (!trimmed) return [];
+  return trimmed
+    .split(/[,，、;；]+/)
+    .map((s) => s.trim().replace(/^['"]|['"]$/g, '').trim())
+    .filter(Boolean);
+}
+
+/** Parse optional YAML-lite `---` frontmatter (`name`, `aliases`, `relation`, `userIds`) on `people/<uid>.md`. */
+export function parsePersonFrontmatter(raw: string): {
+  meta: PersonFrontmatterMeta;
+  frontmatterBlock: string;
+  body: string;
+} {
   const normalized = String(raw ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-  const lines = normalized.split('\n');
+  const empty: PersonFrontmatterMeta = { name: '', aliases: [], relation: '', userIds: [] };
+  const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  if (!match) return { meta: empty, frontmatterBlock: '', body: normalized };
+
+  const meta: PersonFrontmatterMeta = { name: '', aliases: [], relation: '', userIds: [] };
+  const seenAliases = new Set<string>();
+  for (const line of match[1].split('\n')) {
+    const kv = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line.trim());
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = kv[2].trim().replace(/^['"]|['"]$/g, '').trim();
+    if (!val) continue;
+    if (key === 'name') {
+      meta.name = [...val.replace(/\s+/g, ' ')].slice(0, 40).join('');
+    } else if (key === 'relation') {
+      meta.relation = [...val.replace(/\s+/g, ' ')].slice(0, 120).join('');
+    } else if (key === 'aliases' || key === 'alias') {
+      for (const item of parseInlineList(kv[2])) {
+        const clean = [...item.replace(/\s+/g, ' ')].slice(0, 40).join('');
+        const folded = foldAlias(clean);
+        if (!clean || !folded || seenAliases.has(folded)) continue;
+        seenAliases.add(folded);
+        meta.aliases.push(clean);
+        if (meta.aliases.length >= 20) break;
+      }
+    } else if (key === 'userids' || key === 'uids') {
+      for (const item of parseInlineList(kv[2])) {
+        if (USER_ID_RE.test(item) && !meta.userIds.includes(item)) {
+          meta.userIds.push(item);
+          if (meta.userIds.length >= 10) break;
+        }
+      }
+    }
+  }
+  const frontmatterBlock = `---\n${match[1]}\n---`;
+  const body = normalized.slice(match[0].length);
+  return { meta, frontmatterBlock, body };
+}
+
+function splitLevel2Sections(raw: string): { preamble: string; sections: MarkdownSection[] } {
+  const { frontmatterBlock, body } = parsePersonFrontmatter(raw);
+  const lines = body.split('\n');
   const preambleLines: string[] = [];
   const sections: MarkdownSection[] = [];
   let current: { heading: string; lines: string[] } | null = null;
@@ -191,7 +273,9 @@ function splitLevel2Sections(raw: string): { preamble: string; sections: Markdow
     }
   }
   if (current) sections.push({ heading: current.heading, body: current.lines.join('\n').trim() });
-  return { preamble: preambleLines.join('\n').trim(), sections };
+  const bodyPreamble = preambleLines.join('\n').trim();
+  const preamble = [frontmatterBlock, bodyPreamble].filter(Boolean).join('\n');
+  return { preamble, sections };
 }
 
 function sectionMatchesScope(heading: string, scopeKey: string): boolean {
@@ -500,6 +584,81 @@ export class MemoryStore {
     } catch {
       return { exists: false, bytes: 0, relPath: info.relPath };
     }
+  }
+
+  /**
+   * Build a compact, scope-safe acquaintance lookup dictionary for speakers and alias mentions in `qq_get_conversation_history`.
+   * Reads strictly from saved `state/memory/people/<userId>.md` files (never stores strangers or dumps raw note bodies).
+   */
+  resolvePeopleForMessages(params: {
+    scopeKey: string;
+    messages: ReadonlyArray<{ userId?: string; text?: string; isSelf?: boolean }>;
+    selfUserId?: string;
+  }): Record<string, CompactMemoryPerson> {
+    if (!this.getConfig().memory.enabled) return {};
+    const scope = String(params.scopeKey ?? '').trim().toLowerCase();
+    if (!SCOPE_KEY_RE.test(scope)) return {};
+    const selfId = String(params.selfUserId ?? '').trim();
+
+    const speakerIds = new Set<string>();
+    const combinedTexts: string[] = [];
+    for (const m of params.messages) {
+      const uid = String(m.userId ?? '').trim();
+      if (uid && !m.isSelf && uid !== selfId) speakerIds.add(uid);
+      if (typeof m.text === 'string' && m.text.trim()) combinedTexts.push(foldAlias(m.text));
+    }
+    if (!speakerIds.size && !combinedTexts.length) return {};
+    const haystack = combinedTexts.join('\n');
+
+    this.syncIndex();
+    const rows = this.db
+      .prepare("SELECT rel_path, content FROM memory_docs WHERE kind = 'person' ORDER BY rel_path ASC")
+      .all() as Array<Record<string, unknown>>;
+    const out: Record<string, CompactMemoryPerson> = {};
+    for (const r of rows) {
+      const rel = String(r.rel_path);
+      const pm = REL_PERSON_RE.exec(rel);
+      if (!pm) continue;
+      const primaryUid = pm[1];
+      const raw = String(r.content ?? '');
+      const { meta } = parsePersonFrontmatter(raw);
+      const allIds = [primaryUid, ...meta.userIds.filter((id) => id !== primaryUid)];
+      const matchedSpeakerIds = allIds.filter((id) => speakerIds.has(id));
+      const parts = extractPersonScopeParts(raw, scope);
+      const hasNote = Boolean(parts.basicImpression || parts.scopeNote);
+      const hasHeader = Boolean(meta.name || meta.aliases.length || meta.relation);
+
+      let mentionedByAlias = false;
+      if (!matchedSpeakerIds.length && hasNote && haystack) {
+        const terms = [meta.name, ...meta.aliases].filter(Boolean);
+        for (const term of terms) {
+          const folded = foldAlias(term);
+          if ([...folded].length < 2 || GENERIC_ALIAS_STOPWORDS.has(folded)) continue;
+          if (haystack.includes(folded)) {
+            mentionedByAlias = true;
+            break;
+          }
+        }
+      }
+
+      if (!matchedSpeakerIds.length && !mentionedByAlias) continue;
+      if (!hasNote && !hasHeader) continue;
+
+      const emitKeys = matchedSpeakerIds.length ? matchedSpeakerIds : [primaryUid];
+      for (const uid of emitKeys) {
+        const linked = allIds.filter((id) => id !== uid);
+        out[uid] = {
+          target: `person:${primaryUid}`,
+          ...(meta.name ? { name: meta.name } : {}),
+          ...(meta.aliases.length ? { aliases: meta.aliases } : {}),
+          ...(meta.relation ? { relation: meta.relation } : {}),
+          ...(linked.length ? { linkedUserIds: linked } : {}),
+          ...(hasNote ? { hasNote: true } : {}),
+          ...(mentionedByAlias ? { mentionedByAlias: true } : {}),
+        };
+      }
+    }
+    return out;
   }
 
   listIndex(options: { scope?: string; bypassEnabled?: boolean } = {}): MemoryDocMeta[] {

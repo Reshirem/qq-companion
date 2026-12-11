@@ -55,6 +55,7 @@
 
 - **Grok ACP 运行时（`src/runtime/grok-acp.ts`、`src/runtime/plugin-bundle.ts`）**
   - 热切换模型**不要**直接调 `session/set_model`（Grok CLI 1.0.100 会重建并丢弃 `systemPromptOverride`）；必须写 `GROK_CONFIG.models.default` 并通过 `syncSessionSummaryModel` 同步 `~/.grok/sessions/.../summary.json` 后冷恢复同一 `sessionId`；仅 `reasoning_effort` 走 `session/set_config_option`。
+  - 主会话动态接入 `llmProviders`（如 `opencode-go`）：Grok CLI 1.0.106 仅从用户级 `~/.grok/config.toml` 加载 `[model.*]`，不支持通过 `GROK_CONFIG` 注入；`syncManagedGrokModelConfig()` 以围栏注释原子写入/移除 `[model."<providerId>--<modelId>"]`（统一 `api_backend = "chat_completions"` 规避 Go 端 `/v1/responses` 缺 `cached_tokens` 报错，OpenCode 预设原生写 `extra_headers."x-opencode-session"` 免本地代理）；切换失败时通过 `restoreManagedGrokConfig()` 回滚并尝试恢复旧模型。
   - `compact()` 不走 ACP 的 `/compact <arg>`（CLI 会忽略参数并强制英文编程模板），而是让热会话无工具输出中文「近期接续摘要」，写入 `pendingCarryover` 后重开新会话。
   - 进程级 `GROK_CONFIG` overlay 关闭了依赖官方订阅的内置工具及 `compaction.pruning`（防 CLI 默认硬清空早先的 `qq_get_conversation_history` 工具结果）。
   - `readOnlyGuard: true` 实际挂载的是「限写 `state/grok-workspace/` + 禁终端与内置 `scheduler_*`」的 `PreToolUse` hook，并非严格只读；关闭时会删除整个 `hooks/` 目录。
@@ -78,7 +79,7 @@
   - `POST /api/dev/jobs` 命中软配额提醒时**刻意返回 HTTP `200`**（`started: false, belowThreshold: true`）以向 MCP 返回结构化 JSON，不要改成 4xx。
 - **存储与控制台接口（`src/web/server.ts`、`src/memory/`）**
   - `GET /api/status` 仅脱敏 `providers` / `webSearch`，其余配置段原样下发（`memory` 仅保留 `{ enabled }`），新增明文凭据时必须同步过滤。
-  - `EvalStore`、`LifeStore`、`DevJobStore` 与 `MemoryStore`（派生 `memory_docs` + FTS5 `trigram` 索引，1～2 字回退转义 `LIKE`）共享 `state/companion.sqlite`（WAL；注意 `EvalStore` 与 `ntqq-reminders` 未设 `busy_timeout`）。长期记忆真源为 `state/memory/` 纯 Markdown（`self.md`、`scopes/{group,private}-<id>.md`、`people/<userId>.md`、`diary/YYYY-MM.md`），MCP 提供 4 个无 UUID 工具（`memory_index` / `memory_read` / `memory_search` / `memory_note`），按来源作用域严格隔离；`QQChannel.getHistory()` 在 30 分钟 TTL 内附带纯元数据 `memoryHint`（`context_reset` 清空）。
+  - `EvalStore`、`LifeStore`、`DevJobStore` 与 `MemoryStore`（派生 `memory_docs` + FTS5 `trigram` 索引，1～2 字回退转义 `LIKE`）共享 `state/companion.sqlite`（WAL；注意 `EvalStore` 与 `ntqq-reminders` 未设 `busy_timeout`）。长期记忆真源为 `state/memory/` 纯 Markdown（`self.md`、`scopes/{group,private}-<id>.md`、`people/<userId>.md`〔支持可选 `---` frontmatter：`name` / `aliases` / `relation` / `userIds`〕、`diary/YYYY-MM.md`），MCP 提供 4 个无 UUID 工具（`memory_index` / `memory_read` / `memory_search` / `memory_note`），按来源作用域严格隔离；`QQChannel.getHistory()` 在 30 分钟 TTL 内附带纯元数据 `memoryHint` 与基于 `memory/people/*.md` 派生的轻量 `people` 字典（`context_reset` 清空）。
 
 ## 七、功能变更决策记录（防失忆、防擅改）
 
@@ -98,3 +99,4 @@
 | 2026-12-10 | 双文件角色卡与门卫直读（`src/config.ts`、`src/scheduler/decision-gate.ts`） | 角色卡拆为 `roles/<名>.md`（SFW 基础卡）+ 可选 `roles/<名>.ext.md`（仅前台主会话加载）；移除手动画像提炼链路，门卫按 `useBaseRoleCard`（默认 `true`）直读基础卡（≤ `3000` 字）+ `roleWakeHint`。 | 隔离扩展/敏感设定后，基础卡本身已精简干净，直读零额外 LLM 额度与缓存漂移。 |
 | 2026-12-10 | 零冗余 Markdown 长期记忆（`src/memory/store.ts`、`scripts/ntqq_reader_service.py`） | 移除 `A_Memorix`，改用 `state/memory/` 纯 Markdown 活页纸 + SQLite FTS5 `trigram` 派生索引与 4 个无 UUID MCP 工具；聊天原文只读直查 `nt_msg.db`（`range` 查询）与 `eval_turns`。刻意不做：不建重复消息正文表、不建 `qq_read_marks` 已读表（以原生 `isSelf` 区分）。 | 消除双进程依赖、UUID 维护负担与本地重复存储；旧 `state/a-memorix/` 留盘备份、数据已只读迁出。 |
 | 2026-12-10 | 极简 `core.md` 基线与后台固定任务（`prompts/core.md`、`src/life/memory-consolidate.ts`、`src/life/prompt-optimizer.ts`） | `core.md` 精简为 5 行正向基线（保留极短第一人称内心独白收尾防 `grok-4.6` 空回复重试）；WebUI 改称「后台任务」；新增 `memory_consolidate`（`useGroupWhitelist` 默认 `false`）与 `prompt_optimize`（无审批自动应用 + 服务端守卫 + 一键回滚），强制无工具、各自独立选渠道/模型；两类备份仅落盘（`prompt-backups` 必含 `core.md`），**不在 WebUI 展示**。 | 先测旗舰模型原生能力，再依托留底与反白熊工程校验克制演进；用户明确要求免审批仅留磁盘备份。 |
+| 2026-12-11 | 移除独立人物档案，合并入 `memory/people/*.md`（`src/memory/store.ts`、`src/qq/channel.ts`） | 删除 `PeopleStore`（`src/qq/people.ts` / `state/qq-people.json`）、WebUI「人物档案」页、`qq_get_person` / `qq_update_person` 及 `test/people.test.ts`；在 `people/<userId>.md` 支持可选 YAML-lite frontmatter（`name` / `aliases` / `relation` / `userIds`），由 `resolvePeopleForMessages()` 在读历史时按作用域轻量输出 `people` 提示与 `hasNote: true`。刻意不做：不迁移旧 `qq-people.json` 内容、不为未建档路人持续落盘历史群名片。 | 消除与 `memory/people/*.md` 的 `impression` 双份真源及全局不隔离问题，用户确认丢弃旧档案避免污染记忆。 |

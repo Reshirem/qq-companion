@@ -6,7 +6,6 @@ import { ChatPanel } from './panels/chat.js';
 import { EvalPanel } from './panels/eval.js';
 import { LifePanel } from './panels/life.js';
 import { MemoryPanel } from './panels/memory.js';
-import { PeoplePanel } from './panels/people.js';
 import { ProvidersPanel } from './panels/providers.js';
 import { QQSettingsPanel } from './panels/qq-settings.js';
 import { RuntimePanel } from './panels/runtime.js';
@@ -220,10 +219,6 @@ function App() {
           <button class=${tab === 'stickers' ? 'active' : ''} onClick=${() => setTab('stickers')}>
             <span>商城表情</span>
           </button>
-          <button class=${tab === 'people' ? 'active' : ''} onClick=${() => setTab('people')}>
-            <span>人物档案</span>
-            <span class="pill mono">${statusData?.people?.namedCount ?? 0}</span>
-          </button>
           <button class=${tab === 'memory' ? 'active' : ''} onClick=${() => setTab('memory')}>
             <span>长期记忆</span>
             <span class="pill mono ${statusData?.memory?.enabled ? 'ok' : ''}">
@@ -285,7 +280,16 @@ function App() {
             </div>`
           : null}
         ${tab === 'chat'
-          ? html`<${ChatPanel} runtime=${rt} turns=${turns} liveTurn=${liveTurn} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+          ? html`<${ChatPanel}
+              runtime=${rt}
+              providers=${statusData?.config?.providers || []}
+              activeProviderId=${statusData?.config?.grok?.providerId || ''}
+              activeConfigModel=${statusData?.config?.grok?.model || ''}
+              turns=${turns}
+              liveTurn=${liveTurn}
+              onRefresh=${refreshAll}
+              onError=${setErrorMsg}
+            />`
           : tab === 'eval'
             ? html`<${EvalPanel} onError=${setErrorMsg} />`
             : tab === 'qq'
@@ -294,10 +298,8 @@ function App() {
                 ? html`<${ProvidersPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                 : tab === 'stickers'
                   ? html`<${StickersPanel} statusData=${statusData} onError=${setErrorMsg} />`
-                  : tab === 'people'
-                    ? html`<${PeoplePanel} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                    : tab === 'memory'
-                      ? html`<${MemoryPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+                  : tab === 'memory'
+                    ? html`<${MemoryPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                       : tab === 'life'
                         ? html`<${LifePanel} statusData=${statusData} liveSoloTurn=${liveSoloTurn} devLogEvent=${devLogEvent} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                         : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}

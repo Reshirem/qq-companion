@@ -329,7 +329,9 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
                   class="mono"
                   style="width:100%;flex:1;min-height:380px;resize:vertical;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;line-height:1.6"
                   value=${editText}
-                  placeholder="在此编写或修订 Markdown 活页纸笔记…"
+                  placeholder=${activeDoc.kind === 'person'
+                    ? '可选顶部身份栏：\n---\nname: 常用称呼\naliases: 外号1, 外号2\nrelation: 简短关系\nuserIds: 关联小号QQ\n---\n# 人物笔记\n\n## 基本印象\n...\n\n## group:群号\n...'
+                    : '在此编写或修订 Markdown 活页纸笔记…'}
                   onInput=${(e) => setEditText(e.target.value)}
                 ></textarea>
               ` : html`

@@ -8,6 +8,7 @@ import {
   MemoryStore,
   parseMemoryRelPath,
   parseMemoryTarget,
+  parsePersonFrontmatter,
   splicePersonScopeSection,
 } from '../src/memory/store.ts';
 
@@ -133,6 +134,72 @@ test('MemoryStore rejects known secrets and creates collision-free disk backups'
     assert.equal(store.getScopeMeta('group:10001').exists, false);
     store.writeDoc('group:10001', '# 群聊\n\n- 有正文\n');
     assert.equal(store.getScopeMeta('group:10001').exists, true);
+    store.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MemoryStore parses person frontmatter, preserves it on splice, and resolves speakers/aliases with scope isolation', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-mem-people-'));
+  try {
+    const { store } = makeStore(tmpDir);
+    const rawDoc = [
+      '---',
+      'name: 阿甲',
+      'aliases: [老甲, 画手甲, 大佬]',
+      'relation: 熟人画师',
+      'userIds: 20001, 20009',
+      '---',
+      '# 人物笔记：20001',
+      '',
+      '## group:10001',
+      '',
+      '- 2026-12-10: 在A群接稿画画',
+      '',
+    ].join('\n');
+    const parsed = parsePersonFrontmatter(rawDoc);
+    assert.equal(parsed.meta.name, '阿甲');
+    assert.deepEqual(parsed.meta.aliases, ['老甲', '画手甲', '大佬']);
+    assert.equal(parsed.meta.relation, '熟人画师');
+    assert.deepEqual(parsed.meta.userIds, ['20001', '20009']);
+
+    // splicePersonScopeSection preserves frontmatter and other groups verbatim
+    const spliced = splicePersonScopeSection(rawDoc, '20001', 'group:10002', '- 2026-12-11: 在B群聊耳机');
+    assert.ok(spliced.startsWith('---\nname: 阿甲\n'));
+    assert.ok(spliced.includes('在A群接稿画画'));
+    assert.ok(spliced.includes('在B群聊耳机'));
+
+    store.writeDoc('person:20001', rawDoc);
+
+    // Direct alt-account speaker in group:10001 resolves back to person:20001 with linkedUserIds + hasNote
+    const byAlt = store.resolvePeopleForMessages({
+      scopeKey: 'group:10001',
+      messages: [{ userId: '20009', text: '冒泡' }],
+    });
+    assert.equal(byAlt['20009']?.target, 'person:20001');
+    assert.equal(byAlt['20009']?.name, '阿甲');
+    assert.deepEqual(byAlt['20009']?.linkedUserIds, ['20001']);
+    assert.equal(byAlt['20009']?.hasNote, true);
+
+    // Alias mention resolves in group:10001 (has scopeNote), but does NOT leak into group:99999
+    const byAliasA = store.resolvePeopleForMessages({
+      scopeKey: 'group:10001',
+      messages: [{ userId: '30001', text: '画手甲今天画完了吗' }],
+    });
+    assert.equal(byAliasA['20001']?.mentionedByAlias, true);
+    const byAliasOther = store.resolvePeopleForMessages({
+      scopeKey: 'group:99999',
+      messages: [{ userId: '30001', text: '画手甲今天画完了吗' }],
+    });
+    assert.deepEqual(byAliasOther, {});
+
+    // Generic stopword does not trigger alias mention
+    const byStopword = store.resolvePeopleForMessages({
+      scopeKey: 'group:10001',
+      messages: [{ userId: '30001', text: '感谢大佬' }],
+    });
+    assert.deepEqual(byStopword, {});
     store.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

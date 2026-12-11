@@ -41,7 +41,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_get_conversation_history',
     description:
-      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔号主自己的另一个 QQ，即 ownerQQ，不是本登录号，也不是群主〕、isSelf、cards、forwardIds、replyTo、id:/seq: 及出场/提及人物的 people 画像字典）。推荐默认省略 count，系统会按未读量自动增量拉取并省略近期刚看过的重复消息与未变更人物画像；需要翻更早上下文时再传 count 或 messageId 或 includeSeen=true。读取最新页时自动标记已读。',
+      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔号主自己的另一个 QQ，即 ownerQQ，不是本登录号，也不是群主〕、isSelf、cards、forwardIds、replyTo、id:/seq: 及已建笔记熟人的轻量 people 索引〔含 hasNote: true 时可调 memory_read(target="person:<QQ号>", scope=当前会话)〕）。推荐默认省略 count，系统会按未读量自动增量拉取并省略近期刚看过的重复消息与未变更 people 提示；需要翻更早上下文时再传 count 或 messageId 或 includeSeen=true。读取最新页时自动标记已读。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -223,43 +223,6 @@ const TOOLS: readonly McpToolDef[] = [
       additionalProperties: false,
     },
   },
-  {
-    name: 'qq_get_person',
-    description: '按 QQ 号（userId）或关键词（常用称呼、外号、群名片、关系、印象）查询本地人物画像库；都不传时列出已建档熟人。读历史时已自动在响应外层附带 people 字典，本工具用于主动反查某人或按外号找人。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        userId: { type: ['string', 'number'], description: '精确查询的 QQ 号' },
-        query: { type: 'string', description: '按称呼、外号、群名片、关系或印象模糊查找' },
-        key: { type: 'string', description: '可选，限定在某个群出现过的人物（group:群号）' },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'qq_update_person',
-    description: '按稳定 QQ 号（userId）记录或补充某人的人物画像：常用称呼（name）、外号（addAliases/removeAliases）、关系定位（relation）与一两句稳定印象（impression）。仅记录跨场合可识别的「他是谁」（不写具体私聊隐私）；号主已锁定的字段不会被覆盖。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        userId: { type: ['string', 'number'], description: '目标人物的 QQ 号' },
-        name: { type: 'string', maxLength: 40, description: '常用称呼（留空串可清空未锁定称呼）' },
-        addAliases: {
-          oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
-          description: '要追加的外号或常被大家喊的名字',
-        },
-        removeAliases: {
-          oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
-          description: '要移除的过时或误记外号（未锁定时生效）',
-        },
-        relation: { type: 'string', maxLength: 120, description: '简短关系定位（如“哥哥的好友”“群里画师”）' },
-        impression: { type: 'string', maxLength: 300, description: '一两句稳定人物印象（爱好、设定、说话风格等；勿塞私聊秘密）' },
-      },
-      required: ['userId'],
-      additionalProperties: false,
-    },
-  },
 ];
 
 function readConfigRaw(): Record<string, unknown> {
@@ -406,18 +369,6 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
   }
   if (name === 'qq_send_sticker') {
     const data = await callApi('/api/qq/stickers/send', { method: 'POST', body: JSON.stringify(args) }, 60_000);
-    return { content: [{ type: 'text', text: serializeModelData(data) }] };
-  }
-  if (name === 'qq_get_person') {
-    const qs = new URLSearchParams({ mode: 'agent' });
-    if (args.userId != null && String(args.userId).trim() !== '') qs.set('userId', String(args.userId).trim());
-    if (typeof args.query === 'string' && args.query.trim()) qs.set('q', args.query.trim());
-    if (typeof args.key === 'string' && args.key.trim()) qs.set('key', args.key.trim());
-    if (args.limit != null) qs.set('limit', String(args.limit));
-    return { content: [{ type: 'text', text: serializeModelData(await callApi(`/api/people?${qs}`)) }] };
-  }
-  if (name === 'qq_update_person') {
-    const data = await callApi('/api/people/agent-upsert', { method: 'POST', body: JSON.stringify(args) });
     return { content: [{ type: 'text', text: serializeModelData(data) }] };
   }
   throw new Error(`未知 QQ 工具：${name}`);

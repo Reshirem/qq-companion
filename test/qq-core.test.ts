@@ -19,8 +19,8 @@ import {
   type QQSegment,
   type RawQQMessage,
 } from '../src/qq/model-view.ts';
+import { MemoryStore } from '../src/memory/store.ts';
 import { openNativeReminders } from '../src/qq/native-reminders.ts';
-import { PeopleStore } from '../src/qq/people.ts';
 import { handleQQRoutes } from '../src/web/qq-routes.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -252,7 +252,7 @@ test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, histor
   channel.stop();
 });
 
-test('qq stdio MCP server responds to initialize and exposes the 15 QQ, media, and people MCP tools', async () => {
+test('qq stdio MCP server responds to initialize and exposes the 13 QQ and media MCP tools', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -297,8 +297,6 @@ test('qq stdio MCP server responds to initialize and exposes the 15 QQ, media, a
       'qq_list_stickers',
       'qq_get_sticker_image',
       'qq_send_sticker',
-      'qq_get_person',
-      'qq_update_person',
     ],
   );
 });
@@ -397,8 +395,8 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       if (params) requestedCounts.push(params.count);
       return transport.historyRows;
     };
-    const peopleStore = new PeopleStore(path.join(tmpDir, 'qq-people.json'), { flushDelayMs: 0 });
-    peopleStore.upsertByAgent({ userId: '20002', name: '号主哥哥', relation: '主人', impression: '喜欢折腾' });
+    const memoryStore = new MemoryStore({ rootDir: tmpDir, dbPath: ':memory:', getConfig: () => cfg });
+    memoryStore.writeDoc('person:20002', '---\nname: 号主哥哥\nrelation: 主人\n---\n# 人物笔记：20002\n\n## 基本印象\n\n喜欢折腾\n');
 
     const channel = new QQChannel({
       rootDir: tmpDir,
@@ -406,7 +404,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       getSecrets: () => [],
       transport,
       openReminders: () => openNativeReminders(':memory:'),
-      peopleStore,
+      resolvePeople: (params) => memoryStore.resolvePeopleForMessages(params),
       now: () => clock,
     });
     await channel.start();
@@ -461,8 +459,8 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     );
     assert.equal(h2.people, undefined);
 
-    // Updating person's profile immediately re-emits their updated people entry on next read
-    peopleStore.upsertByAgent({ userId: '20002', name: '号主哥哥', relation: '主人', impression: '刚换了中转' });
+    // Updating person's header metadata immediately re-emits their updated people entry on next read
+    memoryStore.writeDoc('person:20002', '---\nname: 哥哥\nrelation: 主人\n---\n# 人物笔记：20002\n\n## 基本印象\n\n刚换了中转\n');
     clock += 30_000;
     transport.historyRows = [
       { message_id: 'm6', user_id: '20002', time: 1750000060, message: [{ type: 'text', data: { text: '第六条' } }] },
@@ -471,7 +469,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     const h3 = (await channel.getHistory({ key: 'group:88888' })) as {
       count: number;
       omittedSeen?: number;
-      people?: Record<string, { impression?: string }>;
+      people?: Record<string, { name?: string; hasNote?: boolean }>;
       messages: Array<{ messageId: string }>;
     };
     assert.equal(requestedCounts[2], 8);
@@ -479,7 +477,8 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       h3.messages.map((m) => m.messageId),
       ['id:m6', 'id:m5'],
     );
-    assert.equal(h3.people?.['20002']?.impression, '刚换了中转');
+    assert.equal(h3.people?.['20002']?.name, '哥哥');
+    assert.equal(h3.people?.['20002']?.hasNote, true);
 
     // includeSeen=true returns full un-trimmed page & people
     const h4 = (await channel.getHistory({ key: 'group:88888', count: 6, includeSeen: true })) as {

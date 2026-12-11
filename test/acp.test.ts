@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { buildManagedGrokModelKey, resolveActiveGrokModelId, type LlmProviderConfig } from '../src/config.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import {
   buildCarryoverPrompt,
@@ -15,7 +16,9 @@ import {
   GrokAcpRuntime,
   parseAcpSessionUpdate,
   parseXaiContextUpdate,
+  restoreManagedGrokConfig,
   stripCompactionWrapper,
+  syncManagedGrokModelConfig,
   syncSessionSummaryModel,
 } from '../src/runtime/grok-acp.ts';
 import { ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
@@ -260,6 +263,91 @@ test('buildGrokChildEnv disables subscription-bound tools, injects models.defaul
     assert.equal(syncSessionSummaryModel(cwd, sid, 'grok-4.7-relay', tmpHome), false);
     const updated = JSON.parse(fs.readFileSync(sumPath, 'utf8')) as { current_model_id: string };
     assert.equal(updated.current_model_id, 'grok-4.7-relay');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('syncManagedGrokModelConfig upserts, replaces, removes, and restores fenced provider TOML blocks cleanly', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-grok-toml-'));
+  const cfgPath = path.join(tmpHome, 'config.toml');
+  const goProvider: LlmProviderConfig = {
+    id: 'opencode-go',
+    name: 'OpenCode Go',
+    preset: 'opencode-go',
+    baseUrl: '',
+    systemOneUrl: '',
+    apiKey: 'oc_sk_dummy_123456',
+    apiKeyEnv: '',
+  };
+  const customProvider: LlmProviderConfig = {
+    id: 'my-relay',
+    name: 'My Relay',
+    preset: 'custom',
+    baseUrl: 'https://relay.example/v1/chat/completions',
+    systemOneUrl: '',
+    apiKey: 'sk-relay-123456',
+    apiKeyEnv: '',
+  };
+
+  try {
+    assert.equal(buildManagedGrokModelKey('opencode-go', 'deepseek-v4.1-flash'), 'opencode-go--deepseek-v4.1-flash');
+    assert.equal(resolveActiveGrokModelId({ providerId: '', model: 'grok-4.7' }), 'grok-4.7');
+    assert.equal(resolveActiveGrokModelId({ providerId: 'opencode-go', model: 'gemini-4-argon' }), 'opencode-go--gemini-4-argon');
+
+    // No-op removal when config.toml does not exist
+    const noop = syncManagedGrokModelConfig(null, tmpHome);
+    assert.equal(noop.changed, false);
+    assert.equal(fs.existsSync(cfgPath), false);
+
+    // Seed user config with UTF-8 comments and CRLF line endings
+    const userOriginal = '[cli]\r\n# 用户自有中文注释\r\nauto_update = true\r\n';
+    fs.writeFileSync(cfgPath, userOriginal, 'utf8');
+
+    const s1 = syncManagedGrokModelConfig(
+      {
+        provider: goProvider,
+        modelId: 'deepseek-v4.1-flash',
+        meta: { name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000, vision: true, efforts: ['low', 'high'] },
+      },
+      tmpHome,
+    );
+    assert.equal(s1.changed, true);
+    assert.equal(s1.profileKey, 'opencode-go--deepseek-v4.1-flash');
+    const after1 = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(after1.includes('# 用户自有中文注释'));
+    assert.ok(after1.includes('\r\n'));
+    assert.ok(after1.includes('[model."opencode-go--deepseek-v4.1-flash"]'));
+    assert.ok(after1.includes('base_url = "https://opencode.ai/inference/go/openai/v1"'));
+    assert.ok(after1.includes('api_backend = "chat_completions"'));
+    assert.ok(after1.includes('"x-opencode-session" = "qq-companion-main"'));
+    assert.ok(after1.includes('{ id = "high", value = "high", label = "High" }'));
+
+    // Replace in-place with custom provider (no duplicate managed blocks, no x-opencode-session header)
+    const s2 = syncManagedGrokModelConfig(
+      { provider: customProvider, modelId: 'custom-chat', meta: { vision: false } },
+      tmpHome,
+    );
+    assert.equal(s2.changed, true);
+    const after2 = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(!after2.includes('opencode-go--deepseek-v4.1-flash'));
+    assert.ok(after2.includes('[model."my-relay--custom-chat"]'));
+    assert.ok(after2.includes('base_url = "https://relay.example/v1"'));
+    assert.ok(after2.includes('vision = false'));
+    assert.ok(!after2.includes('x-opencode-session'));
+
+    // Restore rolls back s2 -> after1 byte-for-byte
+    restoreManagedGrokConfig(s2);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), after1);
+
+    // Passing null removes managed block and restores original user content cleanly
+    const s3 = syncManagedGrokModelConfig(null, tmpHome);
+    assert.equal(s3.changed, true);
+    assert.equal(fs.readFileSync(cfgPath, 'utf8'), userOriginal);
+
+    // Validation guards
+    assert.throws(() => syncManagedGrokModelConfig({ provider: { ...goProvider, apiKey: '' }, modelId: 'x' }, tmpHome));
+    assert.throws(() => syncManagedGrokModelConfig({ provider: { ...customProvider, baseUrl: '' }, modelId: 'x' }, tmpHome));
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

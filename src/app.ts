@@ -6,6 +6,7 @@ import {
   ensureConsoleToken,
   loadConfig,
   loadRuntimeState,
+  resolveActiveGrokModelId,
   saveRuntimeState,
 } from './config.ts';
 import { AgyDevRunner } from './dev/agy-runner.ts';
@@ -16,9 +17,8 @@ import { MemoryStore } from './memory/store.ts';
 import { QQChannel } from './qq/channel.ts';
 import { MarketStickerStore } from './qq/market-stickers.ts';
 import { QQMediaService } from './qq/media-service.ts';
-import { PeopleStore } from './qq/people.ts';
 import { EvalStore } from './runtime/eval-store.ts';
-import { GrokAcpRuntime } from './runtime/grok-acp.ts';
+import { GrokAcpRuntime, syncManagedGrokModelConfig } from './runtime/grok-acp.ts';
 import { ensureGrokPluginBundle } from './runtime/plugin-bundle.ts';
 import { AttentionScheduler } from './scheduler/attention.ts';
 import { DecisionGate } from './scheduler/decision-gate.ts';
@@ -71,11 +71,27 @@ const lifeStore = new LifeStore(dbPath);
 const devStore = new DevJobStore(dbPath, { getSecrets });
 const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
 
+const initialGrokModel = resolveActiveGrokModelId(config.grok);
+try {
+  if (config.grok.providerId) {
+    const activeProvider = config.llmProviders.providers.find((p) => p.id === config.grok.providerId);
+    if (activeProvider) {
+      syncManagedGrokModelConfig({ provider: activeProvider, modelId: config.grok.model });
+    } else {
+      console.warn(`[qq-companion] 未找到主会话配置的供应商「${config.grok.providerId}」，跳过写入 ~/.grok/config.toml`);
+    }
+  } else {
+    syncManagedGrokModelConfig(null);
+  }
+} catch (err) {
+  console.warn(`[qq-companion] 同步 ~/.grok/config.toml 动态模型块失败：${err instanceof Error ? err.message : String(err)}`);
+}
+
 const runtime = new GrokAcpRuntime({
   cli: config.grok.cli,
   cwd: bundle.workspaceDir,
   pluginDir: bundle.pluginDir,
-  model: config.grok.model,
+  model: initialGrokModel,
   reasoningEffort: config.grok.reasoningEffort,
   systemPrompt: promptInfo.prompt,
   roleName: promptInfo.roleName,
@@ -89,18 +105,17 @@ const runtime = new GrokAcpRuntime({
   onCarryoverChange: (pendingCarryover) => saveRuntimeState(ROOT, { pendingCarryover }),
 });
 
-const peopleStore = new PeopleStore(path.join(ROOT, 'state', 'qq-people.json'));
 const webSearch = new WebSearchService({ getConfig: () => config });
 const qqChannel = new QQChannel({
   rootDir: ROOT,
   getConfig: () => config,
   getSecrets,
-  peopleStore,
+  resolvePeople: (params) => memoryStore.resolvePeopleForMessages(params),
   getMemoryScopeMeta: (key) => memoryStore.getScopeMeta(key),
 });
 runtime.on('context_reset', () => qqChannel.resetReadContextCache());
 const marketStickers = new MarketStickerStore({ rootDir: ROOT });
-const mediaService = new QQMediaService({ channel: qqChannel, marketStickers, peopleStore });
+const mediaService = new QQMediaService({ channel: qqChannel, marketStickers });
 const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
 
 let pendingPromptReload = false;
@@ -176,7 +191,6 @@ const server = createWebServer({
   qqChannel,
   mediaService,
   marketStickers,
-  peopleStore,
   memoryStore,
   webSearch,
   scheduler,
@@ -196,7 +210,6 @@ function shutdown(signal: string): void {
   soloRunner.stop();
   scheduler.stop();
   qqChannel.stop();
-  peopleStore.flush();
   runtime.stop();
   memoryStore.close();
   devStore.close();
@@ -211,7 +224,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`[qq-companion] 控制台已启动：http://127.0.0.1:${config.port}/#token=${consoleToken}`);
-  console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${config.grok.model} / ${config.grok.reasoningEffort})…`);
+  console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${initialGrokModel} / ${config.grok.reasoningEffort})…`);
   const memSt = memoryStore.getStatus();
   console.log(`[qq-companion] 本地活页纸记忆就绪 (${memSt.docCount} 篇, ${(memSt.totalBytes / 1024).toFixed(1)} KB)`);
   scheduler.start();

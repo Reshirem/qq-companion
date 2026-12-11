@@ -11,12 +11,67 @@ function fmtTokens(n) {
   return num >= 1000 ? `${(num / 1000).toFixed(1)}k` : String(num);
 }
 
-export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
+export function ChatPanel({
+  runtime,
+  providers = [],
+  activeProviderId = '',
+  activeConfigModel = '',
+  turns,
+  liveTurn,
+  onRefresh,
+  onError,
+}) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [selectedProvider, setSelectedProvider] = useState(activeProviderId || '');
+  const [providerModelsMap, setProviderModelsMap] = useState({});
+  const modelsFetchStateRef = useRef({});
   const scrollRef = useRef(null);
-  const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || resetting;
+  const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || switching || resetting;
+
+  const chatProviders = providers.filter((p) => p.preset !== 'custom' || Boolean(p.baseUrl));
+  const managedPrefixes = providers.map((p) => `${p.id}--`);
+
+  useEffect(() => {
+    setSelectedProvider(activeProviderId || '');
+  }, [activeProviderId]);
+
+  async function loadProviderModels(providerId, force = false) {
+    const pid = String(providerId || '').trim();
+    if (!pid) return;
+    const tracker = modelsFetchStateRef.current[pid];
+    if (tracker?.loading || (!force && tracker?.loaded)) return;
+    modelsFetchStateRef.current[pid] = { loading: true, loaded: Boolean(tracker?.loaded) };
+    setProviderModelsMap((prev) => {
+      const cur = prev[pid];
+      return { ...prev, [pid]: { loading: true, loaded: Boolean(cur?.loaded), models: cur?.models || [], error: '' } };
+    });
+    try {
+      const res = await apiFetch(`/api/providers/models?id=${encodeURIComponent(pid)}${force ? '&refresh=1' : ''}`);
+      modelsFetchStateRef.current[pid] = { loading: false, loaded: true };
+      setProviderModelsMap((prev) => ({
+        ...prev,
+        [pid]: {
+          loading: false,
+          loaded: true,
+          models: Array.isArray(res?.models) ? res.models : [],
+          error: res?.ok ? '' : (res?.message || '拉取模型列表失败'),
+        },
+      }));
+    } catch (err) {
+      modelsFetchStateRef.current[pid] = { loading: false, loaded: true };
+      setProviderModelsMap((prev) => ({
+        ...prev,
+        [pid]: { loading: false, loaded: true, models: prev[pid]?.models || [], error: err.message },
+      }));
+    }
+  }
+
+  useEffect(() => {
+    if (selectedProvider) void loadProviderModels(selectedProvider);
+  }, [selectedProvider]);
 
   const chatTurns = [...turns].reverse();
 
@@ -70,15 +125,20 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
     }
   }
 
-  async function handleModelChange(nextModel, nextEffort) {
+  async function handleModelChange(nextProviderId, nextModel, nextEffort) {
+    const cleanModel = String(nextModel || '').trim();
+    if (!cleanModel || isBusy) return;
+    setSwitching(true);
     try {
       await apiFetch('/api/runtime/model', {
         method: 'POST',
-        body: { model: nextModel, reasoningEffort: nextEffort },
+        body: { providerId: nextProviderId, model: cleanModel, reasoningEffort: nextEffort },
       });
       await onRefresh();
     } catch (err) {
       onError(err.message);
+    } finally {
+      setSwitching(false);
     }
   }
 
@@ -95,12 +155,35 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
     }
   }
 
-  const rawModels = runtime?.availableModels || [];
-  const models = runtime?.model && !rawModels.some((m) => m.id === runtime.model)
-    ? [{ id: runtime.model, name: runtime.model, efforts: ['low', 'medium', 'high'] }, ...rawModels]
-    : rawModels;
-  const activeModelObj = models.find((m) => m.id === runtime?.model);
-  const efforts = activeModelObj?.efforts || ['low', 'medium', 'high'];
+  const rawNativeModels = (runtime?.availableModels || []).filter(
+    (m) => !managedPrefixes.some((prefix) => m.id.startsWith(prefix)),
+  );
+  const nativeModels = !activeProviderId && runtime?.model && !rawNativeModels.some((m) => m.id === runtime.model)
+    ? [{ id: runtime.model, name: runtime.model, efforts: ['low', 'medium', 'high'] }, ...rawNativeModels]
+    : rawNativeModels;
+
+  const providerEntry = selectedProvider ? providerModelsMap[selectedProvider] : null;
+  const providerAll = providerEntry?.models || [];
+  const providerChatOnly = providerAll.filter((m) => m.type === 'chat' || !m.type);
+  const providerModels = providerChatOnly.length ? providerChatOnly : providerAll.filter((m) => m.type !== 'embedding');
+  const isViewingActiveProvider = selectedProvider === (activeProviderId || '');
+  const currentSelectValue = isViewingActiveProvider
+    ? (selectedProvider ? (activeConfigModel || '') : (runtime?.model || 'grok-4.7'))
+    : '';
+  const activeEffortList = (() => {
+    if (activeProviderId) {
+      const activeList = providerModelsMap[activeProviderId]?.models || [];
+      const found = activeList.find((m) => m.id === activeConfigModel);
+      if (found?.efforts?.length) return found.efforts;
+    } else {
+      const found = nativeModels.find((m) => m.id === runtime?.model);
+      if (found?.efforts?.length) return found.efforts;
+    }
+    return ['low', 'medium', 'high', 'xhigh'];
+  })();
+  const currentEffortValue = activeEffortList.includes(runtime?.reasoningEffort)
+    ? runtime.reasoningEffort
+    : activeEffortList[0];
   const ctx = runtime?.context || {};
   const ctxTokens = Number(ctx.tokens) || 0;
   const ctxTone = ctxTokens >= 130_000 ? 'danger' : ctxTokens >= 80_000 ? 'warn' : '';
@@ -121,19 +204,56 @@ export function ChatPanel({ runtime, turns, liveTurn, onRefresh, onError }) {
             ${runtime?.roleName ? `角色：${runtime.roleName}` : '未选角色卡'}
           </span>
           <select
-            value=${runtime?.model || 'grok-4.7'}
+            value=${selectedProvider}
             disabled=${isBusy}
-            onChange=${(e) => handleModelChange(e.target.value, runtime?.reasoningEffort || 'low')}
+            title="选择主会话模型渠道（切换外部供应商时自动动态写入 ~/.grok/config.toml 并重载 Grok CLI）"
+            onChange=${(e) => setSelectedProvider(e.target.value)}
           >
-            ${models.map((m) => html`<option value=${m.id}>${m.name} (${m.id})</option>`)}
+            <option value="">渠道：Grok CLI</option>
+            ${chatProviders.map((p) => html`
+              <option value=${p.id}>
+                渠道：${p.name}${p.hasApiKey ? '' : '（未配Key）'}
+              </option>
+            `)}
           </select>
           <select
-            value=${runtime?.reasoningEffort || 'low'}
-            disabled=${isBusy}
-            onChange=${(e) => handleModelChange(runtime?.model || 'grok-4.7', e.target.value)}
+            value=${currentSelectValue}
+            disabled=${isBusy || (Boolean(selectedProvider) && Boolean(providerEntry?.loading) && providerModels.length === 0)}
+            onChange=${(e) => handleModelChange(selectedProvider, e.target.value, currentEffortValue)}
           >
-            ${efforts.map((ef) => html`<option value=${ef}>思考：${ef}</option>`)}
+            ${!currentSelectValue
+              ? html`<option value="">${selectedProvider && providerEntry?.loading ? '正在拉取模型列表…' : '-- 选择模型并切换 --'}</option>`
+              : null}
+            ${selectedProvider
+              ? html`
+                ${currentSelectValue && !providerModels.some((m) => m.id === currentSelectValue)
+                  ? html`<option value=${currentSelectValue}>${currentSelectValue}</option>`
+                  : null}
+                ${providerModels.map((m) => html`
+                  <option value=${m.id}>${m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}</option>
+                `)}
+              `
+              : nativeModels.map((m) => html`<option value=${m.id}>${m.name} (${m.id})</option>`)}
           </select>
+          ${selectedProvider ? html`
+            <button
+              class="btn sm"
+              disabled=${isBusy || Boolean(providerEntry?.loading)}
+              title="刷新该供应商的模型列表"
+              onClick=${() => loadProviderModels(selectedProvider, true)}
+            >↻</button>
+          ` : null}
+          <select
+            value=${currentEffortValue}
+            disabled=${isBusy}
+            onChange=${(e) => handleModelChange(activeProviderId || '', activeProviderId ? activeConfigModel : (runtime?.model || 'grok-4.7'), e.target.value)}
+          >
+            ${activeEffortList.map((ef) => html`<option value=${ef}>思考：${ef}</option>`)}
+          </select>
+          ${switching ? html`<span class="pill warn">写入配置并重载中…</span>` : null}
+          ${selectedProvider && providerEntry?.error
+            ? html`<span class="pill danger" title=${providerEntry.error}>列表拉取失败</span>`
+            : null}
         </div>
         <div class="topbar-group">
           ${runtime?.sessionId

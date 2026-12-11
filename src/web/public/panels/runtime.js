@@ -77,6 +77,9 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
             <span class="pill">PID：${rt?.pid ?? 'n/a'}</span>
           </div>
           <div class="msg-meta mono">Session：${rt?.sessionId || '（未创建）'}</div>
+          <div class="msg-meta mono">
+            渠道：${statusData?.config?.grok?.providerId ? `${statusData.config.grok.providerId}（动态注入 ~/.grok/config.toml）` : 'Grok CLI 默认'}
+          </div>
           <div class="msg-meta mono">模型：${rt?.model || '-'} · 思考：${rt?.reasoningEffort || '-'}</div>
           <div class="msg-meta mono">
             当前上下文：${rt?.context?.tokens > 0 ? `${(rt.context.tokens / 1000).toFixed(1)}k tokens` : '尚无统计'}

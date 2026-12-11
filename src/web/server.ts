@@ -7,6 +7,7 @@ import {
   buildSystemPrompt,
   listRoleCards,
   normalizeEffort,
+  resolveActiveGrokModelId,
   saveConfig,
   type CompanionConfig,
 } from '../config.ts';
@@ -18,9 +19,13 @@ import type { MemoryStore } from '../memory/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
-import type { PeopleStore } from '../qq/people.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
-import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
+import {
+  GrokAcpRuntime,
+  restoreManagedGrokConfig,
+  syncManagedGrokModelConfig,
+  type ManagedGrokConfigSnapshot,
+} from '../runtime/grok-acp.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 import type { DecisionGate } from '../scheduler/decision-gate.ts';
 import type { WebSearchService } from '../web-search/service.ts';
@@ -28,7 +33,7 @@ import { handleDevRoutes } from './dev-routes.ts';
 import { buildLifeStatusSnapshot, handleLifeRoutes } from './life-routes.ts';
 import { handleMediaRoutes } from './media-routes.ts';
 import { handleMemoryRoutes } from './memory-routes.ts';
-import { handleQQRoutes, serializeSafeProviders } from './qq-routes.ts';
+import { handleQQRoutes, resolveProviderModelMeta, serializeSafeProviders } from './qq-routes.ts';
 import { handleWebSearchRoutes } from './web-search-routes.ts';
 
 export interface WebServerDeps {
@@ -41,7 +46,6 @@ export interface WebServerDeps {
   qqChannel?: QQChannel;
   mediaService?: QQMediaService;
   marketStickers?: MarketStickerStore;
-  peopleStore?: PeopleStore;
   memoryStore?: MemoryStore;
   webSearch?: WebSearchService;
   scheduler?: AttentionScheduler;
@@ -246,7 +250,6 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           decisionBaseRole: deps.decisionGate?.getBaseRoleSnapshot() ?? null,
           memory: deps.memoryStore?.getStatus() ?? null,
           webSearch: deps.webSearch?.getStatus() ?? null,
-          people: deps.peopleStore?.getStats() ?? null,
           life: buildLifeStatusSnapshot({
             getConfig: deps.getConfig,
             lifeStore: deps.lifeStore,
@@ -315,21 +318,85 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (req.method === 'POST' && pathname === '/api/runtime/model') {
         const body = await readJsonBody(req);
-        const model = String(body.model ?? cfg.grok.model).trim();
-        const effort = normalizeEffort(body.reasoningEffort, cfg.grok.reasoningEffort);
+        const providerId = body.providerId !== undefined
+          ? String(body.providerId ?? '').trim().toLowerCase().slice(0, 64)
+          : cfg.grok.providerId;
+        const model = String(body.model ?? cfg.grok.model).replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+        let effort = normalizeEffort(body.reasoningEffort, cfg.grok.reasoningEffort);
         if (!model) {
           sendJson(res, 400, { error: '模型名不能为空' });
           return;
         }
-        const status = await deps.runtime.setModel(model, effort);
-        deps.scheduler?.clearBackoff();
-        const nextCfg: CompanionConfig = {
-          ...cfg,
-          grok: { ...cfg.grok, model, reasoningEffort: effort },
-        };
-        deps.setConfig(nextCfg);
-        saveConfig(deps.rootDir, nextCfg);
-        sendJson(res, 200, { ok: true, runtime: status });
+        const rtState = deps.runtime.getStatus().state;
+        if (rtState === 'busy') {
+          sendJson(res, 409, { error: '当前回合正在运行，请等待结束或先中止后再切换模型' });
+          return;
+        }
+        if (rtState === 'starting') {
+          sendJson(res, 409, { error: 'ACP 正在启动中，请稍候完成后再切换模型' });
+          return;
+        }
+
+        const prevProfileKey = resolveActiveGrokModelId(cfg.grok);
+        let snapshot: ManagedGrokConfigSnapshot | null = null;
+        let profileKey = model;
+        try {
+          if (providerId) {
+            const provider = cfg.llmProviders.providers.find((p) => p.id === providerId);
+            if (!provider) {
+              sendJson(res, 400, { error: `未找到供应商「${providerId}」` });
+              return;
+            }
+            const meta = await resolveProviderModelMeta(provider, model);
+            if (meta?.efforts?.length && !meta.efforts.includes(effort)) {
+              effort = meta.efforts[0];
+            }
+            snapshot = syncManagedGrokModelConfig({ provider, modelId: model, meta });
+            profileKey = snapshot.profileKey;
+          } else {
+            snapshot = syncManagedGrokModelConfig(null);
+          }
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+
+        const forceRestart = Boolean(
+          snapshot.changed || providerId !== cfg.grok.providerId || profileKey !== prevProfileKey,
+        );
+        try {
+          const status = await deps.runtime.setModel(profileKey, effort, { forceRestart });
+          if (
+            providerId &&
+            status.state === 'ready' &&
+            status.availableModels.length > 0 &&
+            !status.availableModels.some((m) => m.id === profileKey)
+          ) {
+            throw new Error(`Grok CLI 重载后未识别模型「${profileKey}」，已回滚 ~/.grok/config.toml`);
+          }
+          deps.scheduler?.clearBackoff();
+          const nextCfg: CompanionConfig = {
+            ...cfg,
+            grok: { ...cfg.grok, providerId, model, reasoningEffort: effort },
+          };
+          deps.setConfig(nextCfg);
+          saveConfig(deps.rootDir, nextCfg);
+          sendJson(res, 200, {
+            ok: true,
+            runtime: status,
+            grok: nextCfg.grok,
+            managedProfileKey: providerId ? profileKey : '',
+            configUpdated: snapshot.changed,
+          });
+        } catch (err) {
+          restoreManagedGrokConfig(snapshot);
+          if (forceRestart && rtState === 'ready' && prevProfileKey) {
+            try {
+              await deps.runtime.setModel(prevProfileKey, cfg.grok.reasoningEffort, { forceRestart: true });
+            } catch {}
+          }
+          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        }
         return;
       }
 
@@ -479,7 +546,6 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
-          peopleStore: deps.peopleStore,
           memoryStore: deps.memoryStore,
           readJsonBody,
           sendJson,

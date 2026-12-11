@@ -1,5 +1,5 @@
 import { h } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
 import { apiFetch, FLAG_LABELS, fmtCost, TRIGGER_LABELS } from '../api.js';
 import { AgyDevSection } from './agy-dev.js';
@@ -109,6 +109,8 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
   const [cfgDraft, setCfgDraft] = useState(null);
   const [manualGroupInput, setManualGroupInput] = useState('');
   const [memManualGroupInput, setMemManualGroupInput] = useState('');
+  const [providerModelsMap, setProviderModelsMap] = useState({});
+  const modelsFetchStateRef = useRef({});
   const [promptChanges, setPromptChanges] = useState([]);
   const [stateDraft, setStateDraft] = useState({ statusText: '', focus: '' });
   const [intents, setIntents] = useState([]);
@@ -197,6 +199,44 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
       routines: defaultRoutinesDraft(autoCfg.routines),
     });
   }, [JSON.stringify(autoCfg)]);
+
+  async function loadProviderModels(providerId, force = false) {
+    const pid = String(providerId || '').trim();
+    if (!pid) return;
+    const tracker = modelsFetchStateRef.current[pid];
+    if (tracker?.loading || (!force && tracker?.loaded)) return;
+    modelsFetchStateRef.current[pid] = { loading: true, loaded: Boolean(tracker?.loaded) };
+    setProviderModelsMap((prev) => {
+      const cur = prev[pid];
+      return { ...prev, [pid]: { loading: true, loaded: Boolean(cur?.loaded), models: cur?.models || [], error: '' } };
+    });
+    try {
+      const res = await apiFetch(`/api/providers/models?id=${encodeURIComponent(pid)}${force ? '&refresh=1' : ''}`);
+      modelsFetchStateRef.current[pid] = { loading: false, loaded: true };
+      setProviderModelsMap((prev) => ({
+        ...prev,
+        [pid]: {
+          loading: false,
+          loaded: true,
+          models: Array.isArray(res?.models) ? res.models : [],
+          error: res?.ok ? '' : (res?.message || '拉取失败'),
+        },
+      }));
+    } catch (err) {
+      modelsFetchStateRef.current[pid] = { loading: false, loaded: true };
+      setProviderModelsMap((prev) => ({
+        ...prev,
+        [pid]: { loading: false, loaded: true, models: prev[pid]?.models || [], error: err.message },
+      }));
+    }
+  }
+
+  useEffect(() => {
+    const memPid = cfgDraft?.routines?.memory_consolidate?.providerId || '';
+    const optPid = cfgDraft?.routines?.prompt_optimize?.providerId || '';
+    if (memPid) void loadProviderModels(memPid);
+    if (optPid && optPid !== memPid) void loadProviderModels(optPid);
+  }, [cfgDraft?.routines?.memory_consolidate?.providerId, cfgDraft?.routines?.prompt_optimize?.providerId]);
 
   useEffect(() => {
     if (!life?.state) return;
@@ -588,16 +628,75 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                           `)}
                         </select>
                       </label>
-                      <label class="field">
-                        <span>${isAcp ? '模型（留空继承独处/主会话）' : '模型 ID（必填）'}</span>
-                        <input
-                          class="mono"
-                          list=${isAcp ? 'solo-models' : undefined}
-                          placeholder=${isAcp ? '留空继承默认模型' : '例如 gemini-4-argon'}
-                          value=${draft.model}
-                          onInput=${(e) => updateRoutineDraft(meta.id, { model: e.target.value })}
-                        />
-                      </label>
+                      <div class="field">
+                        <span style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                          <span>
+                            ${isAcp
+                              ? '模型（留空继承独处/主会话）'
+                              : (() => {
+                                const entry = providerModelsMap[draft.providerId];
+                                if (entry?.loading) return '模型 ID（正在拉取列表…）';
+                                const all = entry?.models || [];
+                                const chatCount = all.filter((m) => m.type === 'chat' || !m.type).length || all.filter((m) => m.type !== 'embedding').length;
+                                return chatCount > 0 ? `模型 ID（已获取 ${chatCount} 个）` : '模型 ID（必填）';
+                              })()}
+                          </span>
+                          ${!isAcp ? html`
+                            <button
+                              type="button"
+                              class="btn sm"
+                              style="padding:1px 6px;font-size:11px;line-height:1.4"
+                              disabled=${Boolean(providerModelsMap[draft.providerId]?.loading)}
+                              onClick=${(e) => { e.preventDefault(); loadProviderModels(draft.providerId, true); }}
+                            >刷新列表</button>
+                          ` : null}
+                        </span>
+                        ${isAcp
+                          ? html`
+                            <input
+                              class="mono"
+                              list="solo-models"
+                              placeholder="留空继承默认模型"
+                              value=${draft.model}
+                              onInput=${(e) => updateRoutineDraft(meta.id, { model: e.target.value })}
+                            />
+                          `
+                          : (() => {
+                            const entry = providerModelsMap[draft.providerId];
+                            const all = entry?.models || [];
+                            const chatOnly = all.filter((m) => m.type === 'chat' || !m.type);
+                            const selectable = chatOnly.length ? chatOnly : all.filter((m) => m.type !== 'embedding');
+                            const hasCurrent = draft.model && selectable.some((m) => m.id === draft.model);
+                            return html`
+                              <div style="display:flex;flex-direction:column;gap:4px">
+                                ${selectable.length > 0 ? html`
+                                  <select
+                                    class="mono"
+                                    value=${draft.model}
+                                    onChange=${(e) => updateRoutineDraft(meta.id, { model: e.target.value })}
+                                  >
+                                    <option value="">-- 选择已获取模型 --</option>
+                                    ${draft.model && !hasCurrent ? html`<option value=${draft.model}>${draft.model}（当前自定义）</option>` : null}
+                                    ${selectable.map((m) => html`
+                                      <option value=${m.id}>
+                                        ${m.id}${m.name && m.name !== m.id ? ` · ${m.name}` : ''}
+                                      </option>
+                                    `)}
+                                  </select>
+                                ` : null}
+                                <input
+                                  class="mono"
+                                  placeholder=${selectable.length > 0 ? '或手动输入自定义模型 ID' : '例如 gemini-4-argon'}
+                                  value=${draft.model}
+                                  onInput=${(e) => updateRoutineDraft(meta.id, { model: e.target.value })}
+                                />
+                                ${entry?.error ? html`
+                                  <span style="font-size:11px;color:var(--warn, #e0a030)">自动拉取失败（可手动填写）：${entry.error}</span>
+                                ` : null}
+                              </div>
+                            `;
+                          })()}
+                      </div>
                       ${isAcp ? html`
                         <label class="field">
                           <span>思考档</span>

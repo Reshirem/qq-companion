@@ -31,6 +31,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [testResult, setTestResult] = useState(null);
+  const [gateModels, setGateModels] = useState({ providerId: '', loading: false, models: [], error: '' });
 
   const providers = statusData?.config?.providers || [];
   const gs = statusData?.scheduler?.gateStats || {};
@@ -74,6 +75,35 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
       roleWakeHint: g.roleWakeHint || '',
     });
   }, [statusData?.config?.decisionGate]);
+
+  async function loadGateModels(providerId, force = false) {
+    const pid = String(providerId || '').trim();
+    if (!pid) return;
+    setGateModels((prev) => ({
+      providerId: pid,
+      loading: true,
+      models: prev.providerId === pid ? prev.models : [],
+      error: '',
+    }));
+    try {
+      const res = await apiFetch(`/api/providers/models?id=${encodeURIComponent(pid)}${force ? '&refresh=1' : ''}`);
+      setGateModels((prev) => {
+        if (prev.providerId !== pid) return prev;
+        return {
+          providerId: pid,
+          loading: false,
+          models: Array.isArray(res?.models) ? res.models : [],
+          error: res?.ok ? '' : (res?.message || '拉取失败'),
+        };
+      });
+    } catch (err) {
+      setGateModels((prev) => (prev.providerId === pid ? { ...prev, loading: false, error: err.message } : prev));
+    }
+  }
+
+  useEffect(() => {
+    if (gateDraft?.providerId) void loadGateModels(gateDraft.providerId);
+  }, [gateDraft?.providerId]);
 
   function selectProviderForEdit(p) {
     setProvForm({
@@ -293,13 +323,23 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
                 </select>
               </label>
               <label class="field">
-                <span>主决策模型（支持自由填写或点下方快捷填入）</span>
-                <input class="mono" value=${gateDraft.model} onInput=${(e) => setGateDraft({ ...gateDraft, model: e.target.value })} />
+                <span>主决策模型（支持下拉选择、自由填写或点下方快捷填入）</span>
+                <input class="mono" list="gate-provider-models" value=${gateDraft.model} onInput=${(e) => setGateDraft({ ...gateDraft, model: e.target.value })} />
               </label>
               <label class="field">
                 <span>兜底决策模型（400 风控 / 429 限流时自动切换，留空禁用）</span>
-                <input class="mono" placeholder="例如 jev-1.14" value=${gateDraft.fallbackModel} onInput=${(e) => setGateDraft({ ...gateDraft, fallbackModel: e.target.value })} />
+                <input class="mono" list="gate-provider-models" placeholder="例如 jev-1.14" value=${gateDraft.fallbackModel} onInput=${(e) => setGateDraft({ ...gateDraft, fallbackModel: e.target.value })} />
               </label>
+              <datalist id="gate-provider-models">
+                ${[
+                  ...gateModels.models.filter((m) => m.type === 'decision'),
+                  ...gateModels.models.filter((m) => m.type !== 'decision' && m.type !== 'embedding'),
+                ].map((m) => html`
+                  <option value=${m.id}>
+                    ${m.type === 'decision' ? '[决策] ' : ''}${m.name && m.name !== m.id ? m.name : m.id}
+                  </option>
+                `)}
+              </datalist>
               <label class="field">
                 <span>忽略置信度阈值 / 上下文条数 / 超时(ms)</span>
                 <div class="topbar-group">
@@ -311,11 +351,33 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
             </div>
 
             <div class="topbar-group">
-              <span style="font-size:12px;color:var(--muted)">推荐模型快捷填：</span>
-              ${MODEL_PRESETS.map((m) => html`
-                <button class="btn sm" onClick=${() => setGateDraft({ ...gateDraft, model: m.id })}>${m.label}</button>
-              `)}
+              ${(() => {
+                const liveDecision = gateModels.models.filter((m) => m.type === 'decision');
+                const quickList = liveDecision.length
+                  ? liveDecision.map((m) => ({ id: m.id, label: m.name && m.name !== m.id ? `${m.id}（${m.name}）` : m.id }))
+                  : MODEL_PRESETS;
+                return html`
+                  <span style="font-size:12px;color:var(--muted)">
+                    ${liveDecision.length ? '已拉取决策模型：' : '推荐模型快捷填：'}
+                  </span>
+                  ${quickList.map((m) => html`
+                    <button class="btn sm" onClick=${() => setGateDraft({ ...gateDraft, model: m.id })}>${m.label}</button>
+                  `)}
+                  <button
+                    class="btn sm"
+                    disabled=${gateModels.loading}
+                    onClick=${() => loadGateModels(gateDraft.providerId, true)}
+                  >
+                    ${gateModels.loading ? '拉取中…' : `刷新模型列表${gateModels.models.length ? ` (${gateModels.models.filter((m) => m.type !== 'embedding').length})` : ''}`}
+                  </button>
+                `;
+              })()}
             </div>
+            ${gateModels.error ? html`
+              <div class="msg-meta" style="font-size:11.5px;color:var(--warn, #e0a030);margin-top:4px">
+                模型列表自动拉取失败（仍可手动填写）：${gateModels.error}
+              </div>
+            ` : null}
 
             <div class="check-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
               <label>

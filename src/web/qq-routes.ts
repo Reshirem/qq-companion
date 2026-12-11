@@ -7,7 +7,13 @@ import {
   type QQRemindersConfig,
 } from '../config.ts';
 import type { QQChannel } from '../qq/channel.ts';
-import { resolveProviderKeyInfo } from '../runtime/llm-providers.ts';
+import { syncManagedGrokModelConfig } from '../runtime/grok-acp.ts';
+import {
+  fetchProviderModels,
+  resolveProviderKeyInfo,
+  resolveProviderUrls,
+  type ProviderModelItem,
+} from '../runtime/llm-providers.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 import type { DecisionGate } from '../scheduler/decision-gate.ts';
 
@@ -26,6 +32,41 @@ const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
+const PROVIDER_MODELS_CACHE_TTL_MS = 10 * 60_000;
+const providerModelsCache = new Map<string, { fetchedAt: number; models: ProviderModelItem[] }>();
+
+function clearProviderModelsCache(providerId: string): void {
+  const prefix = `${providerId}|`;
+  for (const key of providerModelsCache.keys()) {
+    if (key.startsWith(prefix)) providerModelsCache.delete(key);
+  }
+}
+
+function getProviderModelsCacheKey(provider: LlmProviderConfig): string {
+  const urls = resolveProviderUrls(provider);
+  const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
+  return `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
+}
+
+/** Return cached metadata for a provider model, falling back to a brief upstream fetch on cache miss. */
+export async function resolveProviderModelMeta(
+  provider: LlmProviderConfig,
+  modelId: string,
+): Promise<ProviderModelItem | null> {
+  const cleanId = modelId.trim();
+  if (!cleanId) return null;
+  const cacheKey = getProviderModelsCacheKey(provider);
+  const cached = providerModelsCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < PROVIDER_MODELS_CACHE_TTL_MS) {
+    return cached.models.find((m) => m.id === cleanId) ?? null;
+  }
+  const result = await fetchProviderModels({ provider, timeoutMs: 6_000 });
+  if (result.ok) {
+    providerModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: result.models });
+    return result.models.find((m) => m.id === cleanId) ?? null;
+  }
+  return cached?.models.find((m) => m.id === cleanId) ?? null;
+}
 
 function parseQQIdList(input: unknown): string[] {
   const parts = Array.isArray(input)
@@ -243,6 +284,49 @@ export async function handleQQRoutes(
     return false;
   }
 
+  if (pathname === '/api/providers/models' && req.method === 'GET') {
+    const cfg = ctx.getConfig();
+    const id = String(url.searchParams.get('id') ?? '').trim().toLowerCase();
+    if (!id) {
+      ctx.sendJson(res, 400, { error: '请指定供应商 id' });
+      return true;
+    }
+    const provider = cfg.llmProviders.providers.find((p) => p.id === id);
+    if (!provider) {
+      ctx.sendJson(res, 404, { error: `未找到供应商「${id}」` });
+      return true;
+    }
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    const urls = resolveProviderUrls(provider);
+    const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
+    const cacheKey = `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
+    const cached = !forceRefresh ? providerModelsCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.fetchedAt < PROVIDER_MODELS_CACHE_TTL_MS) {
+      ctx.sendJson(res, 200, {
+        ok: true,
+        providerId: provider.id,
+        models: cached.models,
+        cached: true,
+        latencyMs: 0,
+        message: '',
+      });
+      return true;
+    }
+    const result = await fetchProviderModels({ provider });
+    if (result.ok) {
+      providerModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: result.models });
+    }
+    ctx.sendJson(res, 200, {
+      ok: result.ok,
+      providerId: provider.id,
+      models: result.models,
+      cached: false,
+      latencyMs: result.latencyMs,
+      message: result.message,
+    });
+    return true;
+  }
+
   if (pathname === '/api/providers' && req.method === 'POST') {
     const body = await ctx.readJsonBody(req);
     const cfg = ctx.getConfig();
@@ -290,6 +374,15 @@ export async function handleQQRoutes(
     const nextCfg: CompanionConfig = { ...cfg, llmProviders: { providers: nextList } };
     ctx.setConfig(nextCfg);
     saveConfig(ctx.rootDir, nextCfg);
+    clearProviderModelsCache(id);
+    if (nextCfg.grok.providerId === id && nextCfg.grok.model) {
+      try {
+        const meta = await resolveProviderModelMeta(nextEntry, nextCfg.grok.model);
+        syncManagedGrokModelConfig({ provider: nextEntry, modelId: nextCfg.grok.model, meta });
+      } catch (err) {
+        console.warn(`[providers] 同步主会话 ~/.grok/config.toml 模型块失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     ctx.sendJson(res, 200, { ok: true, providers: serializeSafeProviders(nextCfg) });
     return true;
   }
@@ -304,6 +397,10 @@ export async function handleQQRoutes(
     }
     if (cfg.llmProviders.providers.length <= 1) {
       ctx.sendJson(res, 400, { error: '至少保留一个供应商配置' });
+      return true;
+    }
+    if (cfg.grok.providerId === id) {
+      ctx.sendJson(res, 400, { error: `供应商「${id}」正被主会话使用，请先在对话页切回其他渠道后再删除` });
       return true;
     }
     if (cfg.decisionGate.providerId === id) {
@@ -321,6 +418,7 @@ export async function handleQQRoutes(
     const nextCfg: CompanionConfig = { ...cfg, llmProviders: { providers: nextList } };
     ctx.setConfig(nextCfg);
     saveConfig(ctx.rootDir, nextCfg);
+    clearProviderModelsCache(id);
     ctx.sendJson(res, 200, { ok: true, providers: serializeSafeProviders(nextCfg) });
     return true;
   }

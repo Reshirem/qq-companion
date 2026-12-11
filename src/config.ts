@@ -7,11 +7,26 @@ export type LlmProviderPreset = 'opencode-go' | 'opencode-console' | 'custom';
 
 export interface GrokConfig {
   cli: string;
+  providerId: string;
   model: string;
   reasoningEffort: ReasoningEffort;
   readOnlyGuard: boolean;
   compactPrompt: string;
   autoCompactTokens: number;
+}
+
+/** Stable profile key written under `[model."<key>"]` in `~/.grok/config.toml` for dynamic provider routing. */
+export function buildManagedGrokModelKey(providerId: string, modelId: string): string {
+  const cleanProvider = String(providerId ?? '').trim().toLowerCase();
+  const cleanModel = String(modelId ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!cleanProvider || !cleanModel) throw new Error('供应商 ID 与模型 ID 均不能为空');
+  return `${cleanProvider}--${cleanModel}`;
+}
+
+export function resolveActiveGrokModelId(grok: Pick<GrokConfig, 'providerId' | 'model'>): string {
+  const pid = String(grok.providerId ?? '').trim().toLowerCase();
+  const model = String(grok.model ?? '').trim();
+  return pid && model ? buildManagedGrokModelKey(pid, model) : model;
 }
 
 export interface QQRemindersConfig {
@@ -259,6 +274,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
   activeRole: '',
   grok: {
     cli: 'grok',
+    providerId: '',
     model: 'grok-4.7',
     reasoningEffort: 'low',
     readOnlyGuard: true,
@@ -531,6 +547,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
     activeRole: str(raw.activeRole),
     grok: {
       cli: str(rawGrok.cli, DEFAULT_CONFIG.grok.cli),
+      providerId: str(rawGrok.providerId).toLowerCase().slice(0, 64),
       model: str(rawGrok.model, DEFAULT_CONFIG.grok.model),
       reasoningEffort: normalizeEffort(rawGrok.reasoningEffort, DEFAULT_CONFIG.grok.reasoningEffort),
       readOnlyGuard: rawGrok.readOnlyGuard !== false,

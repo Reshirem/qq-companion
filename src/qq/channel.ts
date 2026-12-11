@@ -18,7 +18,6 @@ import {
 } from './model-view.ts';
 import { NativeQQ, type NativeQQHealth, type QQChatKind } from './native-qq.ts';
 import { openNativeReminders, type NativeRemindersStore, type ReminderRecord } from './native-reminders.ts';
-import type { PeopleStore } from './people.ts';
 
 export interface QQTransportLike extends EventEmitter {
   account: string;
@@ -95,7 +94,11 @@ export interface QQChannelOptions {
   getSecrets: () => readonly string[];
   transport?: QQTransportLike;
   openReminders?: (file: string) => NativeRemindersStore;
-  peopleStore?: PeopleStore;
+  resolvePeople?: (params: {
+    scopeKey: string;
+    messages: ReadonlyArray<ModelMessageView>;
+    selfUserId?: string;
+  }) => Record<string, Record<string, unknown>>;
   getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
   now?: () => number;
 }
@@ -126,7 +129,7 @@ export class QQChannel extends EventEmitter {
   private readonly getConfig: () => CompanionConfig;
   private readonly getSecrets: () => readonly string[];
   private readonly openRemindersFn: (file: string) => NativeRemindersStore;
-  private readonly peopleStore?: PeopleStore;
+  private readonly resolvePeople?: QQChannelOptions['resolvePeople'];
   private readonly getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
   private readonly nowFn: () => number;
   private readonly injectedTransport: boolean;
@@ -144,7 +147,7 @@ export class QQChannel extends EventEmitter {
     this.getConfig = options.getConfig;
     this.getSecrets = options.getSecrets;
     this.openRemindersFn = options.openReminders ?? openNativeReminders;
-    this.peopleStore = options.peopleStore;
+    this.resolvePeople = options.resolvePeople;
     this.getMemoryScopeMeta = options.getMemoryScopeMeta;
     this.nowFn = options.now ?? (() => Date.now());
     this.injectedTransport = Boolean(options.transport);
@@ -387,14 +390,6 @@ export class QQChannel extends EventEmitter {
     conv.lastMessageAt = Math.max(conv.lastMessageAt, time);
 
     const view = formatRawMessageForModel(ev, { selfId, ownerQQ: cfg.qq.ownerQQ, seq });
-    this.peopleStore?.observe({
-      userId,
-      key,
-      card: ev.sender?.card || (kind === 'group' ? ev.sender?.nickname : ''),
-      nickname: ev.sender?.nickname,
-      ignoreUserId: selfId,
-      now: time,
-    });
     conv.recentMessages.push(view);
     if (conv.recentMessages.length > 30) conv.recentMessages.shift();
     conv.readReferences.push({ messageId: msgId, seq });
@@ -551,15 +546,6 @@ export class QQChannel extends EventEmitter {
         conv.readReferences.push({ messageId: mid, seq: seqByMsgId.get(mid) });
         if (conv.readReferences.length > 200) conv.readReferences.shift();
       }
-      if (row.sender?.nickname || row.sender?.card) {
-        this.peopleStore?.observe({
-          userId: row.user_id ?? row.sender?.user_id,
-          key,
-          card: row.sender?.card || (kind === 'group' ? row.sender?.nickname : ''),
-          nickname: row.sender?.nickname,
-          ignoreUserId: selfId,
-        });
-      }
       const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: seqByMsgId.get(mid) });
       return { idx, rawId: mid, msg };
     });
@@ -620,10 +606,9 @@ export class QQChannel extends EventEmitter {
       this.reminders?.acknowledge(key, convMeta(conv), acked.map((r) => r.seq));
     }
 
-    const rawPeople = this.peopleStore?.resolveForMessages({
-      key,
+    const rawPeople = this.resolvePeople?.({
+      scopeKey: key,
       messages,
-      ownerQQ: cfg.qq.ownerQQ,
       selfUserId: selfId,
     });
     let people = rawPeople;

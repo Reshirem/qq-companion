@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, type CompanionConfig } from '../src/config.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
+import { fetchProviderModels, resolveProviderUrls } from '../src/runtime/llm-providers.ts';
 import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -347,4 +348,57 @@ test('DecisionGate injects base role card directly, isolates .ext.md, respects u
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('resolveProviderUrls derives /models URLs and fetchProviderModels normalizes, sorts, deduplicates, and redacts errors', async () => {
+  const baseProvider = makeConfig().llmProviders.providers[0];
+  assert.equal(
+    resolveProviderUrls({ ...baseProvider, preset: 'opencode-go' }).modelsUrl,
+    'https://opencode.ai/inference/go/openai/v1/models',
+  );
+  assert.equal(
+    resolveProviderUrls({ ...baseProvider, preset: 'opencode-console' }).modelsUrl,
+    'https://opencode.ai/inference/openai/v1/models',
+  );
+  assert.equal(
+    resolveProviderUrls({ ...baseProvider, preset: 'custom', baseUrl: 'https://relay.example/v1/chat/completions' }).modelsUrl,
+    'https://relay.example/v1/models',
+  );
+  assert.equal(
+    resolveProviderUrls({ ...baseProvider, preset: 'custom', baseUrl: '' }).modelsUrl,
+    '',
+  );
+
+  const okRes = await fetchProviderModels({
+    provider: { ...baseProvider, preset: 'opencode-go' },
+    fetchImpl: (async () =>
+      jsonResponse({
+        object: 'list',
+        data: [
+          { id: 'text-embedding-3-small', type: 'embedding' },
+          { id: 'jev-1.14', name: 'Jev 1.14', type: 'decision' },
+          { id: 'qwen4-max', name: 'Qwen4 Max', type: 'chat', limit: { context: 262144 } },
+          { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', type: 'chat' },
+          { id: 'qwen4-max', name: 'Duplicate', type: 'chat' },
+        ],
+      })) as typeof fetch,
+  });
+  assert.equal(okRes.ok, true);
+  assert.deepEqual(
+    okRes.models.map((m) => m.id),
+    ['deepseek-v4.1-flash', 'qwen4-max', 'jev-1.14', 'text-embedding-3-small'],
+  );
+  assert.equal(okRes.models[1].contextWindow, 262144);
+
+  const errRes = await fetchProviderModels({
+    provider: { ...baseProvider, preset: 'opencode-go' },
+    fetchImpl: (async () => new Response('invalid key oc_sk_secret_token_xyz', { status: 401 })) as typeof fetch,
+  });
+  assert.equal(errRes.ok, false);
+  assert.ok(!errRes.message.includes('oc_sk_secret_token_xyz'));
+
+  const noUrlRes = await fetchProviderModels({
+    provider: { ...baseProvider, preset: 'custom', baseUrl: '' },
+  });
+  assert.equal(noUrlRes.ok, false);
 });

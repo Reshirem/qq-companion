@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import {
   buildSystemPrompt,
+  resolveActiveGrokModelId,
   type CompanionConfig,
   type LifeRoutineId,
   type LifeRoutineScheduleConfig,
@@ -470,7 +471,7 @@ export class SoloLifeRunner extends EventEmitter {
       consecutiveErrors: this.consecutiveErrors,
       backoffUntil: this.backoffUntil,
       readOnlyGuard: cfg.autonomy.readOnlyGuard,
-      effectiveModel: cfg.autonomy.model || cfg.grok.model,
+      effectiveModel: cfg.autonomy.model || resolveActiveGrokModelId(cfg.grok),
       effectiveEffort: cfg.autonomy.reasoningEffort || cfg.grok.reasoningEffort,
     };
   }
@@ -544,7 +545,7 @@ export class SoloLifeRunner extends EventEmitter {
     ensureWorkspaceScaffold(bundle.workspaceDir);
 
     const promptInfo = buildSystemPrompt(this.rootDir, cfg, { includeExtended: false });
-    const model = cfg.autonomy.model || cfg.grok.model;
+    const model = cfg.autonomy.model || resolveActiveGrokModelId(cfg.grok);
     const reasoningEffort = cfg.autonomy.reasoningEffort || cfg.grok.reasoningEffort;
     const state = this.lifeStore.getState();
     const files = listWorkspaceFiles(bundle.workspaceDir).map((f) => f.path);
@@ -758,7 +759,7 @@ export class SoloLifeRunner extends EventEmitter {
         mcpServers: {},
       });
       ensureWorkspaceScaffold(bundle.workspaceDir);
-      const model = routineCfg.model || cfg.autonomy.model || cfg.grok.model;
+      const model = routineCfg.model || cfg.autonomy.model || resolveActiveGrokModelId(cfg.grok);
       const reasoningEffort = routineCfg.reasoningEffort || cfg.autonomy.reasoningEffort || cfg.grok.reasoningEffort;
       const rt = this.createRuntime({
         cli: cfg.grok.cli,

@@ -10,7 +10,6 @@ import { createMediaReferences, type MediaReferenceStore } from './media-refs.ts
 import { parseQQKey } from './message-reference.ts';
 import type { QQSegment, RawQQMessage } from './model-view.ts';
 import { NativeMediaBridge } from './native-media.ts';
-import type { PeopleStore } from './people.ts';
 
 export interface ReturnedMediaImage {
   index: number;
@@ -42,16 +41,14 @@ const MAX_MESSAGE_IMAGES = 5;
 export class QQMediaService {
   private readonly channel: QQChannel;
   private readonly marketStickers: MarketStickerStore;
-  private readonly peopleStore?: PeopleStore;
   private readonly nativeMedia: NativeMediaBridge;
   private readonly imageRefs: MediaReferenceStore;
   private readonly videoRefs: MediaReferenceStore;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(opts: { channel: QQChannel; marketStickers: MarketStickerStore; peopleStore?: PeopleStore; fetchImpl?: typeof fetch }) {
+  constructor(opts: { channel: QQChannel; marketStickers: MarketStickerStore; fetchImpl?: typeof fetch }) {
     this.channel = opts.channel;
     this.marketStickers = opts.marketStickers;
-    this.peopleStore = opts.peopleStore;
     this.nativeMedia = new NativeMediaBridge(() => this.channel.getMediaHost().getNativeQQ());
     this.imageRefs = createMediaReferences({ prefix: 'qqimg:' });
     this.videoRefs = createMediaReferences({ prefix: 'qqvid:', allowKinds: ['video'] });
@@ -399,7 +396,6 @@ export class QQMediaService {
     if (!transport?.getGroupMemberList) throw new Error('当前 QQ 通道不支持获取群成员');
     const limit = Math.min(100, Math.max(1, Number(params.limit) || 50));
     const list = await transport.getGroupMemberList(peerId);
-    this.peopleStore?.observeGroupMembers(key, list, host.getAccount());
     return {
       key,
       total: list.length,

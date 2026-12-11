@@ -5,6 +5,7 @@
   "activeRole": "",
   "grok": {
     "cli": "grok",
+    "providerId": "",
     "model": "grok-4.7",
     "reasoningEffort": "low",
     "readOnlyGuard": true,

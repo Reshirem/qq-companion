@@ -1,4 +1,4 @@
-import type { LlmProviderConfig, LlmProviderPreset } from '../config.ts';
+import type { LlmProviderConfig, LlmProviderPreset, ReasoningEffort } from '../config.ts';
 import type { TurnUsage } from './eval-store.ts';
 
 export type DecisionCallFailureKind = 'config' | 'policy' | 'rate_limit' | 'quota' | 'timeout' | 'error';
@@ -62,17 +62,27 @@ export function emptyUsage(): TurnUsage {
 export function resolveProviderUrls(provider: LlmProviderConfig): {
   systemOneUrl: string;
   chatCompletionsUrl: string;
+  modelsUrl: string;
   isOpenCode: boolean;
 } {
   const preset = PRESETS[provider.preset] ?? PRESETS.custom;
   if (provider.preset !== 'custom') {
-    return { systemOneUrl: preset.systemOneUrl, chatCompletionsUrl: preset.chatCompletionsUrl, isOpenCode: true };
+    return {
+      systemOneUrl: preset.systemOneUrl,
+      chatCompletionsUrl: preset.chatCompletionsUrl,
+      modelsUrl: preset.chatCompletionsUrl.replace(/\/chat\/completions$/i, '/models'),
+      isOpenCode: true,
+    };
   }
   const cleanSys = provider.systemOneUrl.trim().replace(/\/+$/, '');
   const cleanBase = provider.baseUrl.trim().replace(/\/+$/, '');
+  const chatCompletionsUrl = cleanBase
+    ? (/\/chat\/completions$/i.test(cleanBase) ? cleanBase : `${cleanBase}/chat/completions`)
+    : '';
   return {
     systemOneUrl: cleanSys ? (/\/systemone$/i.test(cleanSys) ? cleanSys : `${cleanSys}/systemone/v1/systemone`) : '',
-    chatCompletionsUrl: cleanBase ? (/\/chat\/completions$/i.test(cleanBase) ? cleanBase : `${cleanBase}/chat/completions`) : '',
+    chatCompletionsUrl,
+    modelsUrl: chatCompletionsUrl ? chatCompletionsUrl.replace(/\/chat\/completions$/i, '/models') : '',
     isOpenCode: false,
   };
 }
@@ -387,6 +397,118 @@ export async function callRoutineChatCompletion(opts: {
       text: '',
       usage: emptyUsage(),
       message: abortedByCaller ? 'canceled' : sanitizeSnippet(err instanceof Error ? err.message : String(err)),
+    };
+  }
+}
+
+export interface ProviderModelItem {
+  id: string;
+  name: string;
+  type: string;
+  ownedBy: string;
+  contextWindow: number;
+  vision: boolean;
+  efforts: ReasoningEffort[];
+}
+
+const SUPPORTED_GROK_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
+
+export interface ProviderModelsResult {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  models: ProviderModelItem[];
+  message: string;
+}
+
+const MODEL_TYPE_ORDER: Record<string, number> = {
+  chat: 0,
+  decision: 1,
+  embedding: 2,
+};
+
+/** Fetch available models from an OpenAI-compatible GET /models endpoint (incl. opencode-go / opencode-console). */
+export async function fetchProviderModels(opts: {
+  provider: LlmProviderConfig;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<ProviderModelsResult> {
+  const urls = resolveProviderUrls(opts.provider);
+  if (!urls.modelsUrl) {
+    return { ok: false, status: 0, latencyMs: 0, models: [], message: '该供应商未配置 OpenAI 兼容端点，无法拉取模型列表' };
+  }
+  const key = resolveProviderApiKey(opts.provider);
+  const timeoutMs = Math.max(2_000, Math.min(30_000, Math.round(opts.timeoutMs ?? 10_000)));
+  const doFetch = opts.fetchImpl ?? fetch;
+  const startedAt = Date.now();
+  try {
+    const res = await doFetch(urls.modelsUrl, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        'user-agent': 'qq-companion/0.1',
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const rawText = await res.text();
+    if (!res.ok) {
+      return { ok: false, status: res.status, latencyMs, models: [], message: classifyHttpError(res.status, rawText).message };
+    }
+    const parsed: unknown = JSON.parse(rawText);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data))
+        ? (parsed as { data: unknown[] }).data
+        : null;
+    if (!list) {
+      return { ok: false, status: res.status, latencyMs, models: [], message: '模型列表响应缺少 data 数组' };
+    }
+    const seen = new Set<string>();
+    const models: ProviderModelItem[] = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = entry as Record<string, unknown>;
+      const id = String(item.id ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const limitObj = item.limit && typeof item.limit === 'object' ? (item.limit as Record<string, unknown>) : null;
+      const ctxNum = Number(limitObj?.context ?? item.context_window ?? item.context_length ?? 0);
+      const modalitiesObj = item.modalities && typeof item.modalities === 'object' ? (item.modalities as Record<string, unknown>) : null;
+      const inputModalities = Array.isArray(modalitiesObj?.input) ? modalitiesObj.input : null;
+      const vision = inputModalities ? inputModalities.some((m) => String(m).toLowerCase().startsWith('image/')) : true;
+      const capsObj = item.capabilities && typeof item.capabilities === 'object' ? (item.capabilities as Record<string, unknown>) : null;
+      const reasoningObj = capsObj?.reasoning && typeof capsObj.reasoning === 'object' ? (capsObj.reasoning as Record<string, unknown>) : null;
+      const rawEfforts = Array.isArray(reasoningObj?.effort) ? reasoningObj.effort : [];
+      const efforts: ReasoningEffort[] = [];
+      for (const ef of rawEfforts) {
+        const cleanEf = String(ef ?? '').trim().toLowerCase() as ReasoningEffort;
+        if (SUPPORTED_GROK_EFFORTS.has(cleanEf) && !efforts.includes(cleanEf)) efforts.push(cleanEf);
+      }
+      models.push({
+        id,
+        name: String(item.name ?? '').trim() || id,
+        type: String(item.type ?? '').trim().toLowerCase(),
+        ownedBy: String(item.owned_by ?? '').trim(),
+        contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? Math.round(ctxNum) : 0,
+        vision,
+        efforts,
+      });
+    }
+    models.sort((a, b) => {
+      const oa = MODEL_TYPE_ORDER[a.type] ?? 0;
+      const ob = MODEL_TYPE_ORDER[b.type] ?? 0;
+      return oa !== ob ? oa - ob : a.id.localeCompare(b.id);
+    });
+    return { ok: true, status: res.status, latencyMs, models, message: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: Date.now() - startedAt,
+      models: [],
+      message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
     };
   }
 }

@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import type { ReasoningEffort } from '../config.ts';
+import { buildManagedGrokModelKey, type LlmProviderConfig, type ReasoningEffort } from '../config.ts';
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from './eval-store.ts';
+import { resolveProviderApiKey, resolveProviderUrls, type ProviderModelItem } from './llm-providers.ts';
 
 export type RuntimeConnectionState = 'stopped' | 'starting' | 'ready' | 'busy' | 'error';
 
@@ -382,6 +383,149 @@ export function syncSessionSummaryModel(cwd: string, sessionId: string, model: s
   } catch {
     return false;
   }
+}
+
+const MANAGED_MODEL_BEGIN = '# >>> qq-companion managed-provider-model (auto-synced on switch; do not edit manually) >>>';
+const MANAGED_MODEL_END = '# <<< qq-companion managed-provider-model <<<';
+const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+};
+
+export interface ManagedGrokModelInput {
+  provider: LlmProviderConfig;
+  modelId: string;
+  meta?: Partial<Pick<ProviderModelItem, 'name' | 'contextWindow' | 'vision' | 'efforts'>> | null;
+  sessionHeader?: string;
+}
+
+export interface ManagedGrokConfigSnapshot {
+  configPath: string;
+  profileKey: string;
+  changed: boolean;
+  previousExisted: boolean;
+  previousRaw: string;
+}
+
+function tomlBasicString(value: string): string {
+  return JSON.stringify(String(value ?? '').replace(/[\r\n]+/g, ' ').trim());
+}
+
+function stripManagedGrokModelBlock(raw: string): string {
+  const lf = raw.replace(/\r\n/g, '\n');
+  const start = lf.indexOf(MANAGED_MODEL_BEGIN);
+  if (start < 0) return lf;
+  const endMarkerIdx = lf.indexOf(MANAGED_MODEL_END, start);
+  const end = endMarkerIdx >= 0 ? endMarkerIdx + MANAGED_MODEL_END.length : lf.length;
+  const before = lf.slice(0, start).replace(/\n+$/, '');
+  const after = lf.slice(end).replace(/^\n+/, '');
+  if (!before && !after) return '';
+  if (!after) return `${before}\n`;
+  if (!before) return `${after}\n`;
+  return `${before}\n\n${after}`;
+}
+
+function formatManagedGrokModelBlock(input: ManagedGrokModelInput): { profileKey: string; block: string } {
+  const modelId = String(input.modelId ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!modelId) throw new Error('模型 ID 不能为空');
+  const urls = resolveProviderUrls(input.provider);
+  const baseUrl = urls.chatCompletionsUrl.replace(/\/chat\/completions$/i, '');
+  if (!baseUrl) {
+    throw new Error(`供应商「${input.provider.id}」未配置 OpenAI 兼容端点，无法注入 Grok CLI`);
+  }
+  const apiKey = resolveProviderApiKey(input.provider);
+  if (!apiKey && input.provider.preset !== 'custom') {
+    throw new Error(`供应商「${input.provider.id}」尚未配置 API Key，请先在「供应商与决策」填写`);
+  }
+  const profileKey = buildManagedGrokModelKey(input.provider.id, modelId);
+  const baseName = String(input.meta?.name ?? '').trim() || modelId;
+  const providerLabel = String(input.provider.name ?? '').trim() || input.provider.id;
+  const displayName = `${baseName} (${providerLabel})`;
+  const ctxRaw = Number(input.meta?.contextWindow ?? 0);
+  const contextWindow = Number.isFinite(ctxRaw) && ctxRaw >= 4_096 ? Math.min(2_000_000, Math.round(ctxRaw)) : 200_000;
+  const vision = input.meta?.vision !== false;
+  const efforts = Array.isArray(input.meta?.efforts) ? input.meta.efforts : [];
+
+  // Use chat_completions uniformly across dynamic providers (Grok CLI 1.0.106 requires `cached_tokens`
+  // on /v1/responses usage payloads, which breaks non-xAI OpenCode Go responses models).
+  const lines = [
+    MANAGED_MODEL_BEGIN,
+    `[model.${tomlBasicString(profileKey)}]`,
+    `model = ${tomlBasicString(modelId)}`,
+    `base_url = ${tomlBasicString(baseUrl)}`,
+    `name = ${tomlBasicString(displayName)}`,
+    ...(apiKey ? [`api_key = ${tomlBasicString(apiKey)}`] : []),
+    'api_backend = "chat_completions"',
+    `context_window = ${contextWindow}`,
+    'auto_compact_threshold_percent = 85',
+    `vision = ${vision ? 'true' : 'false'}`,
+  ];
+  if (efforts.length > 0) {
+    lines.push('reasoning_efforts = [');
+    for (const ef of efforts) {
+      lines.push(`  { id = ${tomlBasicString(ef)}, value = ${tomlBasicString(ef)}, label = ${tomlBasicString(EFFORT_LABELS[ef] ?? ef)} },`);
+    }
+    lines.push(']');
+  }
+  if (urls.isOpenCode) {
+    const sessionHeader = String(input.sessionHeader ?? 'qq-companion-main').replace(/[\r\n]+/g, '').trim() || 'qq-companion-main';
+    lines.push('');
+    lines.push(`[model.${tomlBasicString(profileKey)}.extra_headers]`);
+    lines.push(`"x-opencode-session" = ${tomlBasicString(sessionHeader)}`);
+  }
+  lines.push(MANAGED_MODEL_END);
+  return { profileKey, block: lines.join('\n') };
+}
+
+function writeFileAtomicUtf8(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Dynamically upsert (or remove when `input` is null) qq-companion's fenced `[model."<provider>--<model>"]`
+ * entry in user `~/.grok/config.toml` (Grok CLI 1.0.106 only loads custom `[model.*]` blocks from user config).
+ */
+export function syncManagedGrokModelConfig(
+  input: ManagedGrokModelInput | null,
+  grokHome = path.join(os.homedir(), '.grok'),
+): ManagedGrokConfigSnapshot {
+  const configPath = path.join(grokHome, 'config.toml');
+  const previousExisted = fs.existsSync(configPath);
+  const previousRaw = previousExisted ? fs.readFileSync(configPath, 'utf8') : '';
+  const eol = previousRaw.includes('\r\n') ? '\r\n' : '\n';
+  const stripped = stripManagedGrokModelBlock(previousRaw);
+
+  let profileKey = '';
+  let nextLf = stripped;
+  if (input) {
+    const rendered = formatManagedGrokModelBlock(input);
+    profileKey = rendered.profileKey;
+    const base = stripped.replace(/\n+$/, '');
+    nextLf = base ? `${base}\n\n${rendered.block}\n` : `${rendered.block}\n`;
+  }
+  const nextRaw = eol === '\r\n' ? nextLf.replace(/\n/g, '\r\n') : nextLf;
+  const changed = nextRaw !== previousRaw && (previousExisted || Boolean(nextRaw));
+  if (changed) {
+    writeFileAtomicUtf8(configPath, nextRaw);
+  }
+  return { configPath, profileKey, changed, previousExisted, previousRaw };
+}
+
+/** Restore `~/.grok/config.toml` to the snapshot captured right before a failed dynamic model switch. */
+export function restoreManagedGrokConfig(snapshot: ManagedGrokConfigSnapshot): void {
+  if (!snapshot.changed) return;
+  try {
+    if (snapshot.previousExisted) {
+      writeFileAtomicUtf8(snapshot.configPath, snapshot.previousRaw);
+    } else if (fs.existsSync(snapshot.configPath)) {
+      fs.unlinkSync(snapshot.configPath);
+    }
+  } catch {}
 }
 
 export class GrokAcpRuntime extends EventEmitter {
@@ -823,23 +967,37 @@ export class GrokAcpRuntime extends EventEmitter {
     }
   }
 
-  async setModel(model: string, reasoningEffort: ReasoningEffort): Promise<AcpStatusSnapshot> {
+  async setModel(
+    model: string,
+    reasoningEffort: ReasoningEffort,
+    options: { forceRestart?: boolean } = {},
+  ): Promise<AcpStatusSnapshot> {
     if (this.state === 'busy') {
       throw new Error('当前回合正在运行，请等待结束或先中止后再切换模型');
     }
     if (this.state === 'starting' || this.startPromise) {
       throw new Error('ACP 正在启动中，请稍候完成后再切换模型');
     }
-    const modelChanged = model !== this.opts.model;
+    const prevModel = this.opts.model;
+    const prevEffort = this.opts.reasoningEffort;
+    const modelChanged = model !== prevModel;
+    const shouldRestart = Boolean(options.forceRestart || modelChanged);
+    const canResumeRunning = (this.state === 'ready' && Boolean(this.sessionId)) || (this.state === 'error' && shouldRestart);
     this.opts.model = model;
     this.opts.reasoningEffort = reasoningEffort;
-    if (this.state === 'ready' && this.sessionId) {
-      if (modelChanged) {
-        // Cold-resume the same sessionId with updated default model + systemPromptOverride
-        // so Grok CLI switches models without discarding the role system prompt.
-        await this.start({ resetSession: false });
-      } else {
-        await this.applyReasoningEffort(reasoningEffort);
+    if (canResumeRunning) {
+      try {
+        if (shouldRestart) {
+          // Cold-resume the same sessionId so Grok CLI re-reads `~/.grok/config.toml` and
+          // switches models without discarding the role system prompt.
+          await this.start({ resetSession: false });
+        } else {
+          await this.applyReasoningEffort(reasoningEffort);
+        }
+      } catch (err) {
+        this.opts.model = prevModel;
+        this.opts.reasoningEffort = prevEffort;
+        throw err;
       }
     }
     this.emit('status', this.getStatus());

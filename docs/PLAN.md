@@ -46,7 +46,6 @@ flowchart LR
   Grok <-->|"--plugin-dir (免信任弹窗 + 只读守卫)"| MCP["stdio MCP (qq / memory / web)"]
   MCP --> QQ
   MCP --> Media["媒体规范化 / ffmpeg / 商城表情"]
-  MCP --> People["人物档案 (qq-people.json)"]
   MCP --> Mem["本地 Markdown 活页纸记忆 + SQLite FTS5"]
   MCP --> WebSearch["Tavily / DeepSeek / Bing 检索"]
   Runtime --> DB["SQLite (eval_turns)"]
@@ -89,11 +88,10 @@ flowchart LR
 - `src/qq/`（`card.ts`、`forward.ts`、`media-refs.ts`、`media-service.ts`、`native-media.ts`、`market-stickers.ts`）；
 - 决策门卫同步支持拉取未读图片/表情做多模态判断。
 
-### Phase 3（已完成）：本地活页纸长期记忆 + 人物档案 + 独立联网搜索
-- `src/memory/`（`store.ts`：以 `state/memory/` 纯 Markdown 为真源、SQLite FTS5 `trigram` + `LIKE` 回退派生索引、`mcp-server.ts` 4 个无 UUID 工具；已替代原外部 `A_Memorix` 双进程，聊天原文直接只读复用 `nt_msg.db`）；
-- `src/qq/people.ts` 人物档案（名片观察、别名识别、人工锁定、合并）；
+### Phase 3（已完成）：本地活页纸长期记忆 + 独立联网搜索
+- `src/memory/`（`store.ts`：以 `state/memory/` 纯 Markdown 为真源、SQLite FTS5 `trigram` + `LIKE` 回退派生索引、`mcp-server.ts` 4 个无 UUID 工具；`people/<userId>.md` 支持可选 frontmatter 身份字段并在读历史时轻量附带熟人提示，已合并移除原独立 `PeopleStore` / `qq-people.json` 与 `A_Memorix` 双进程，聊天原文直接只读复用 `nt_msg.db`）；
 - `src/web-search/`（Tavily / DeepSeek / Bing 检索与安全 `web_fetch`，2 个 MCP 工具）；
-- WebUI 提供独立面板：**对话**、**评估留底**、**QQ 通道**、**供应商与决策**、**商城表情**、**人物档案**、**长期记忆**（活页纸检索与在线编辑）、**运行与角色**（双文件字节拆分预览）。
+- WebUI 提供独立面板：**对话**、**评估留底**、**QQ 通道**、**供应商与决策**、**商城表情**、**长期记忆**（活页纸检索与在线编辑）、**后台任务**、**运行与角色**。
 
 ### Phase 4（进行中）：后台任务闭环与按需演进
 - **已落地（后台任务 + 固定定时维护 + `agy` 开发协作）**：`src/life/`（SQLite `self_intents` / `self_thoughts` / `self_state` / `proactive_log` / `life_routine_state` / `memory_scope_cursors` / `prompt_proposals`、独立一次性后台 ACP 运行器 `SoloLifeRunner`、7 工具 `life` MCP，独处不挂 `qq` 且仅加载基础角色卡）、两个独立于随机独处开关的每日固定无工具任务（`memory_consolidate.ts` 夜间只读增量爬楼整理活页纸、`prompt-optimizer.ts` 基于留底与反白熊守卫的自动局部修订与一键回滚，各自支持独立渠道/模型选择，覆写前落盘备份且不暴露于 WebUI）、`src/dev/`（SQLite `agy_jobs`、`AgyDevRunner`、5 工具 `dev` MCP **仅在号主/独处权限的后台 `solo` 轮次挂载**）、WebUI 侧栏更名为「**后台任务**」（含「定时与独处 / 开发协作 (agy)」子切页）。
