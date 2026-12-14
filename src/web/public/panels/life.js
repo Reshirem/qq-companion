@@ -590,7 +590,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                       </label>
                       <div class="topbar-group">
                         <span class="pill ${stMeta[1]}">${stMeta[0]}</span>
-                        ${snap ? html`<span class="pill mono">${snap.effectiveChannel} · ${snap.effectiveModel}</span>` : null}
+                        ${snap ? html`<span class="pill mono">${snap.effectiveChannel} · ${snap.effectiveModel}${snap.effectiveEffort && snap.effectiveEffort !== '—' && snap.effectiveEffort !== '默认' ? ` (${snap.effectiveEffort})` : ''}</span>` : null}
                         ${meta.id === 'memory_consolidate' && snap
                           ? html`<span class="pill mono">水位 ${snap.trackedScopeCount ?? 0} 会话</span>`
                           : null}
@@ -605,7 +605,7 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                       </div>
                     </div>
                     <div class="msg-meta" style="margin:4px 0 8px;font-size:12px">${meta.desc}</div>
-                    <div style="display:grid;grid-template-columns:120px 1.2fr 1.2fr ${isAcp ? '140px' : ''};gap:8px;align-items:end">
+                    <div style="display:grid;grid-template-columns:120px 1.2fr 1.2fr 140px;gap:8px;align-items:end">
                       <label class="field">
                         <span>每日时间</span>
                         <input
@@ -697,21 +697,19 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                             `;
                           })()}
                       </div>
-                      ${isAcp ? html`
-                        <label class="field">
-                          <span>思考档</span>
-                          <select
-                            value=${draft.reasoningEffort}
-                            onChange=${(e) => updateRoutineDraft(meta.id, { reasoningEffort: e.target.value })}
-                          >
-                            <option value="">继承默认</option>
-                            <option value="low">low</option>
-                            <option value="medium">medium</option>
-                            <option value="high">high</option>
-                            <option value="xhigh">xhigh</option>
-                          </select>
-                        </label>
-                      ` : null}
+                      <label class="field">
+                        <span>思考档</span>
+                        <select
+                          value=${draft.reasoningEffort}
+                          onChange=${(e) => updateRoutineDraft(meta.id, { reasoningEffort: e.target.value })}
+                        >
+                          <option value="">${isAcp ? '继承默认' : '默认（不传）'}</option>
+                          <option value="low">low</option>
+                          <option value="medium">medium</option>
+                          <option value="high">high</option>
+                          <option value="xhigh">xhigh</option>
+                        </select>
+                      </label>
                     </div>
                     ${meta.id === 'memory_consolidate' ? html`
                       <div style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)">

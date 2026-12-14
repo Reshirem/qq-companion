@@ -139,12 +139,19 @@ function extractUsage(rawUsage: unknown, latencyMs: number): TurnUsage {
   const oc = (u.opencode && typeof u.opencode === 'object' ? u.opencode : {}) as Record<string, unknown>;
   const ocTok = (oc.tokens && typeof oc.tokens === 'object' ? oc.tokens : {}) as Record<string, unknown>;
   const details = (u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object' ? u.prompt_tokens_details : {}) as Record<string, unknown>;
+  const compDetails = (
+    u.completion_tokens_details && typeof u.completion_tokens_details === 'object'
+      ? u.completion_tokens_details
+      : u.output_tokens_details && typeof u.output_tokens_details === 'object'
+        ? u.output_tokens_details
+        : {}
+  ) as Record<string, unknown>;
   const allowanceUsd = Number(oc.allowance ?? 0) || 0;
   return {
     inputTokens: Number(u.input_tokens ?? u.prompt_tokens ?? ocTok.input ?? 0) || 0,
     cachedReadTokens: Number(ocTok.cache_read ?? details.cached_tokens ?? 0) || 0,
     outputTokens: Number(u.output_tokens ?? u.completion_tokens ?? ocTok.output ?? 0) || 0,
-    reasoningTokens: 0,
+    reasoningTokens: Number(compDetails.reasoning_tokens ?? ocTok.reasoning ?? u.reasoning_tokens ?? 0) || 0,
     costUsdTicks: Math.round(allowanceUsd * 1e10),
     apiDurationMs: latencyMs,
   };
@@ -302,6 +309,9 @@ export async function callChatDecisionJson(opts: {
   }
 }
 
+export const DEFAULT_ROUTINE_MAX_TOKENS = 32_768;
+const ROUTINE_MAX_TOKENS_FALLBACKS = [16_384, 8_192, 4_096] as const;
+
 export interface RoutineChatCompletionResult {
   ok: boolean;
   kind?: DecisionCallFailureKind;
@@ -309,8 +319,52 @@ export interface RoutineChatCompletionResult {
   latencyMs: number;
   model: string;
   text: string;
+  thinkingText: string;
+  finishReason?: string;
   usage: TurnUsage;
   message: string;
+}
+
+function extractRoutineChoicePayload(choice: Record<string, unknown> | undefined): {
+  text: string;
+  thinkingText: string;
+  finishReason: string;
+} {
+  const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason.trim().toLowerCase() : '';
+  const msg = (choice?.message && typeof choice.message === 'object' ? choice.message : {}) as Record<string, unknown>;
+  const thinkingParts: string[] = [];
+  if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+    thinkingParts.push(msg.reasoning_content.trim());
+  } else if (typeof msg.reasoning === 'string' && msg.reasoning.trim()) {
+    thinkingParts.push(msg.reasoning.trim());
+  }
+
+  let rawContent = '';
+  if (typeof msg.content === 'string') {
+    rawContent = msg.content;
+  } else if (Array.isArray(msg.content)) {
+    const textParts: string[] = [];
+    for (const part of msg.content) {
+      if (!part || typeof part !== 'object') continue;
+      const p = part as Record<string, unknown>;
+      const pType = String(p.type ?? '').toLowerCase();
+      const pText = typeof p.text === 'string' ? p.text : typeof p.thinking === 'string' ? p.thinking : '';
+      if (!pText) continue;
+      if (pType === 'reasoning' || pType === 'thinking') thinkingParts.push(pText.trim());
+      else textParts.push(pText);
+    }
+    rawContent = textParts.join('');
+  }
+
+  let text = rawContent.trim();
+  if (!thinkingParts.length) {
+    const thinkTag = /^<think>([\s\S]*?)<\/think>\s*/i.exec(text);
+    if (thinkTag) {
+      if (thinkTag[1].trim()) thinkingParts.push(thinkTag[1].trim());
+      text = text.slice(thinkTag[0].length).trim();
+    }
+  }
+  return { text, thinkingText: thinkingParts.filter(Boolean).join('\n').trim(), finishReason };
 }
 
 /** Single-shot, tool-free OpenAI Chat Completions helper for background fixed routines. */
@@ -321,6 +375,7 @@ export async function callRoutineChatCompletion(opts: {
   userPrompt: string;
   timeoutMs: number;
   maxTokens?: number;
+  reasoningEffort?: ReasoningEffort | '';
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<RoutineChatCompletionResult> {
@@ -330,55 +385,95 @@ export async function callRoutineChatCompletion(opts: {
   const timeoutMs = Math.max(5_000, Math.min(900_000, Math.round(opts.timeoutMs || 180_000)));
 
   if (!urls.chatCompletionsUrl) {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', usage: emptyUsage(), message: '该供应商未配置 OpenAI 兼容端点' };
+    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), message: '该供应商未配置 OpenAI 兼容端点' };
   }
   if (!cleanModel) {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: '', text: '', usage: emptyUsage(), message: '未填写定时任务模型 ID' };
+    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: '', text: '', thinkingText: '', usage: emptyUsage(), message: '未填写定时任务模型 ID' };
   }
   if (!key && opts.provider.preset !== 'custom') {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', usage: emptyUsage(), message: '该供应商尚未配置 API Key' };
+    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), message: '该供应商尚未配置 API Key' };
   }
 
   const doFetch = opts.fetchImpl ?? fetch;
   const startedAt = Date.now();
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const combinedSignal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+  let effectiveMaxTokens = opts.maxTokens ?? DEFAULT_ROUTINE_MAX_TOKENS;
+  let sentEffort = SUPPORTED_GROK_EFFORTS.has(opts.reasoningEffort as ReasoningEffort)
+    ? (opts.reasoningEffort as ReasoningEffort)
+    : '';
+
   try {
-    const res = await doFetch(urls.chatCompletionsUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'user-agent': 'qq-companion/0.1',
-        ...(key ? { authorization: `Bearer ${key}` } : {}),
-        ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-routine' } : {}),
-      },
-      body: JSON.stringify({
-        model: cleanModel,
-        temperature: 0.2,
-        max_tokens: opts.maxTokens ?? 4096,
-        stream: false,
-        messages: [
-          { role: 'system', content: opts.systemPrompt },
-          { role: 'user', content: opts.userPrompt },
-        ],
-      }),
-      signal: combinedSignal,
-    });
+    let res!: Response;
+    let rawText = '';
+    for (let attempt = 0; attempt < 5; attempt++) {
+      res = await doFetch(urls.chatCompletionsUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'user-agent': 'qq-companion/0.1',
+          ...(key ? { authorization: `Bearer ${key}` } : {}),
+          ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-routine' } : {}),
+        },
+        body: JSON.stringify({
+          model: cleanModel,
+          temperature: 0.2,
+          max_tokens: effectiveMaxTokens,
+          ...(sentEffort ? { reasoning_effort: sentEffort } : {}),
+          stream: false,
+          messages: [
+            { role: 'system', content: opts.systemPrompt },
+            { role: 'user', content: opts.userPrompt },
+          ],
+        }),
+        signal: combinedSignal,
+      });
+      rawText = await res.text();
+      if (res.ok || res.status !== 400) break;
+      if (sentEffort && /reasoning[_\s-]?effort|unknown.*field|unrecognized.*field|extra_forbidden|unsupported.*parameter/i.test(rawText)) {
+        sentEffort = '';
+        continue;
+      }
+      if (
+        opts.maxTokens === undefined &&
+        /max_tokens|max_completion_tokens|completion\s+tokens|output\s+tokens|context[\s_]+length|maximum\s+context/i.test(rawText)
+      ) {
+        const nextCap = ROUTINE_MAX_TOKENS_FALLBACKS.find((cap) => cap < effectiveMaxTokens);
+        if (nextCap) {
+          effectiveMaxTokens = nextCap;
+          continue;
+        }
+      }
+      break;
+    }
+
     const latencyMs = Date.now() - startedAt;
-    const rawText = await res.text();
     if (!res.ok) {
-      return { ok: false, status: res.status, latencyMs, model: cleanModel, text: '', usage: emptyUsage(), ...classifyHttpError(res.status, rawText) };
+      return { ok: false, status: res.status, latencyMs, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), ...classifyHttpError(res.status, rawText) };
     }
     const data = JSON.parse(rawText) as Record<string, unknown>;
     const usage = extractUsage(data.usage, latencyMs);
     const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const content = (choices[0]?.message as Record<string, unknown> | undefined)?.content;
-    const text = typeof content === 'string' ? content.trim() : '';
-    if (!text) {
-      return { ok: false, kind: 'error', status: res.status, latencyMs, model: cleanModel, text: '', usage, message: '模型返回空内容' };
+    const { text, thinkingText, finishReason } = extractRoutineChoicePayload(choices[0]);
+    if (finishReason === 'length' || finishReason === 'max_tokens') {
+      return {
+        ok: false,
+        kind: 'error',
+        status: res.status,
+        latencyMs,
+        model: cleanModel,
+        text,
+        thinkingText,
+        finishReason,
+        usage,
+        message: `模型输出触及 token 上限被截断（max_tokens=${effectiveMaxTokens}${usage.outputTokens ? `, output=${usage.outputTokens}` : ''}）`,
+      };
     }
-    return { ok: true, status: res.status, latencyMs, model: cleanModel, text, usage, message: '' };
+    if (!text) {
+      return { ok: false, kind: 'error', status: res.status, latencyMs, model: cleanModel, text: '', thinkingText, finishReason, usage, message: '模型返回空内容' };
+    }
+    return { ok: true, status: res.status, latencyMs, model: cleanModel, text, thinkingText, finishReason, usage, message: '' };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
     const abortedByCaller = Boolean(opts.signal?.aborted);
@@ -395,6 +490,7 @@ export async function callRoutineChatCompletion(opts: {
       latencyMs,
       model: cleanModel,
       text: '',
+      thinkingText: '',
       usage: emptyUsage(),
       message: abortedByCaller ? 'canceled' : sanitizeSnippet(err instanceof Error ? err.message : String(err)),
     };

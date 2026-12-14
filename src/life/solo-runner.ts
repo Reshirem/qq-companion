@@ -403,7 +403,7 @@ export class SoloLifeRunner extends EventEmitter {
         return {
           effectiveChannel: provider ? `${provider.name} (${provider.id})` : `未知供应商 (${rc.providerId})`,
           effectiveModel: rc.model || '（未填写）',
-          effectiveEffort: '—',
+          effectiveEffort: rc.reasoningEffort || '默认',
         };
       }
       return {
@@ -717,6 +717,7 @@ export class SoloLifeRunner extends EventEmitter {
           const res = await callRoutineChatCompletion({
             provider,
             model: routineCfg.model,
+            reasoningEffort: routineCfg.reasoningEffort,
             systemPrompt: params.systemPrompt,
             userPrompt: params.userPrompt,
             timeoutMs: cfg.autonomy.timeoutMs,
@@ -730,11 +731,13 @@ export class SoloLifeRunner extends EventEmitter {
               sessionId: params.sessionLabel,
               trigger: params.trigger,
               model: res.model || routineCfg.model,
-              reasoningEffort: routineCfg.providerId,
+              reasoningEffort: routineCfg.reasoningEffort
+                ? `${routineCfg.providerId}:${routineCfg.reasoningEffort}`
+                : routineCfg.providerId,
               roleName: cfg.activeRole,
               promptPreview: params.userPrompt.slice(0, 600),
               assistantText: res.text,
-              thinkingText: '',
+              thinkingText: res.thinkingText,
               toolCalls: [],
               stopReason: canceled ? 'canceled' : res.ok ? 'end_turn' : 'error',
               errorText: canceled ? '已手动中止' : res.ok ? '' : res.message,

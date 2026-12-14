@@ -16,6 +16,7 @@ import {
 } from '../src/config.ts';
 import {
   isRoutineDueToday,
+  parseConsolidateOutput,
   type ConsolidateQQChannelLike,
 } from '../src/life/memory-consolidate.ts';
 import { rollbackPromptChange, runPromptOptimize } from '../src/life/prompt-optimizer.ts';
@@ -540,7 +541,7 @@ test('SoloLifeRunner runs memory_consolidate with no_tools guard, whitelist filt
     assert.ok(r1.error.includes('group:10001'));
     assert.ok(r1.error.includes('group:10002'));
 
-    // 2. External provider path + useGroupWhitelist: true only processes group:10002 and creates disk backup on overwrite
+    // 2. External provider path + sentinel-block protocol + reasoningEffort/max_tokens step-down + finish_reason=length truncation guard
     memoryStore.writeDoc('group:10002', '# 群聊笔记：10002\n\n- 旧事项\n');
     cfg = {
       ...cfg,
@@ -563,12 +564,17 @@ test('SoloLifeRunner runs memory_consolidate with no_tools guard, whitelist filt
             ...cfg.autonomy.routines.memory_consolidate,
             providerId: 'custom-llm',
             model: 'fast-note-model',
+            reasoningEffort: 'low',
             useGroupWhitelist: true,
             groups: ['10002'],
           },
         },
       },
     };
+
+    // First external run returns finish_reason='length' -> must abort write, keep cursor at '20', and record thinkingText/reasoningTokens
+    let simulateLengthTruncation = true;
+    const seenRequestBodies: Array<Record<string, unknown>> = [];
     const seenPrompts: string[] = [];
     const extRunner = new SoloLifeRunner({
       rootDir: tmpDir,
@@ -578,42 +584,155 @@ test('SoloLifeRunner runs memory_consolidate with no_tools guard, whitelist filt
       qqChannel: fakeQQ,
       evalStore,
       fetchImpl: (async (_url, init) => {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ content: string }> };
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> & { messages: Array<{ content: string }> };
+        seenRequestBodies.push(body);
+        if (simulateLengthTruncation) {
+          return new Response(
+            JSON.stringify({
+              choices: [{
+                finish_reason: 'length',
+                message: {
+                  reasoning_content: '思考了太久把配额吃光了',
+                  content: '<<<SUMMARY>>>\n半截输出\n<<<SCOPE>>>\n# 群聊笔记：10002',
+                },
+              }],
+              usage: {
+                prompt_tokens: 9000,
+                completion_tokens: 32768,
+                completion_tokens_details: { reasoning_tokens: 32750 },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        // Exercise HTTP 400 fallback for unsupported reasoning_effort and oversized max_tokens (32768 -> 16384 -> 8192)
+        if (body.reasoning_effort !== undefined) {
+          return new Response('{"error":"unknown parameter reasoning_effort"}', { status: 400 });
+        }
+        if (Number(body.max_tokens) > 8192) {
+          return new Response('{"error":"max_tokens must be <= 8192"}', { status: 400 });
+        }
         seenPrompts.push(body.messages[1].content);
         return new Response(
           JSON.stringify({
             choices: [{
+              finish_reason: 'stop',
               message: {
-                content: JSON.stringify({
-                  scopeContent: '# 群聊笔记：10002\n\n- 旧事项\n- 2026-12-10: 周末打怪猎 (id:21)',
-                  peopleSections: { '20002': { scopeNote: '爱打怪猎' } },
-                  diaryLines: [],
-                  summary: '记录怪猎约定',
-                }),
+                reasoning_content: '提炼怪猎约定与人物印象',
+                content: [
+                  '<<<SUMMARY>>>',
+                  '记录怪猎约定',
+                  '<<<SCOPE>>>',
+                  '# 群聊笔记：10002',
+                  '',
+                  '- 旧事项',
+                  '- 2026-12-10: 周末打"怪猎" C:\\Games\\MH (id:21)',
+                  '<<<PERSON:20002|impression>>>',
+                  '动作游戏常客',
+                  '<<<PERSON:20002|note>>>',
+                  '爱打"怪猎"',
+                  '<<<END>>>',
+                ].join('\n'),
               },
             }],
+            usage: {
+              prompt_tokens: 1200,
+              completion_tokens: 420,
+              completion_tokens_details: { reasoning_tokens: 300 },
+            },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       }) as typeof fetch,
     });
 
+    const rTrunc = await extRunner.runRoutineNow('memory_consolidate');
+    assert.equal(rTrunc.status, 'error');
+    assert.ok(rTrunc.error.includes('截断'));
+    assert.equal(seenRequestBodies[0].max_tokens, 32768);
+    assert.equal(seenRequestBodies[0].reasoning_effort, 'low');
+    assert.equal(lifeStore.getMemoryScopeCursor('group:10002')?.lastNativeId, '20');
+
+    simulateLengthTruncation = false;
+    seenRequestBodies.length = 0;
     const r2 = await extRunner.runRoutineNow('memory_consolidate');
     assert.equal(r2.status, 'ok');
+    // 1st attempt: 32768 + low -> 400 strip effort; 2nd: 32768 -> 400 step to 16384; 3rd: 16384 -> 400 step to 8192; 4th: 8192 -> 200
+    assert.deepEqual(
+      seenRequestBodies.map((b) => [b.max_tokens, b.reasoning_effort ?? '']),
+      [
+        [32768, 'low'],
+        [32768, ''],
+        [16384, ''],
+        [8192, ''],
+      ],
+    );
     assert.equal(seenPrompts.length, 1);
     assert.ok(seenPrompts[0].includes('group:10002'));
     assert.equal(lifeStore.getMemoryScopeCursor('group:10002')?.lastNativeId, '21');
     assert.equal(lifeStore.getMemoryScopeCursor('group:10001')?.lastNativeId, '10');
-    assert.ok(memoryStore.readRawRel('people/20002.md').includes('爱打怪猎'));
+    assert.ok(memoryStore.readRawRel('scopes/group-10002.md').includes('周末打"怪猎" C:\\Games\\MH'));
+    assert.ok(memoryStore.readRawRel('people/20002.md').includes('爱打"怪猎"'));
+    assert.ok(memoryStore.readRawRel('people/20002.md').includes('动作游戏常客'));
     const backupDirs = fs.readdirSync(path.join(tmpDir, 'state', 'memory-backups'));
     assert.ok(backupDirs.length >= 1);
-    assert.ok(evalStore.listTurns({ trigger: 'memory-consolidate' }).total >= 1);
+    const consolidateTurns = evalStore.listTurns({ trigger: 'memory-consolidate' }).items;
+    assert.ok(consolidateTurns.length >= 2);
+    assert.equal(consolidateTurns[0].thinkingText, '提炼怪猎约定与人物印象');
+    assert.equal(consolidateTurns[0].usage.reasoningTokens, 300);
   } finally {
     memoryStore.close();
     lifeStore.close();
     evalStore.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('parseConsolidateOutput parses zero-escape sentinel blocks, strips think/code wrappers, rejects truncated or malformed headers, and stays compatible with legacy JSON', () => {
+  // 1. Unchanged fast-path inside <think> and outer fence
+  const unchanged = parseConsolidateOutput(
+    '<think>无需更新</think>\n```text\n<<<SUMMARY>>>\n无新增长期信息\n<<<SCOPE>>>\nUNCHANGED\n<<<END>>>\n```',
+  );
+  assert.equal(unchanged.scopeContent, null);
+  assert.deepEqual(unchanged.peopleSections, {});
+  assert.deepEqual(unchanged.diaryLines, []);
+  assert.equal(unchanged.summary, '无新增长期信息');
+
+  // 2. Multi-line raw quotes, backslashes, DELETE person note, and diary lines
+  const rich = parseConsolidateOutput([
+    '<<<SUMMARY>>>',
+    '整理群梗与旧事归档',
+    '<<<SCOPE>>>',
+    '# 会话笔记：group:10002',
+    '',
+    '- 原话含双引号 "hello" 与路径 D:\\Work\\test，无需 JSON 转义',
+    '<<<PERSON:20002|impression>>>',
+    'UNCHANGED',
+    '<<<PERSON:20002|note>>>',
+    'DELETE',
+    '<<<DIARY>>>',
+    '- 2026-11-20 [group:10002]: 旧活动完结',
+    'NONE',
+    '<<<END>>>',
+  ].join('\n'));
+  assert.ok(rich.scopeContent?.includes('"hello" 与路径 D:\\Work\\test'));
+  assert.deepEqual(rich.peopleSections, { '20002': { scopeNote: null } });
+  assert.deepEqual(rich.diaryLines, ['- 2026-11-20 [group:10002]: 旧活动完结']);
+
+  // 3. Missing <<<END>>> (truncated output) and malformed <<<PERSON:nickname|note>>> must throw
+  assert.throws(
+    () => parseConsolidateOutput('<<<SUMMARY>>>\n半截\n<<<SCOPE>>>\n# 笔记\n- 条目'),
+    /缺少 <<<END>>>/,
+  );
+  assert.throws(
+    () => parseConsolidateOutput('<<<SUMMARY>>>\n错头\n<<<SCOPE>>>\nUNCHANGED\n<<<PERSON:小明|note>>>\n内容\n<<<END>>>'),
+    /无效分块头/,
+  );
+
+  // 4. Legacy JSON fallback remains intact
+  const legacy = parseConsolidateOutput('{"scopeContent":null,"peopleSections":{},"diaryLines":[],"summary":"兼容旧JSON"}');
+  assert.equal(legacy.scopeContent, null);
+  assert.equal(legacy.summary, '兼容旧JSON');
 });
 
 test('runPromptOptimize enforces thresholds and proposal guards, auto-applies with full backup, rolls back cleanly, and blocks re-applying rolled-back patch', async () => {
