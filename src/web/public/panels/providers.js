@@ -408,7 +408,9 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
             ${testResult ? html`
               <div class=${testResult.ok ? 'ok-banner' : 'error-banner'}>
                 ${testResult.ok
-                  ? `连通正常（协议 ${testResult.protocol} · 模型 ${testResult.model} · 耗时 ${testResult.latencyMs}ms · 样例判定 ${testResult.action} / conf=${Number(testResult.confidence).toFixed(2)}）`
+                  ? (testResult.protocol === 'chat_completions'
+                      ? `连通正常（协议 ${testResult.protocol} · 模型 ${testResult.model} · 耗时 ${testResult.latencyMs}ms · 样例判定 ${testResult.action}${testResult.reason ? `（${testResult.reason}）` : ''}${testResult.summary ? ` · 摘要：${testResult.summary}` : ''}）`
+                      : `连通正常（协议 ${testResult.protocol} · 模型 ${testResult.model} · 耗时 ${testResult.latencyMs}ms · 样例判定 ${testResult.action} / conf=${Number(testResult.confidence).toFixed(2)}）`)
                   : `连通失败（协议 ${testResult.protocol} · 模型 ${testResult.model} · ${testResult.latencyMs}ms）：${testResult.message}`}
               </div>
             ` : null}

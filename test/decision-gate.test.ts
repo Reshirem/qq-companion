@@ -124,7 +124,7 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
       const isSystemOne = urlStr.includes('/systemone');
       if (scenario === 'primary_ignore') {
         assert.equal(isSystemOne, false);
-        return chatJsonResponse('{"action":"ignore","reason":"只是在玩梗","topic":""}', {
+        return chatJsonResponse('{"summary":"","action":"ignore","reason":"只是在玩梗"}', {
           prompt_tokens: 200,
           completion_tokens: 18,
           opencode: { allowance: 0.00002 },
@@ -132,7 +132,17 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
       }
       if (scenario === 'primary_wake_machine_reason') {
         assert.equal(isSystemOne, false);
-        return chatJsonResponse('{"action":"wake","reason":"systemone:wake","topic":"还在对一局游戏的输赢"}');
+        return jsonResponse({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                reasoning: '群里继续追问上一局输赢，需要角色回应。',
+                content: '{"summary":"还在对一局游戏的输赢","action":"wake","reason":"systemone:wake"}',
+              },
+            },
+          ],
+        });
       }
       if (scenario === 'primary_bad_json_fb_low_conf_ignore') {
         if (!isSystemOne) return chatJsonResponse('not valid json');
@@ -154,7 +164,7 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
     }) as typeof fetch,
   });
 
-  // 1) Primary chat-gate: sends reasoning_effort="minimal", max_tokens=256, no images, direct ignore even with ignoreConfidence=0.99
+  // 1) Primary chat-gate: sends reasoning_effort="minimal", max_tokens=1024, no images, direct ignore even with ignoreConfidence=0.99
   scenario = 'primary_ignore';
   const r1 = await gate.evaluateGroupWake({
     scopeKey: 'group:12345',
@@ -170,7 +180,7 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
   assert.equal(requests[0].headers['x-opencode-session'], 'qq-companion-decision-gate');
   assert.equal(requests[0].body.model, 'muse-ember-1.1');
   assert.equal(requests[0].body.temperature, 0);
-  assert.equal(requests[0].body.max_tokens, 256);
+  assert.equal(requests[0].body.max_tokens, 1024);
   assert.equal(requests[0].body.reasoning_effort, 'minimal');
   assert.deepEqual(requests[0].body.response_format, { type: 'json_object' });
   const msgs0 = requests[0].body.messages as Array<{ role: string; content: unknown }>;
@@ -181,9 +191,10 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
   assert.equal(r1.usedModel, 'muse-ember-1.1');
   assert.equal(r1.usedFallback, false);
   assert.equal(r1.reason, '只是在玩梗');
-  assert.equal(r1.topic, '');
+  assert.equal(r1.summary, '');
+  assert.equal(r1.summaryUpdated, true);
 
-  // 2) Machine-tag reason from chat-gate is stripped to empty string
+  // 2) Machine-tag reason stripped, priorSummary + age appear in wire AND eval_turns promptPreview, thinkingText saved
   scenario = 'primary_wake_machine_reason';
   const r2 = await gate.evaluateGroupWake({
     scopeKey: 'group:12345',
@@ -192,14 +203,16 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
     messages: [{ messageId: 'id:2', userId: '20002', sender: '甲', text: '你觉得这个咋样', time: Date.now() }],
     lastAiReplyAgo: '40s',
     roleName: '小热狗',
-    priorTopic: '刚才还在聊午饭吃什么',
+    priorSummary: '刚才还在聊午饭吃什么',
+    priorSummaryAge: '2m',
   });
   const priorMsgs = requests.at(-1)?.body.messages as Array<{ content: string }>;
-  assert.ok(String(priorMsgs[1].content).includes('【上一轮留下的话题】刚才还在聊午饭吃什么'));
+  assert.ok(String(priorMsgs[1].content).includes('【上轮群聊摘要（2m前）】\n刚才还在聊午饭吃什么'));
   assert.equal(r2.shouldWake, true);
   assert.equal(r2.usedFallback, false);
   assert.equal(r2.reason, '');
-  assert.equal(r2.topic, '还在对一局游戏的输赢');
+  assert.equal(r2.summary, '还在对一局游戏的输赢');
+  assert.equal(r2.summaryUpdated, true);
 
   // 3) Invalid JSON on primary -> falls back to System One jev-1.14; ignore below ignoreConfidence lets through
   cfg = makeConfig({ dryRun: false, ignoreConfidence: 0.78 });
@@ -212,16 +225,19 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
     messages: [{ messageId: 'id:3', userId: '20002', sender: '甲', text: '继续聊刚才那个', time: Date.now() }],
     lastAiReplyAgo: '45s',
     roleName: '小热狗',
+    priorSummary: '旧摘要不应送进备用路径',
   });
   assert.equal(requests.length - reqBefore3, 2);
   assert.ok(requests[reqBefore3].url.endsWith('/chat/completions'));
   assert.ok(requests[reqBefore3 + 1].url.endsWith('/systemone'));
+  assert.ok(!String(requests[reqBefore3 + 1].body.state).includes('旧摘要不应送进备用路径'));
   assert.equal(requests[reqBefore3 + 1].body.model, 'jev-1.14');
   assert.equal(r3.usedFallback, true);
   assert.equal(r3.usedModel, 'jev-1.14');
   assert.equal(r3.shouldSuppress, false);
   assert.equal(r3.shouldWake, true);
-  assert.equal(r3.topic, '');
+  assert.equal(r3.summary, '');
+  assert.equal(r3.summaryUpdated, false);
 
   // 4) HTTP 500 on primary -> falls back to System One jev-1.14; ignore >= ignoreConfidence suppresses
   scenario = 'primary_500_fb_high_conf_ignore';
@@ -283,11 +299,15 @@ test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confid
   assert.ok(logged.items[0].assistantText.includes('fallback=false'));
   assert.ok(logged.items[1].assistantText.includes('fallback=true') && logged.items[1].assistantText.includes('model=jev-1.14'));
   assert.ok(logged.items[2].assistantText.includes('fallback=true') && logged.items[2].assistantText.includes('model=jev-1.14'));
+  // r2 is logged.items[4]: verify promptPreview contains the rolling summary block and thinkingText was recorded
+  assert.ok(logged.items[4].promptPreview.includes('【上轮群聊摘要（2m前）】\n刚才还在聊午饭吃什么'));
+  assert.ok(logged.items[4].thinkingText.includes('继续追问上一局输赢'));
+  assert.ok(logged.items[4].assistantText.includes('摘要：还在对一局游戏的输赢'));
   assert.ok(logged.items[5].assistantText.includes('fallback=false') && logged.items[5].assistantText.includes('model=muse-ember-1.1'));
   store.close();
 });
 
-test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on error', async () => {
+test('DecisionGate supports custom OpenAI JSON endpoint, plain key-value fallback, and fails open safely on error', async () => {
   const store = new EvalStore(':memory:');
   const customCfg = makeConfig(
     { model: 'qwen-flash', fallbackModel: '' },
@@ -295,12 +315,13 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
   );
 
   const seenBodies: Array<Record<string, unknown>> = [];
+  let replyText = '{"summary":"群友互道早安","action":"ignore","reason":"纯水群"}';
   const okGate = new DecisionGate({
     getConfig: () => customCfg,
     evalStore: store,
     fetchImpl: (async (_url, init) => {
       seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-      return chatJsonResponse('{"action":"ignore","reason":"纯水群"}', { prompt_tokens: 150, completion_tokens: 20 });
+      return chatJsonResponse(replyText, { prompt_tokens: 150, completion_tokens: 20 });
     }) as typeof fetch,
   });
   const r1 = await okGate.evaluateGroupWake({
@@ -313,8 +334,25 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
   });
   assert.equal(r1.shouldSuppress, true);
   assert.equal(r1.reason, '纯水群');
+  assert.equal(r1.summary, '群友互道早安');
   assert.equal(seenBodies[0].reasoning_effort, 'minimal');
-  assert.equal(seenBodies[0].max_tokens, 256);
+  assert.equal(seenBodies[0].max_tokens, 1024);
+
+  // Plain key-value fallback when a custom model ignores JSON mode
+  replyText = 'summary: 群里在约晚上打游戏\naction: wake\nreason: 邀请一起联机';
+  const rPlain = await okGate.evaluateGroupWake({
+    scopeKey: 'group:55555',
+    mode: 'cold',
+    unreadCount: 1,
+    messages: [{ messageId: 'id:10b', userId: '30001', sender: '丙', text: '晚上来一局吗', time: Date.now() }],
+    lastAiReplyAgo: '',
+    roleName: '小热狗',
+  });
+  assert.equal(rPlain.shouldWake, true);
+  assert.equal(rPlain.summary, '群里在约晚上打游戏');
+  assert.equal(rPlain.reason, '邀请一起联机');
+  assert.equal(rPlain.summaryUpdated, true);
+  replyText = '{"summary":"","action":"ignore","reason":"纯水群"}';
 
   // Network error with no System One fallback -> fail-open & logged with fallback=false
   const errGate = new DecisionGate({

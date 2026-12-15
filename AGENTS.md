@@ -68,7 +68,7 @@
   - 好友申请与群邀请（`request:friend` / `request:group_invite`）只以元数据唤醒主会话（flag 去重，不带昵称/留言）；主会话经 `qq_list/handle_friend_request`、`qq_list/handle_group_invite` 处理，处理时目标必须在实时列表内，`remark`/`reason` 过长度与出站密钥检查；群邀请列表合并系统通知与私聊邀群卡片并过滤已加入群。
 - **注意调度与决策门控（`src/scheduler/`、`src/runtime/llm-providers.ts`）**
   - `P1`（私聊 / `@` / `reply` / 角色名 / 关键词 / 戳一戳）直通主模型，完全绕过防抖与门控；`P2` 热群防抖（`hotWindowMs`，同段内隔 `hotRearmMs` 再问）；`P3` 按 `coldQuietMs` 或 `coldMessageThreshold` 先到先问，问完清零，热窗口内不计数。
-  - `DecisionGate` 主路径经 `chat-gate.ts` 调 OpenAI 兼容补全（默认 `muse-ember-1.1`，固定 `reasoning_effort: "minimal"`、`max_tokens: 256`、不送图），动作直接生效不看 `ignoreConfidence`；仅失败回落 `callSystemOneDecision`（默认 `jev-1.14`，消费 `answers.action.{choice,confidence}`，`ignore` 仅 `confidence >= ignoreConfidence` 拦截，图只送备用且 `jev-` 不送图）。
+  - `DecisionGate` 主路径经 `chat-gate.ts` 调 OpenAI 兼容补全（默认 `muse-ember-1.1`，`reasoning_effort: "minimal"`、`max_tokens: 1024`、不送图），先产 `summary`（≤100 字，20 分钟 TTL 带新鲜度入下轮，留底原样记 `promptPreview` 与 `thinkingText`）再判 `action`（支持 JSON 与键值行解析），动作直接生效不看 `ignoreConfidence`；仅失败回落 `callSystemOneDecision`（默认 `jev-1.14`，消费 `answers.action.{choice,confidence}`，`ignore` 仅 `confidence >= ignoreConfidence` 拦截，图只送备用且 `jev-` 不送图）。
   - 门控输入匿名化为 `群友1..N`，默认截最近 `contextMessages`（10）条、总长 ≤ `2200` 字符；双文件卡：`roles/<名>.md`（SFW 基础卡，前台/后台/门卫共用）+ 可选 `.ext.md`（**仅前台加载**，空即 `hasExtended: false`）；门卫按 `useBaseRoleCard`（默认 `true`）直读基础卡（≤ `3000` 字，含于 `testConnectivity()`）+ `roleWakeHint`（≤ `600` 字），不维护提炼缓存。
 - **后台任务（原「自主生活」）、`agy` 开发与 MCP 边界（`src/life/`、`src/dev/`、`src/*/mcp-server.ts`）**
   - 「后台任务」仅展示文案（子页「定时与独处」/「开发协作 (agy)」），内部目录/路由/配置与 `self_schedule_*` 不变。
@@ -105,9 +105,9 @@
 | 2026-12-11 | 移除独立人物档案 | 删除 `PeopleStore` 等，合并入 `memory/people/*.md` frontmatter；不迁移旧档案、不为路人落盘群名片。 |
 | 2026-12-14 | 夜间爬楼协议与外部输出预算 | sentinel 纯文本分块协议 + `<<<END>>>` 校验（兼容 JSON）；`max_tokens` 默认 32768 自动降档、剥离不兼容 `reasoning_effort`、拦 `length` 截断并留痕。 |
 | 2026-12-14 | 去消息 ID 锚点与昵称补齐 | 移除并剥离 19 位 `(id:...)` 锚点（净字节防骤降误判）；15 分钟纯内存 TTL 补昵称，建档缺 `name` 单行初始化。 |
-| 2026-12-15 | 被动群聊门禁主路径 | P2/P3 经对话模型（默认 `muse-ember-1.1`，`minimal` / 256 / 不送图）直接生效；失败才回落 System One（`jev-1.14`），两条全败才放行；System One 刻意保留。 |
+| 2026-12-15 | 被动群聊门禁主路径 | P2/P3 经对话模型（默认 `muse-ember-1.1`，`minimal` / 1024 / 不送图）先产 `summary` 再判 `action`（直效不看置信度）；失败回落 System One（`jev-1.14`），全败放行；System One 刻意保留。 |
 | 2026-12-15 | 成人向只进扩展卡 | 基础卡只管说教、参与与接梗分开；成人向仅 `.ext.md`，当前对话递到身上且尺度已开才同尺度接；优化器不把拒答/收回写成性格。 |
-| 2026-12-15 | 冷热按发言状态切换 | 冷群安静 5 分钟或 20 条先到先问、问后清零（热窗不计数）；发过言即进热群；普通门禁同次返回 `topic` 每群一段。 |
+| 2026-12-15 | 冷热切换与滚动摘要 | 冷群 5 分钟或 20 条先到先问、问后清零（冷群 `defer` 不再直醒）；发过言进热群；门禁返回 100 字 `summary`（20 分钟 TTL 带新鲜度传入下轮并原样记留底，快路径/备用不清空）。 |
 | 2026-12-15 | 通用全类型卡片与自由发卡 | Ark/XML 等全类型递归兼容；`card_templates` 只存脱敏骨架旁路采集；`qq_send_card` 等 9 模式过密钥检查。 |
 | 2026-12-15 | 外部供应商挡位透传 | `ReasoningEffort` 放宽为 `none..max` 全集，供应商菜单原样透传并声明进托管块；原生 Grok 路径钳制到自带菜单。 |
 | 2026-12-15 | 好友申请与群邀请自动处理 | 新申请只以元数据唤醒主会话，经 list/handle 四工具处理（目标实时校验、文本过出站检查）；好友默认倾向同意，群邀请看熟识与风险提示；邀群卡片合并并过滤已加入群。 |

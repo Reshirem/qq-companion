@@ -8,6 +8,7 @@ import {
   type SelfThoughtRow,
 } from '../life/store.ts';
 import type { IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
+import { describeAge } from '../qq/model-view.ts';
 import type { EvalTrigger } from '../runtime/eval-store.ts';
 import type { AcpStatusSnapshot } from '../runtime/grok-acp.ts';
 import type { DecisionGate, DecisionGateImage } from './decision-gate.ts';
@@ -90,6 +91,7 @@ interface PendingDebounce {
 }
 
 export const SELF_STATE_INJECT_TTL_MS = 6 * 60 * 60_000;
+export const GROUP_SUMMARY_TTL_MS = 20 * 60_000;
 
 export interface WakePromptMetaOptions {
   nowMs?: number;
@@ -291,8 +293,8 @@ export class AttentionScheduler extends EventEmitter {
   private coldBuckets = new Map<string, { since: number; count: number }>();
   private hotRearmAt = new Map<string, number>();
   private gateSeenSeq = new Map<string, number>();
-  /** 每个群此刻还在聊的一段。翻篇时删除，不追加。 */
-  private groupTopics = new Map<string, string>();
+  /** 每个群此刻还在聊的滚动摘要（带更新时间，超 TTL 自动过期，整段替换不累积）。 */
+  private groupSummaries = new Map<string, { text: string; updatedAt: number }>();
   private replyExchanges = new Map<string, { count: number; lastPeerAt: number }>();
   private flushTimer: NodeJS.Timeout | null = null;
   private flushDueAt = 0;
@@ -388,7 +390,7 @@ export class AttentionScheduler extends EventEmitter {
     this.coldDebounces.clear();
     this.coldBuckets.clear();
     this.hotRearmAt.clear();
-    this.groupTopics.clear();
+    this.groupSummaries.clear();
     this.deferredWhileBusy.clear();
     this.replyExchanges.clear();
     this.flushTimer = null;
@@ -695,6 +697,16 @@ export class AttentionScheduler extends EventEmitter {
     this.emit('status', this.getStatus());
   }
 
+  private getActiveGroupSummary(key: string, now: number): { text: string; ageLabel: string } | null {
+    const entry = this.groupSummaries.get(key);
+    if (!entry) return null;
+    if (now - entry.updatedAt > GROUP_SUMMARY_TTL_MS) {
+      this.groupSummaries.delete(key);
+      return null;
+    }
+    return { text: entry.text, ageLabel: describeAge(entry.updatedAt, now) || '刚刚' };
+  }
+
   private async evaluatePassive(mode: 'hot' | 'cold', entry: PendingDebounce): Promise<void> {
     if (this.sleeping || this.backoffUntil > this.nowFn()) return;
     const ev = entry.latestEvent;
@@ -745,9 +757,11 @@ export class AttentionScheduler extends EventEmitter {
           images = await this.fetchGateImages(ev.key, mediaIds, 2).catch(() => []);
         }
       }
+      const evalNow = this.nowFn();
       if (mode === 'hot') {
-        this.hotRearmAt.set(ev.key, this.nowFn() + cfg.scheduler.hotRearmMs);
+        this.hotRearmAt.set(ev.key, evalNow + cfg.scheduler.hotRearmMs);
       }
+      const activeSummary = this.getActiveGroupSummary(ev.key, evalNow);
       const decision = await this.decisionGate.evaluateGroupWake({
         scopeKey: ev.key,
         mode,
@@ -756,38 +770,44 @@ export class AttentionScheduler extends EventEmitter {
         images,
         lastAiReplyAgo: ctx.lastAiReplyAgo,
         roleName: this.runtime.getStatus().roleName || cfg.activeRole,
-        priorTopic: this.groupTopics.get(ev.key) ?? '',
+        priorSummary: activeSummary?.text ?? '',
+        priorSummaryAge: activeSummary?.ageLabel ?? '',
       });
       if (!decision.shouldDefer) {
         this.gateSeenSeq.set(ev.key, Math.max(prevGateSeq, ev.seq));
       }
-      if (!decision.usedFallback && !decision.failOpen && !decision.skipped) {
-        const topic = decision.topic.trim();
-        if (topic) this.groupTopics.set(ev.key, topic);
-        else this.groupTopics.delete(ev.key);
+      if (decision.summaryUpdated) {
+        const summary = decision.summary.trim();
+        if (summary) this.groupSummaries.set(ev.key, { text: summary, updatedAt: this.nowFn() });
+        else this.groupSummaries.delete(ev.key);
       }
       this.emit('status', this.getStatus());
 
       if (decision.shouldSuppress || this.channel.getUnreadCount?.(ev.key) === 0) return;
-      if (decision.shouldDefer && !entry.deferredOnce && mode === 'hot') {
-        const next: PendingDebounce = {
-          firstAt: this.nowFn(),
-          latestEvent: ev,
-          deferredOnce: true,
-          timer: setTimeout(() => {
-            this.hotDebounces.delete(ev.key);
-            void this.evaluatePassive('hot', next);
-          }, Math.max(3_000, cfg.scheduler.hotDebounceMs)),
-        };
-        next.timer.unref();
-        this.hotDebounces.set(ev.key, next);
-        return;
+      if (decision.shouldDefer) {
+        if (!entry.deferredOnce) {
+          const next: PendingDebounce = {
+            firstAt: this.nowFn(),
+            latestEvent: ev,
+            deferredOnce: true,
+            timer: setTimeout(() => {
+              if (mode === 'hot') this.hotDebounces.delete(ev.key);
+              else this.coldDebounces.delete(ev.key);
+              void this.evaluatePassive(mode, next);
+            }, Math.max(3_000, cfg.scheduler.hotDebounceMs)),
+          };
+          next.timer.unref();
+          if (mode === 'hot') this.hotDebounces.set(ev.key, next);
+          else this.coldDebounces.set(ev.key, next);
+          return;
+        }
+        if (mode === 'cold') return;
       }
 
       const gateReason = !decision.skipped && !decision.failOpen && decision.reason
         ? sanitizeGateReason(decision.reason)
         : '';
-      const topicNote = this.groupTopics.get(ev.key) ?? '';
+      const topicNote = this.getActiveGroupSummary(ev.key, this.nowFn())?.text ?? '';
       this.enqueue({
         key: ev.key,
         priority: mode === 'hot' ? 2 : 3,

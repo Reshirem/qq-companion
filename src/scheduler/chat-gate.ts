@@ -3,6 +3,7 @@ import type { TurnUsage } from '../runtime/eval-store.ts';
 import {
   classifyHttpError,
   emptyUsage,
+  extractChoicePayload,
   extractUsage,
   resolveProviderApiKey,
   resolveProviderUrls,
@@ -12,6 +13,25 @@ import {
 
 export type ChatGateAction = 'wake' | 'defer' | 'ignore';
 
+/**
+ * Enough headroom for minimal-effort reasoning tokens (~180-300) plus the short JSON payload (~80),
+ * preventing `finish_reason=length` JSON truncation while keeping normal calls cheap (billed on actual output).
+ */
+export const CHAT_GATE_MAX_TOKENS = 1024;
+export const CHAT_GATE_MAX_SUMMARY_CHARS = 100;
+
+export interface ChatGatePromptSections {
+  roleSection?: string;
+  mode: 'hot' | 'cold';
+  unreadCount: number;
+  lastAiReplyAgo?: string;
+  /** 上一轮留下的群聊滚动摘要。 */
+  priorSummary?: string;
+  /** 上一轮摘要的新鲜度标签（如 "2m" / "30s" / "刚刚"）。 */
+  priorSummaryAge?: string;
+  chatBlock: string;
+}
+
 export interface ChatGateResult {
   ok: boolean;
   kind?: DecisionCallFailureKind;
@@ -20,33 +40,57 @@ export interface ChatGateResult {
   model: string;
   action?: ChatGateAction;
   reason: string;
-  /** 该群此刻还在聊的一段话。翻篇或闲聊时为空，由调用方整段替换，不累积。 */
-  topic: string;
+  /** 本群此刻在聊什么的滚动摘要（≤100字）；空串表示无实质延续话题。 */
+  summary: string;
+  thinkingText: string;
+  finishReason?: string;
   usage: TurnUsage;
   message: string;
 }
 
-export const CHAT_GATE_SYSTEM_PROMPT =
-  '你在看一个 QQ 群这会儿还在聊什么，并决定角色要不要被叫醒。只看「新增未读」里，话有没有递到角色身上。有人追问、求助、要他表态，或一件还没落地的事缺他一句才能接上，action 用 wake。玩梗、补刀、表情、复读，以及兴趣撞上但没人点他，用 ignore。热群是他刚说过话后再看一会儿，不是把刚才的梗再炒热。话明显没说完，用 defer。topic 只写这一群此刻还没翻篇的那一件事，一两句、80字内，不引用原话、不点名、不写叫醒理由。已经换了话题，或只是闲聊没有一件事，topic 留空字符串，不要把旧话题续上。只输出 JSON：{"action":"wake"|"defer"|"ignore","reason":"15字内","topic":""}。';
+export const CHAT_GATE_SYSTEM_PROMPT = [
+  '你是群聊消息守门员，每轮完成两件事：',
+  '1) 更新 summary：结合【上轮群聊摘要】与【近期消息】，用1～2句客观短话（≤100字）概括该群此刻正在聊什么，供下一轮判断接续语境。不引用原话、不点名、不写判断理由。只要主话题还在延续（即便夹了几句玩笑、吐槽或表情图），就保留并微调摘要；换了新话题就整段替换；只有全程纯表情/水贴且无延续话题时才留空字符串。',
+  '2) 判断 action：结合【角色设定】与【当前场景】，重点看「--- 以下为新增未读 ---」里是否需要唤醒角色（直接 @ / 引用 / 喊名字已由上游直通，到达这里的都是未显式点名的群消息）：',
+  '- wake：有人在顺着角色刚说的话追问、求证或等他表态；或抛出了一个具体正事/求助/问题，明显落在角色擅长或在意的事上且缺他一句才能接上。',
+  '- defer：对方话明显还没说完、正在补图或补条件，稍等几秒再看更合适。',
+  '- ignore：玩梗、接梗、附和、复读、斗图、闲聊吐槽、明确对着别人或其他机器人聊、或话题已自然收住无需插嘴。热群是刚发过言后再看一会儿，不把刚落地的梗继续炒热。',
+  '只输出单行 JSON（先写 summary 再判断 action）：{"summary":"本群此刻在聊什么的简短摘要，无实质话题才留空","action":"wake"|"defer"|"ignore","reason":"15字内简短理由"}',
+].join('\n');
 
-function extractMessageContent(choice: Record<string, unknown> | undefined): string {
-  const msg = choice?.message && typeof choice.message === 'object'
-    ? (choice.message as Record<string, unknown>)
-    : null;
-  if (!msg) return '';
-  if (typeof msg.content === 'string') return msg.content.trim();
-  if (Array.isArray(msg.content)) {
-    const parts: string[] = [];
-    for (const item of msg.content) {
-      if (!item || typeof item !== 'object') continue;
-      const p = item as Record<string, unknown>;
-      const pType = String(p.type ?? '').toLowerCase();
-      if (pType === 'reasoning' || pType === 'thinking') continue;
-      if (typeof p.text === 'string') parts.push(p.text);
-    }
-    return parts.join('').trim();
+/** Build the exact user prompt sent to the primary chat-gate LLM (also stored verbatim in eval_turns). */
+export function buildChatGateUserPrompt(input: ChatGatePromptSections): string {
+  const sections: string[] = [];
+  const role = String(input.roleSection ?? '').trim();
+  if (role) sections.push(role);
+
+  const modeLabel =
+    input.mode === 'hot'
+      ? '热群跟进（角色刚参与过对话）'
+      : '冷群观察（角色近期未发言）';
+  const lastReplyLabel = input.lastAiReplyAgo ? `${input.lastAiReplyAgo}前` : '近期未发言';
+  sections.push(
+    [
+      '【当前场景】',
+      `模式：${modeLabel}`,
+      `上次发言：${lastReplyLabel}`,
+      `新增未读：${Math.max(0, Math.round(input.unreadCount))}条`,
+    ].join('\n'),
+  );
+
+  const prior = sanitizeChatGateSummary(input.priorSummary);
+  if (prior) {
+    const rawAge = String(input.priorSummaryAge ?? '').trim();
+    const ageTag = rawAge
+      ? (rawAge === '刚刚' || rawAge.endsWith('前') ? rawAge : `${rawAge}前`)
+      : '';
+    sections.push(`${ageTag ? `【上轮群聊摘要（${ageTag}）】` : '【上轮群聊摘要】'}\n${prior}`);
   }
-  return '';
+
+  const chat = String(input.chatBlock ?? '').trim();
+  if (chat) sections.push(`【近期消息】\n${chat}`);
+
+  return sections.join('\n\n');
 }
 
 function parseDecisionJson(content: string): Record<string, unknown> | null {
@@ -71,6 +115,20 @@ function parseDecisionJson(content: string): Record<string, unknown> | null {
   return null;
 }
 
+/** Lightweight fallback parser for custom models that emit `summary: / action: / reason:` lines instead of JSON. */
+function parseDecisionLines(content: string): Record<string, unknown> | null {
+  const out: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^[-*]\s*/, '');
+    const m = /^(summary|topic|action|reason)\s*[:：]\s*(.*)$/i.exec(line);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    const val = m[2].trim().replace(/^["'「『]|["'」』]$/g, '').trim();
+    out[key] = val;
+  }
+  return out.action ? out : null;
+}
+
 function sanitizeChatGateReason(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw.replace(/\s+/g, ' ').trim();
@@ -79,11 +137,14 @@ function sanitizeChatGateReason(raw: unknown): string {
   return truncated;
 }
 
-/** 空、纯空白或超短残片都当成「这会儿没有一件还在聊的事」。 */
-export function sanitizeChatGateTopic(raw: unknown): string {
+const EMPTY_SUMMARY_PLACEHOLDERS = new Set(['无', '暂无', '空', 'none', 'null', 'n/a', '-', '—']);
+
+/** Normalize the rolling group summary; empty, placeholder, or <4-char fragments clear it. */
+export function sanitizeChatGateSummary(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw.replace(/\s+/g, ' ').trim();
-  const truncated = [...cleaned].slice(0, 80).join('').trim();
+  if (!cleaned || EMPTY_SUMMARY_PLACEHOLDERS.has(cleaned.toLowerCase())) return '';
+  const truncated = [...cleaned].slice(0, CHAT_GATE_MAX_SUMMARY_CHARS).join('').trim();
   if ([...truncated].length < 4) return '';
   return truncated;
 }
@@ -93,8 +154,6 @@ export async function callChatGate(opts: {
   provider: LlmProviderConfig;
   model: string;
   userPrompt: string;
-  /** 上一轮留下的当前话题。空表示这会儿没有一件还在聊的事。 */
-  priorTopic?: string;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }): Promise<ChatGateResult> {
@@ -110,7 +169,8 @@ export async function callChatGate(opts: {
       latencyMs: 0,
       model,
       reason: '',
-      topic: '',
+      summary: '',
+      thinkingText: '',
       usage: emptyUsage(),
       message: '未配置 OpenAI 兼容聊天端点',
     };
@@ -123,7 +183,8 @@ export async function callChatGate(opts: {
       latencyMs: 0,
       model: '',
       reason: '',
-      topic: '',
+      summary: '',
+      thinkingText: '',
       usage: emptyUsage(),
       message: '未配置聊天门禁模型',
     };
@@ -136,43 +197,61 @@ export async function callChatGate(opts: {
       latencyMs: 0,
       model,
       reason: '',
-      topic: '',
+      summary: '',
+      thinkingText: '',
       usage: emptyUsage(),
       message: '未配置决策模型 API Key',
     };
   }
 
-  const prior = sanitizeChatGateTopic(opts.priorTopic);
-  const userContent = prior
-    ? `【上一轮留下的话题】${prior}\n若新增未读还在聊这件事，就重写一版替换它；已经换了话题或只是闲聊，topic 留空。\n\n${opts.userPrompt}`
-    : opts.userPrompt;
   const doFetch = opts.fetchImpl ?? fetch;
   const startedAt = Date.now();
+  const timeoutMs = Math.max(1, Math.round(opts.timeoutMs));
+  const signal = AbortSignal.timeout(timeoutMs);
+  let sendEffort = true;
+  let sendJsonFormat = true;
+
   try {
-    const res = await doFetch(urls.chatCompletionsUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'user-agent': 'qq-companion/0.1',
-        ...(key ? { authorization: `Bearer ${key}` } : {}),
-        ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-decision-gate' } : {}),
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: 256,
-        response_format: { type: 'json_object' },
-        reasoning_effort: 'minimal',
-        messages: [
-          { role: 'system', content: CHAT_GATE_SYSTEM_PROMPT },
-          { role: 'user', content: userContent },
-        ],
-      }),
-      signal: AbortSignal.timeout(Math.max(1, Math.round(opts.timeoutMs))),
-    });
+    let res!: Response;
+    let text = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      res = await doFetch(urls.chatCompletionsUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'user-agent': 'qq-companion/0.1',
+          ...(key ? { authorization: `Bearer ${key}` } : {}),
+          ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-decision-gate' } : {}),
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          max_tokens: CHAT_GATE_MAX_TOKENS,
+          ...(sendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+          ...(sendEffort ? { reasoning_effort: 'minimal' } : {}),
+          messages: [
+            { role: 'system', content: CHAT_GATE_SYSTEM_PROMPT },
+            { role: 'user', content: opts.userPrompt },
+          ],
+        }),
+        signal,
+      });
+      text = await res.text();
+      if (res.ok || res.status !== 400) break;
+      let retried = false;
+      if (sendEffort && /reasoning[_\s-]?effort|unknown.*field|unrecognized.*field|extra_forbidden|unsupported.*parameter/i.test(text)) {
+        sendEffort = false;
+        retried = true;
+      }
+      if (sendJsonFormat && /response[_\s-]?format|json_object/i.test(text)) {
+        sendJsonFormat = false;
+        retried = true;
+      }
+      if (!retried) break;
+    }
+
     const latencyMs = Date.now() - startedAt;
-    const text = await res.text();
     if (!res.ok) {
       return {
         ok: false,
@@ -180,17 +259,20 @@ export async function callChatGate(opts: {
         latencyMs,
         model,
         reason: '',
-        topic: '',
+        summary: '',
+        thinkingText: '',
         usage: emptyUsage(),
         ...classifyHttpError(res.status, text),
       };
     }
+
     const data = JSON.parse(text) as Record<string, unknown>;
     const usage = extractUsage(data.usage, latencyMs);
     const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const content = extractMessageContent(choices[0]);
-    const parsed = parseDecisionJson(content);
+    const { text: content, thinkingText, finishReason } = extractChoicePayload(choices[0]);
+    const parsed = parseDecisionJson(content) ?? parseDecisionLines(content);
     if (!parsed) {
+      const truncated = finishReason === 'length' || finishReason === 'max_tokens';
       return {
         ok: false,
         kind: 'error',
@@ -198,11 +280,16 @@ export async function callChatGate(opts: {
         latencyMs,
         model,
         reason: '',
-        topic: '',
+        summary: '',
+        thinkingText,
+        finishReason,
         usage,
-        message: '决策响应不是有效 JSON',
+        message: truncated
+          ? `决策输出触及上限被截断（max_tokens=${CHAT_GATE_MAX_TOKENS}${usage.outputTokens ? `, output=${usage.outputTokens}` : ''}）`
+          : '决策响应不是有效 JSON',
       };
     }
+
     const action = typeof parsed.action === 'string' ? parsed.action.trim().toLowerCase() : '';
     if (action !== 'wake' && action !== 'defer' && action !== 'ignore') {
       return {
@@ -212,11 +299,14 @@ export async function callChatGate(opts: {
         latencyMs,
         model,
         reason: '',
-        topic: '',
+        summary: '',
+        thinkingText,
+        finishReason,
         usage,
         message: 'JSON 决策缺少有效 action 字段',
       };
     }
+
     return {
       ok: true,
       status: res.status,
@@ -224,7 +314,9 @@ export async function callChatGate(opts: {
       model,
       action,
       reason: sanitizeChatGateReason(parsed.reason),
-      topic: sanitizeChatGateTopic(parsed.topic),
+      summary: sanitizeChatGateSummary(parsed.summary ?? parsed.topic),
+      thinkingText,
+      finishReason,
       usage,
       message: '',
     };
@@ -239,7 +331,8 @@ export async function callChatGate(opts: {
       latencyMs,
       model,
       reason: '',
-      topic: '',
+      summary: '',
+      thinkingText: '',
       usage: emptyUsage(),
       message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
     };

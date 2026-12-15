@@ -931,3 +931,112 @@ test('AttentionScheduler drops deferred stale cold passive check once group ente
     sched.stop();
   }
 });
+
+test('AttentionScheduler carries rolling group summary across turns, protects it from fastpath/fallback, expires after TTL, and defers cold mode without immediate wake', async () => {
+  const cfg = loadConfig(ROOT);
+  cfg.qq.reminders.groupActivity = true;
+  cfg.decisionGate.enabled = true;
+  cfg.decisionGate.dryRun = false;
+  cfg.decisionGate.providerId = cfg.llmProviders.providers[0].id;
+  cfg.decisionGate.model = 'muse-ember-1.1';
+  cfg.decisionGate.fallbackModel = 'jev-1.14';
+  cfg.llmProviders.providers[0].apiKey = 'test-key-123456';
+  cfg.scheduler.coldQuietMs = 15;
+  cfg.scheduler.coldMessageThreshold = 20;
+  cfg.scheduler.hotDebounceMs = 20;
+
+  const channel = new FakeChannel();
+  let ctxMessages: Array<{ messageId: string; userId: string; sender: string; text: string; time: number; mediaKinds?: string[] }> = [];
+  let ctxUnread = 1;
+  channel.getRecentContext = async () => ({
+    messages: ctxMessages,
+    lastAiReplyAgo: '',
+    unreadCount: ctxUnread,
+  });
+  const runtime = new FakeRuntime();
+  let now = 5_000_000;
+  const seenPrompts: string[] = [];
+  let modeReply: 'summary_ignore' | 'cold_defer' | 'wake_with_summary' = 'summary_ignore';
+  const gate = new DecisionGate({
+    getConfig: () => cfg,
+    now: () => now,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+      seenPrompts.push(String(body.messages?.[1]?.content ?? ''));
+      const content =
+        modeReply === 'summary_ignore'
+          ? '{"summary":"群友在讨论自搭小游戏网页房间怎么进","action":"ignore","reason":"还没点到角色"}'
+          : modeReply === 'cold_defer'
+            ? '{"summary":"群友在讨论自搭小游戏网页房间，刚发了一半问题","action":"defer","reason":"话还没说完"}'
+            : '{"summary":"群友在讨论自搭小游戏网页房间并问技术细节","action":"wake","reason":"抛出具体技术问题"}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    p1MergeMs: 10,
+    now: () => now,
+  });
+
+  try {
+    sched.start();
+    // 1) First cold check writes rolling summary
+    ctxMessages = [{ messageId: 'm1', userId: '20002', sender: '甲', text: '我搭了个小游戏房间大家来试玩', time: now }];
+    ctxUnread = 2;
+    channel.unread.set('group:60003', 2);
+    channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20002', directWakeReason: null, seq: 1, messageId: 'm1', unreadCount: 2 }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(seenPrompts.length, 1);
+    assert.equal(runtime.prompts.length, 0);
+
+    // 2) Lone sticker fastpath must NOT wipe the rolling summary
+    now += 60_000;
+    ctxMessages = [{ messageId: 'm2', userId: '20003', sender: '乙', text: '[动画表情]', time: now, mediaKinds: ['sticker'] }];
+    ctxUnread = 1;
+    channel.unread.set('group:60003', 1);
+    channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20003', directWakeReason: null, seq: 2, messageId: 'm2', unreadCount: 1 }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(seenPrompts.length, 1, 'lone sticker hits fastpath without calling LLM');
+
+    // 3) Next cold check sees the preserved rolling summary with 1m age, and cold defer does NOT immediately wake
+    modeReply = 'cold_defer';
+    ctxMessages = [{ messageId: 'm3', userId: '20002', sender: '甲', text: '顺便问下这个房间', time: now }];
+    ctxUnread = 2;
+    channel.unread.set('group:60003', 2);
+    channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20002', directWakeReason: null, seq: 3, messageId: 'm3', unreadCount: 2 }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(seenPrompts.length, 2);
+    assert.ok(seenPrompts[1].includes('【上轮群聊摘要（1m前）】\n群友在讨论自搭小游戏网页房间怎么进'));
+    assert.equal(runtime.prompts.length, 0, 'cold defer must not immediately wake main session');
+
+    // 4) Wake carries the rolling summary into main wake prompt
+    modeReply = 'wake_with_summary';
+    now += 30_000;
+    ctxMessages = [{ messageId: 'm4', userId: '20002', sender: '甲', text: 'WebSocket 断线重连咋配比较稳', time: now }];
+    ctxUnread = 3;
+    channel.unread.set('group:60003', 3);
+    channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20002', directWakeReason: null, seq: 4, messageId: 'm4', unreadCount: 3 }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(runtime.prompts.length, 1);
+    assert.ok(runtime.prompts[0].text.includes('这会儿还在聊：群友在讨论自搭小游戏网页房间并问技术细节'));
+
+    // 5) After GROUP_SUMMARY_TTL_MS (20m), expired summary is dropped and omitted from prompt
+    modeReply = 'summary_ignore';
+    now += 21 * 60_000;
+    ctxMessages = [{ messageId: 'm5', userId: '20004', sender: '丙', text: '大家晚饭吃啥', time: now }];
+    ctxUnread = 2;
+    channel.unread.set('group:60003', 2);
+    channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20004', directWakeReason: null, seq: 5, messageId: 'm5', unreadCount: 2 }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(!seenPrompts.at(-1)!.includes('【上轮群聊摘要'));
+  } finally {
+    sched.stop();
+  }
+});

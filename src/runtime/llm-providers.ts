@@ -325,7 +325,7 @@ export interface RoutineChatCompletionResult {
   message: string;
 }
 
-function extractRoutineChoicePayload(choice: Record<string, unknown> | undefined): {
+export function extractChoicePayload(choice: Record<string, unknown> | undefined): {
   text: string;
   thinkingText: string;
   finishReason: string;
@@ -455,7 +455,7 @@ export async function callRoutineChatCompletion(opts: {
     const data = JSON.parse(rawText) as Record<string, unknown>;
     const usage = extractUsage(data.usage, latencyMs);
     const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const { text, thinkingText, finishReason } = extractRoutineChoicePayload(choices[0]);
+    const { text, thinkingText, finishReason } = extractChoicePayload(choices[0]);
     if (finishReason === 'length' || finishReason === 'max_tokens') {
       return {
         ok: false,
