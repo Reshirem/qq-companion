@@ -21,6 +21,7 @@ import {
   type RawQQMessage,
 } from '../src/qq/model-view.ts';
 import { MemoryStore } from '../src/memory/store.ts';
+import type { QQFriendRequestItem, QQGroupInviteCardRow, QQGroupInviteItem } from '../src/qq/native-qq.ts';
 import { openNativeReminders } from '../src/qq/native-reminders.ts';
 import { handleQQRoutes } from '../src/web/qq-routes.ts';
 
@@ -41,6 +42,11 @@ class FakeTransport extends EventEmitter implements QQTransportLike {
   sent: Array<{ kind: string; peerId: string; segments: QQSegment[] }> = [];
   pokes: Array<{ kind: string; peerId: string; targetUserId: string }> = [];
   historyRows: RawQQMessage[] = [];
+  friendRequests: QQFriendRequestItem[] = [];
+  groupInvites: QQGroupInviteItem[] = [];
+  inviteCards: QQGroupInviteCardRow[] = [];
+  handledFriends: Array<{ flag: string; user_id: string; approve: boolean; remark?: string; reason?: string }> = [];
+  handledInvites: Array<{ flag: string; group_id: string; approve: boolean; reason?: string }> = [];
 
   async connect(): Promise<void> {}
   close(): void {}
@@ -58,6 +64,19 @@ class FakeTransport extends EventEmitter implements QQTransportLike {
     this.pokes.push(params);
     return { ok: true };
   }
+  async getFriendRequests() { return this.friendRequests; }
+  async setFriendAddRequest(params: { flag: string; user_id: string; approve: boolean; remark?: string; reason?: string }) {
+    this.handledFriends.push(params);
+    this.friendRequests = this.friendRequests.filter((r) => r.flag !== params.flag);
+    return { ok: true };
+  }
+  async getGroupInvites() { return this.groupInvites; }
+  async setGroupInviteRequest(params: { flag: string; group_id: string; approve: boolean; reason?: string }) {
+    this.handledInvites.push(params);
+    this.groupInvites = this.groupInvites.filter((r) => r.flag !== params.flag);
+    return { ok: true };
+  }
+  async scanGroupInviteCards() { return this.inviteCards; }
 }
 
 test('message-reference strictly separates QQ message IDs and local seqs', () => {
@@ -269,7 +288,7 @@ test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, histor
   channel.stop();
 });
 
-test('qq stdio MCP server responds to initialize and exposes the 16 QQ, media, and card MCP tools', async () => {
+test('qq stdio MCP server responds to initialize and exposes the 20 QQ, media, card, and social-request MCP tools', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -314,6 +333,10 @@ test('qq stdio MCP server responds to initialize and exposes the 16 QQ, media, a
       'qq_list_stickers',
       'qq_get_sticker_image',
       'qq_send_sticker',
+      'qq_list_friend_requests',
+      'qq_handle_friend_request',
+      'qq_list_group_invites',
+      'qq_handle_group_invite',
       'qq_get_card_detail',
       'qq_list_card_templates',
       'qq_send_card',
@@ -402,6 +425,126 @@ test('WebUI QQ config & provider routes persist settings, hot-toggle QQChannel, 
   assert.equal(cfg.llmProviders.providers.some((p) => p.id === 'my-fast-llm'), false);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('QQChannel social requests dedupe metadata-only events, validate list/handle flags, and merge invite cards', async () => {
+  const baseCfg = loadConfig(ROOT);
+  const cfg = {
+    ...baseCfg,
+    qq: {
+      ...baseCfg.qq,
+      enabled: true,
+      ownerQQ: '20002',
+      allow: { private: ['20002'], groups: ['88888'] },
+      sendDelayPerCharMs: 0,
+    },
+  };
+  const transport = new FakeTransport();
+  transport.friendRequests = [
+    { flag: 'native:u_30003:111', user_id: '30003', nickname: '申请人昵称', comment: '我是群友小明', group_id: '88888', time: 1750000100 },
+    { flag: 'native:u_20002:222', user_id: '20002', nickname: '号主', comment: '', time: 1750000050 },
+  ];
+  transport.groupInvites = [
+    { flag: 'native:777001:4242', group_id: '777001', group_name: '测试新群', user_id: '20003', nickname: '邀请人', comment: '一起来玩', time: 1750000200 },
+  ];
+  transport.inviteCards = [
+    {
+      message_id: 'card-1',
+      user_id: '20004',
+      time: 1750000300,
+      data: JSON.stringify({
+        app: 'com.tencent.groupinvite',
+        view: 'invite',
+        data: { jumpUrl: 'mqqapi://group/invite_join?groupcode=888001&groupname=CardClub&msgseq=99&senderuin=20004' },
+      }),
+    },
+    {
+      message_id: 'card-2',
+      user_id: '20005',
+      time: 1750000400,
+      data: JSON.stringify({
+        app: 'com.tencent.groupinvite',
+        view: 'invite',
+        data: { jumpUrl: 'mqqapi://group/invite_join?groupcode=88888&msgseq=7&senderuin=20005' },
+      }),
+    },
+  ];
+  const channel = new QQChannel({
+    rootDir: ROOT,
+    getConfig: () => cfg,
+    getSecrets: () => ['top-secret-token-1234567890'],
+    transport,
+    openReminders: () => openNativeReminders(':memory:'),
+  });
+  await channel.start();
+  transport.emit('open');
+
+  const socialEvents: Array<Record<string, unknown>> = [];
+  channel.on('social_request', (ev: unknown) => socialEvents.push(ev as Record<string, unknown>));
+  const requestEv = {
+    post_type: 'request',
+    request_type: 'friend',
+    flag: 'native:u_30003:111',
+    user_id: '30003',
+    nickname: '不应外泄的昵称',
+    comment: '不应外泄的验证留言',
+    time: 1750000100,
+  };
+  transport.emit('request:friend', requestEv);
+  transport.emit('request:friend', requestEv);
+  assert.equal(socialEvents.length, 1);
+  assert.equal(socialEvents[0].kind, 'friend');
+  assert.equal(socialEvents[0].userId, '30003');
+  assert.ok(!JSON.stringify(socialEvents).includes('不应外泄'));
+
+  const list = await channel.listFriendRequests();
+  assert.equal(list.count, 2);
+  const ownerEntry = list.requests.find((r) => r.userId === '20002');
+  assert.equal(ownerEntry?.isOwner, true);
+  assert.equal(list.requests.find((r) => r.userId === '30003')?.sourceGroupId, '88888');
+
+  await assert.rejects(
+    channel.handleFriendRequest({ flag: 'native:u_forged:999', approve: true }),
+    /未找到对应的 QQ 好友申请/,
+  );
+  await assert.rejects(
+    channel.handleFriendRequest({ flag: 'native:u_30003:111', approve: true, remark: 'x'.repeat(65) }),
+    /长度不能超过 64/,
+  );
+  await assert.rejects(
+    channel.handleFriendRequest({ flag: 'native:u_30003:111', approve: true, remark: '含 top-secret-token-1234567890' }),
+    /敏感凭据/,
+  );
+
+  const handled = await channel.handleFriendRequest({ flag: 'native:u_30003:111', approve: true, remark: '小群友' });
+  assert.equal(handled.status, 'approved');
+  assert.deepEqual(transport.handledFriends, [
+    { flag: 'native:u_30003:111', user_id: '30003', approve: true, remark: '小群友' },
+  ]);
+  await assert.rejects(
+    channel.handleFriendRequest({ flag: 'native:u_30003:111', approve: true }),
+    /未找到对应的 QQ 好友申请/,
+  );
+
+  const invites = await channel.listGroupInvites();
+  const flags = invites.invites.map((i) => i.flag);
+  assert.ok(flags.includes('native:777001:4242'));
+  assert.ok(flags.includes('native-card:888001:99'));
+  assert.ok(!flags.some((f) => String(f).includes('88888')), 'already-joined group card must be filtered');
+  const cardInvite = invites.invites.find((i) => i.flag === 'native-card:888001:99');
+  assert.equal(cardInvite?.groupName, 'CardClub');
+  assert.equal(cardInvite?.source, 'card');
+
+  await assert.rejects(
+    channel.handleGroupInvite({ flag: 'native:777001:9999', approve: true }),
+    /未找到对应的 QQ 群邀请/,
+  );
+  const handledInvite = await channel.handleGroupInvite({ groupId: '777001', approve: false, reason: '不熟' });
+  assert.equal(handledInvite.status, 'rejected');
+  assert.deepEqual(transport.handledInvites, [
+    { flag: 'native:777001:4242', group_id: '777001', approve: false, reason: '不熟' },
+  ]);
+  channel.stop();
 });
 
 test('QQChannel.getHistory incrementally trims seen overlap & unchanged people profiles and resets on compaction/TTL', async () => {

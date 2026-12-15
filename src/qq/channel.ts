@@ -16,7 +16,15 @@ import {
   type QQSegment,
   type RawQQMessage,
 } from './model-view.ts';
-import { NativeQQ, type NativeQQHealth, type QQChatKind } from './native-qq.ts';
+import { parseQQCard } from './card.ts';
+import {
+  NativeQQ,
+  type NativeQQHealth,
+  type QQChatKind,
+  type QQFriendRequestItem,
+  type QQGroupInviteCardRow,
+  type QQGroupInviteItem,
+} from './native-qq.ts';
 import { openNativeReminders, type NativeRemindersStore, type ReminderRecord } from './native-reminders.ts';
 
 export interface QQTransportLike extends EventEmitter {
@@ -60,6 +68,11 @@ export interface QQTransportLike extends EventEmitter {
     comment?: string;
     single?: boolean;
   }): Promise<{ message_id?: string; forwarded?: number; single?: boolean }>;
+  getFriendRequests?(): Promise<QQFriendRequestItem[]>;
+  setFriendAddRequest?(params: { flag: string; user_id: string; approve: boolean; remark?: string; reason?: string }): Promise<unknown>;
+  getGroupInvites?(): Promise<QQGroupInviteItem[]>;
+  setGroupInviteRequest?(params: { flag: string; group_id: string; approve: boolean; reason?: string }): Promise<unknown>;
+  scanGroupInviteCards?(): Promise<QQGroupInviteCardRow[]>;
   scanHistoryCards?(params?: {
     days?: number;
     limit?: number;
@@ -69,6 +82,14 @@ export interface QQTransportLike extends EventEmitter {
     denyPrivate?: string[];
     allowAll?: boolean;
   }): Promise<Array<{ key: string; messageId: string; time: number; data: string }>>;
+}
+
+/** Metadata-only social request notice for the scheduler; never carries applicant text. */
+export interface SocialRequestEvent {
+  kind: 'friend' | 'group_invite';
+  flag: string;
+  userId: string;
+  groupId: string;
 }
 
 export interface IncomingQQEvent {
@@ -137,6 +158,18 @@ function cleanDisplayName(raw: unknown, userId: string): string {
   return [...s].slice(0, 40).join('');
 }
 
+const MAX_SOCIAL_REQUEST_FLAGS = 500;
+const MAX_SOCIAL_LIST_ITEMS = 50;
+
+function validQQId(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  return /^[1-9]\d{4,19}$/.test(s) ? s : '';
+}
+
+function cleanBoundedText(raw: unknown, maxLen: number): string {
+  return String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
 function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHistoryReadAt'>, now: number): number {
   const recent = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
   if (recent) return Math.min(500, Math.max(8, conv.unreadCount + 4));
@@ -171,6 +204,8 @@ export class QQChannel extends EventEmitter {
   private hintedMemoryScopes = new Map<string, number>();
   private friendNames = new Map<string, string>();
   private groupMemberNames = new Map<string, { fetchedAt: number; names: Map<string, string> }>();
+  private seenSocialRequestFlags = new Set<string>();
+  private handledSocialRequests = new Map<string, 'approved' | 'rejected'>();
   private started = false;
 
   constructor(options: QQChannelOptions) {
@@ -234,6 +269,7 @@ export class QQChannel extends EventEmitter {
     }
     this.reminders?.close();
     this.reminders = null;
+    this.seenSocialRequestFlags.clear();
     this.friendNames.clear();
     this.groupMemberNames.clear();
     this.emit('status', this.getStatus());
@@ -268,6 +304,8 @@ export class QQChannel extends EventEmitter {
       const kind: QQChatKind = ev.message_type === 'group' ? 'group' : 'private';
       this.handleRawEvent(kind, ev);
     });
+    t.on('request:friend', (ev: unknown) => this.handleRequestEvent('friend', ev));
+    t.on('request:group_invite', (ev: unknown) => this.handleRequestEvent('group_invite', ev));
   }
 
   private openAccountReminders(account: string): void {
@@ -332,6 +370,219 @@ export class QQChannel extends EventEmitter {
         if (label) conv.name = label;
       }
     } catch {}
+  }
+
+  private handleRequestEvent(kind: SocialRequestEvent['kind'], raw: unknown): void {
+    const ev = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const flag = String(ev.flag ?? '').trim().slice(0, 256);
+    if (!flag) return;
+    const userId = validQQId(ev.user_id);
+    const groupId = validQQId(ev.group_id);
+    if (kind === 'friend' && !userId) return;
+    if (kind === 'group_invite' && !groupId) return;
+    const dedupeKey = `${kind}:${flag}`;
+    if (this.handledSocialRequests.has(flag) || this.seenSocialRequestFlags.has(dedupeKey)) return;
+    this.seenSocialRequestFlags.add(dedupeKey);
+    while (this.seenSocialRequestFlags.size > MAX_SOCIAL_REQUEST_FLAGS) {
+      const oldest = this.seenSocialRequestFlags.values().next().value;
+      if (!oldest) break;
+      this.seenSocialRequestFlags.delete(oldest);
+    }
+    // Metadata only: applicant nickname/comment never reach the wake path.
+    this.emit('social_request', { kind, flag, userId, groupId } satisfies SocialRequestEvent);
+  }
+
+  private rememberHandledSocialRequest(flag: string, status: 'approved' | 'rejected'): void {
+    this.handledSocialRequests.delete(flag);
+    this.handledSocialRequests.set(flag, status);
+    while (this.handledSocialRequests.size > MAX_SOCIAL_REQUEST_FLAGS) {
+      const oldest = this.handledSocialRequests.keys().next().value;
+      if (!oldest) break;
+      this.handledSocialRequests.delete(oldest);
+    }
+  }
+
+  private assertSocialText(raw: unknown, label: string, maxLen: number): string {
+    const text = String(raw ?? '');
+    if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error(`${label} 不能包含换行或控制字符`);
+    const clean = text.trim();
+    if (clean.length > maxLen) throw new Error(`${label} 长度不能超过 ${maxLen} 个字符`);
+    if (clean) {
+      const check = checkQQOutboundText(clean, this.getSecrets());
+      if (!check.ok) throw new Error(check.reason);
+    }
+    return clean;
+  }
+
+  async listFriendRequests(): Promise<{ count: number; totalPending: number; requests: Array<Record<string, unknown>> }> {
+    if (!this.transport?.getFriendRequests) throw new Error('QQ 通道未连接或不支持好友申请列表');
+    const rows = await this.transport.getFriendRequests();
+    const ownerQQ = this.getConfig().qq.ownerQQ.trim();
+    const requests: Array<Record<string, unknown>> = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const flag = String(row?.flag ?? '').trim().slice(0, 256);
+      const userId = validQQId(row?.user_id);
+      if (!flag || !userId || this.handledSocialRequests.has(flag)) continue;
+      const nickname = cleanBoundedText(row.nickname, 100);
+      const sourceGroupId = validQQId(row.group_id);
+      requests.push({
+        flag,
+        userId,
+        ...(nickname ? { nickname } : {}),
+        comment: cleanBoundedText(row.comment, 300),
+        ...(sourceGroupId ? { sourceGroupId } : {}),
+        ...(row.is_doubt ? { isDoubt: true } : {}),
+        ...(ownerQQ && userId === ownerQQ ? { isOwner: true } : {}),
+        time: Math.max(0, Math.floor(Number(row.time) || 0)),
+      });
+    }
+    requests.sort((a, b) => Number(b.time) - Number(a.time));
+    const sliced = requests.slice(0, MAX_SOCIAL_LIST_ITEMS);
+    return { count: sliced.length, totalPending: requests.length, requests: sliced };
+  }
+
+  async handleFriendRequest(params: {
+    flag?: string;
+    userId?: string;
+    approve?: boolean;
+    remark?: string;
+    reason?: string;
+  }): Promise<Record<string, unknown>> {
+    if (typeof params.approve !== 'boolean') throw new Error('approve 必须是布尔值（true 同意 / false 拒绝）');
+    const approve = params.approve;
+    const rawFlag = String(params.flag ?? '').trim().slice(0, 256);
+    const rawUserId = String(params.userId ?? '').trim();
+    if (rawUserId && !validQQId(rawUserId)) throw new Error('userId 格式无效：必须是 QQ 号');
+    if (!rawFlag && !rawUserId) throw new Error('flag 和 userId 至少需要提供一个');
+    const remark = approve ? this.assertSocialText(params.remark, 'remark', 64) : '';
+    const reason = !approve ? this.assertSocialText(params.reason, 'reason', 100) : '';
+    if (!this.transport?.setFriendAddRequest) throw new Error('QQ 通道未连接或不支持处理好友申请');
+    const { requests } = await this.listFriendRequests();
+    const target = rawFlag
+      ? requests.find((r) => r.flag === rawFlag && (!rawUserId || r.userId === rawUserId))
+      : requests.find((r) => r.userId === rawUserId);
+    if (!target) throw new Error('未找到对应的 QQ 好友申请，请先调用 qq_list_friend_requests 查看最新申请列表');
+    const flag = String(target.flag);
+    const userId = String(target.userId);
+    await this.transport.setFriendAddRequest({
+      flag,
+      user_id: userId,
+      approve,
+      ...(remark ? { remark } : {}),
+      ...(reason ? { reason } : {}),
+    });
+    const status = approve ? 'approved' : 'rejected';
+    this.rememberHandledSocialRequest(flag, status);
+    this.seenSocialRequestFlags.add(`friend:${flag}`);
+    if (approve) void this.syncDirectoryNames().catch(() => {});
+    return { ok: true, flag, userId, approve, status, ...(remark ? { remark } : {}) };
+  }
+
+  async listGroupInvites(): Promise<{ count: number; totalPending: number; invites: Array<Record<string, unknown>> }> {
+    if (!this.transport?.getGroupInvites) throw new Error('QQ 通道未连接或不支持群邀请列表');
+    const [rows, joinedRows] = await Promise.all([
+      this.transport.getGroupInvites(),
+      this.transport.getGroupList().catch(() => []),
+    ]);
+    const joined = new Set(
+      (Array.isArray(joinedRows) ? joinedRows : []).map((g) => validQQId(g?.group_id)).filter(Boolean),
+    );
+    const ownerQQ = this.getConfig().qq.ownerQQ.trim();
+    const selfAccount = String(this.transport.account ?? '');
+    const invites: Array<Record<string, unknown>> = [];
+    const seenSeq = new Set<string>();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const flag = String(row?.flag ?? '').trim().slice(0, 256);
+      const groupId = validQQId(row?.group_id);
+      if (!flag || !groupId || this.handledSocialRequests.has(flag)) continue;
+      const seqPart = flag.split(':').at(-1) ?? '';
+      if (seqPart) seenSeq.add(`${groupId}:${seqPart}`);
+      let inviterUserId = validQQId(row.user_id);
+      if (inviterUserId && inviterUserId === selfAccount) inviterUserId = '';
+      const groupName = cleanBoundedText(row.group_name, 100);
+      const inviterNickname = cleanBoundedText(row.nickname, 100);
+      const warningTips = cleanBoundedText(row.warning_tips, 200);
+      const source = cleanBoundedText(row.source, 24);
+      invites.push({
+        flag,
+        groupId,
+        ...(groupName ? { groupName } : {}),
+        ...(inviterUserId ? { inviterUserId } : {}),
+        ...(inviterNickname ? { inviterNickname } : {}),
+        comment: cleanBoundedText(row.comment, 300),
+        ...(warningTips ? { warningTips } : {}),
+        ...(source ? { source } : {}),
+        ...(row.is_doubt ? { isDoubt: true } : {}),
+        ...(ownerQQ && inviterUserId === ownerQQ ? { isOwner: true } : {}),
+        time: Math.max(0, Math.floor(Number(row.time) || 0)),
+      });
+    }
+    const cardRows = (await this.transport.scanGroupInviteCards?.().catch(() => [])) ?? [];
+    const seenCardGroups = new Set<string>();
+    for (const row of Array.isArray(cardRows) ? cardRows : []) {
+      const parsed = parseQQCard(row.data);
+      const inv = parsed?.invite;
+      if (!inv?.groupId || !inv.seq) continue;
+      const groupId = validQQId(inv.groupId);
+      if (!groupId || joined.has(groupId)) continue;
+      const seqKey = `${groupId}:${inv.seq}`;
+      if (seenSeq.has(seqKey) || seenCardGroups.has(groupId)) continue;
+      seenSeq.add(seqKey);
+      seenCardGroups.add(groupId);
+      const flag = `native-card:${groupId}:${inv.seq}`;
+      if (this.handledSocialRequests.has(flag)) continue;
+      let inviterUserId = validQQId(inv.senderId) || validQQId(row.user_id);
+      if (inviterUserId && inviterUserId === selfAccount) inviterUserId = '';
+      const groupName = cleanBoundedText(inv.groupName, 100);
+      invites.push({
+        flag,
+        groupId,
+        ...(groupName ? { groupName } : {}),
+        ...(inviterUserId ? { inviterUserId } : {}),
+        comment: cleanBoundedText(parsed?.desc, 300),
+        source: 'card',
+        ...(ownerQQ && inviterUserId === ownerQQ ? { isOwner: true } : {}),
+        time: Math.max(0, Math.floor(Number(row.time) || 0)),
+      });
+    }
+    invites.sort((a, b) => Number(b.time) - Number(a.time));
+    const sliced = invites.slice(0, MAX_SOCIAL_LIST_ITEMS);
+    return { count: sliced.length, totalPending: invites.length, invites: sliced };
+  }
+
+  async handleGroupInvite(params: {
+    flag?: string;
+    groupId?: string;
+    approve?: boolean;
+    reason?: string;
+  }): Promise<Record<string, unknown>> {
+    if (typeof params.approve !== 'boolean') throw new Error('approve 必须是布尔值（true 同意 / false 拒绝）');
+    const approve = params.approve;
+    const rawFlag = String(params.flag ?? '').trim().slice(0, 256);
+    const rawGroupId = String(params.groupId ?? '').trim();
+    if (rawGroupId && !validQQId(rawGroupId)) throw new Error('groupId 格式无效：必须是群号');
+    if (!rawFlag && !rawGroupId) throw new Error('flag 和 groupId 至少需要提供一个');
+    const reason = !approve ? this.assertSocialText(params.reason, 'reason', 100) : '';
+    if (!this.transport?.setGroupInviteRequest) throw new Error('QQ 通道未连接或不支持处理群邀请');
+    const { invites } = await this.listGroupInvites();
+    const target = rawFlag
+      ? invites.find((r) => r.flag === rawFlag && (!rawGroupId || r.groupId === rawGroupId))
+      : invites.find((r) => r.groupId === rawGroupId);
+    if (!target) throw new Error('未找到对应的 QQ 群邀请，请先调用 qq_list_group_invites 查看最新邀请列表');
+    const flag = String(target.flag);
+    const groupId = String(target.groupId);
+    const res = await this.transport.setGroupInviteRequest({
+      flag,
+      group_id: groupId,
+      approve,
+      ...(reason ? { reason } : {}),
+    });
+    const status = approve ? 'approved' : 'rejected';
+    this.rememberHandledSocialRequest(flag, status);
+    this.seenSocialRequestFlags.add(`group_invite:${flag}`);
+    if (approve) void this.syncDirectoryNames().catch(() => {});
+    const confirmed = (res && typeof res === 'object' ? (res as Record<string, unknown>).confirmedByGroupList : undefined) === true;
+    return { ok: true, flag, groupId, approve, status, ...(confirmed ? { confirmedByGroupList: true } : {}) };
   }
 
   private trimGroupMemberCache(): void {

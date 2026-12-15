@@ -65,6 +65,7 @@
   - `classifyIncomingWake` 中 `atMention` 优先于 `reply`：引用回复带 QQ 默认 `@` 时 `directWakeReason` 为 `atMention`。
   - `qq_get_conversation_history` 未传锚点且 `count < 20`：15 分钟内按 `seenInContextIds`（上限 120）增量裁剪（留 1 条重叠 + 未读）；`people` 字典 30 分钟内按 `announcedPeopleDigests` 去重；`runtime` 发 `context_reset` 时清空两者。
   - 提醒状态存 `state/ntqq-reminders-<account>.sqlite`（禁落正文/附件）；多气泡发送前全量校验：引用、单泡 `@` ≤ 3 且禁 `@all`、`outbound-guard`（精确密钥 `len ≥ 12` / PEM / `\uFFFD` / `` ``` `` / `[text](url)` / `**bold**`）。
+  - 好友申请与群邀请（`request:friend` / `request:group_invite`）只以元数据唤醒主会话（flag 去重，不带昵称/留言）；主会话经 `qq_list/handle_friend_request`、`qq_list/handle_group_invite` 处理，处理时目标必须在实时列表内，`remark`/`reason` 过长度与出站密钥检查；群邀请列表合并系统通知与私聊邀群卡片并过滤已加入群。
 - **注意调度与决策门控（`src/scheduler/`、`src/runtime/llm-providers.ts`）**
   - `P1`（私聊 / `@` / `reply` / 角色名 / 关键词 / 戳一戳）直通主模型，完全绕过防抖与门控；`P2` 热群防抖（`hotWindowMs`，同段内隔 `hotRearmMs` 再问）；`P3` 按 `coldQuietMs` 或 `coldMessageThreshold` 先到先问，问完清零，热窗口内不计数。
   - `DecisionGate` 主路径经 `chat-gate.ts` 调 OpenAI 兼容补全（默认 `muse-ember-1.1`，固定 `reasoning_effort: "minimal"`、`max_tokens: 256`、不送图），动作直接生效不看 `ignoreConfidence`；仅失败回落 `callSystemOneDecision`（默认 `jev-1.14`，消费 `answers.action.{choice,confidence}`，`ignore` 仅 `confidence >= ignoreConfidence` 拦截，图只送备用且 `jev-` 不送图）。
@@ -109,3 +110,4 @@
 | 2026-12-15 | 冷热按发言状态切换 | 冷群安静 5 分钟或 20 条先到先问、问后清零（热窗不计数）；发过言即进热群；普通门禁同次返回 `topic` 每群一段。 |
 | 2026-12-15 | 通用全类型卡片与自由发卡 | Ark/XML 等全类型递归兼容；`card_templates` 只存脱敏骨架旁路采集；`qq_send_card` 等 9 模式过密钥检查。 |
 | 2026-12-15 | 外部供应商挡位透传 | `ReasoningEffort` 放宽为 `none..max` 全集，供应商菜单原样透传并声明进托管块；原生 Grok 路径钳制到自带菜单。 |
+| 2026-12-15 | 好友申请与群邀请自动处理 | 新申请只以元数据唤醒主会话，经 list/handle 四工具处理（目标实时校验、文本过出站检查）；好友默认倾向同意，群邀请看熟识与风险提示；邀群卡片合并并过滤已加入群。 |

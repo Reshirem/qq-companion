@@ -95,4 +95,4 @@ flowchart LR
 
 ### Phase 4（进行中）：后台任务闭环与按需演进
 - **已落地（后台任务 + 固定定时维护 + `agy` 开发协作）**：`src/life/`（SQLite `self_intents` / `self_thoughts` / `self_state` / `proactive_log` / `life_routine_state` / `memory_scope_cursors` / `prompt_proposals`、独立一次性后台 ACP 运行器 `SoloLifeRunner`、7 工具 `life` MCP，独处不挂 `qq` 且仅加载基础角色卡）、两个独立于随机独处开关的每日固定无工具任务（`memory_consolidate.ts` 夜间只读增量爬楼整理活页纸、`prompt-optimizer.ts` 基于留底与反白熊守卫的自动局部修订与一键回滚，各自支持独立渠道/模型选择，覆写前落盘备份且不暴露于 WebUI）、`src/dev/`（SQLite `agy_jobs`、`AgyDevRunner`、5 工具 `dev` MCP **仅在号主/独处权限的后台 `solo` 轮次挂载**）、WebUI 侧栏更名为「**后台任务**」（含「定时与独处 / 开发协作 (agy)」子切页）。
-- **后续预留扩展位**：基于精简后的 5 行 `prompts/core.md` 与 `eval_turns` 持续观察（遵守 3 次复现门槛）；按需接入 `runtime.cjs` 已有 `friend` / `group_invite` 扩圈审批队列或黑话学习。
+- **后续预留扩展位**：基于精简后的 5 行 `prompts/core.md` 与 `eval_turns` 持续观察（遵守 3 次复现门槛）；按需接入黑话学习（`friend` / `group_invite` 扩圈审批已于 2026-12-15 接通，见 `DECISIONS.md`）。

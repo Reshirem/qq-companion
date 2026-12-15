@@ -275,6 +275,39 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 200, data);
       return true;
     }
+    if (req.method === 'GET' && pathname === '/api/qq/friend-requests') {
+      const data = await ctx.qqChannel.listFriendRequests();
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/friend-request/handle') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.qqChannel.handleFriendRequest({
+        flag: typeof body.flag === 'string' ? body.flag : undefined,
+        userId: body.userId != null ? String(body.userId) : undefined,
+        approve: typeof body.approve === 'boolean' ? body.approve : undefined,
+        remark: typeof body.remark === 'string' ? body.remark : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/group-invites') {
+      const data = await ctx.qqChannel.listGroupInvites();
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/group-invite/handle') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.qqChannel.handleGroupInvite({
+        flag: typeof body.flag === 'string' ? body.flag : undefined,
+        groupId: body.groupId != null ? String(body.groupId) : undefined,
+        approve: typeof body.approve === 'boolean' ? body.approve : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
     if (req.method === 'POST' && pathname === '/api/qq/poke') {
       const body = await ctx.readJsonBody(req);
       const data = await ctx.qqChannel.sendPoke({

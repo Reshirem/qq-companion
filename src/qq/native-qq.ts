@@ -12,6 +12,37 @@ import type { QQSegment, RawQQMessage } from './model-view.ts';
 
 export type QQChatKind = 'group' | 'private';
 
+export interface QQFriendRequestItem {
+  flag: string;
+  user_id: string;
+  nickname?: string;
+  comment?: string;
+  group_id?: string;
+  is_doubt?: boolean;
+  time?: number;
+}
+
+export interface QQGroupInviteItem {
+  flag: string;
+  group_id: string;
+  group_name?: string;
+  user_id?: string;
+  nickname?: string;
+  comment?: string;
+  warning_tips?: string;
+  is_doubt?: boolean;
+  source?: string;
+  time?: number;
+}
+
+export interface QQGroupInviteCardRow {
+  message_id: string;
+  user_id?: string;
+  peer_id?: string;
+  time?: number;
+  data: string;
+}
+
 export interface NativeQQHealth {
   mode: 'native';
   connected: boolean;
@@ -238,6 +269,12 @@ export class NativeQQ extends EventEmitter {
       if (packet.event && typeof packet.event === 'object') {
         const ev = packet.event as RawQQMessage;
         if (String(ev.self_id ?? '') !== this.account) return;
+        const requestType = String((ev as unknown as Record<string, unknown>).request_type ?? '').trim();
+        if (ev.post_type === 'request' && requestType) {
+          this.health.lastPacketAt = Date.now();
+          this.emit(`request:${requestType}`, ev);
+          return;
+        }
         if (ev.message_type !== 'private' && ev.message_type !== 'group') return;
         this.health.lastPacketAt = Date.now();
         if (ev.post_type === 'notice' && ev.notice_type) {
@@ -335,6 +372,59 @@ export class NativeQQ extends EventEmitter {
       } catch {}
     }
     return list;
+  }
+
+  async getFriendRequests(): Promise<QQFriendRequestItem[]> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const call = this.call;
+    const account = this.account;
+    const res = await call('get_friend_requests', {}, 20_000);
+    if (this.call !== call || this.account !== account) throw new Error('QQ 连接或登录账号已切换，请重新读取');
+    return Array.isArray(res) ? (res as QQFriendRequestItem[]) : [];
+  }
+
+  async setFriendAddRequest(params: {
+    flag: string;
+    user_id: string;
+    approve: boolean;
+    remark?: string;
+    reason?: string;
+  }): Promise<unknown> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const call = this.call;
+    const account = this.account;
+    const res = await call('set_friend_add_request', { ...params }, 20_000);
+    if (this.call !== call || this.account !== account) throw new Error('QQ 连接或登录账号已切换，操作结果未知');
+    return res;
+  }
+
+  async getGroupInvites(): Promise<QQGroupInviteItem[]> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const call = this.call;
+    const account = this.account;
+    const res = await call('get_group_invites', {}, 20_000);
+    if (this.call !== call || this.account !== account) throw new Error('QQ 连接或登录账号已切换，请重新读取');
+    return Array.isArray(res) ? (res as QQGroupInviteItem[]) : [];
+  }
+
+  async setGroupInviteRequest(params: {
+    flag: string;
+    group_id: string;
+    approve: boolean;
+    reason?: string;
+  }): Promise<unknown> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const call = this.call;
+    const account = this.account;
+    const res = await call('set_group_invite_request', { ...params }, 20_000);
+    if (this.call !== call || this.account !== account) throw new Error('QQ 连接或登录账号已切换，操作结果未知');
+    return res;
+  }
+
+  async scanGroupInviteCards(): Promise<QQGroupInviteCardRow[]> {
+    if (!this.read) return [];
+    const res = await this.read('group_invite_cards', { days: 7, limit: 50 }, 30_000);
+    return Array.isArray(res) ? (res as QQGroupInviteCardRow[]) : [];
   }
 
   async getHistory(params: {

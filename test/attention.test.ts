@@ -122,6 +122,50 @@ test('P1 direct wake bypasses decision-gate, queues while busy, and flushes on t
   sched.stop();
 });
 
+test('social request wakes main session with tool hint and applicant ids only, even with zero unread', async () => {
+  const base = loadConfig(ROOT);
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  // Social keys have no conversation unread; flush must still deliver them.
+  channel.unread.set('social:friend:30003', 0);
+  channel.unread.set('social:group:777001', 0);
+
+  const formatted = formatMetadataWakePrompt([
+    { key: 'social:friend:30003', priority: 1, reason: 'friendRequest', userId: '30003', messageId: '', seq: 0, unreadCount: 0, at: 1 },
+  ]);
+  assert.ok(formatted.includes('qq_list_friend_requests'));
+  assert.ok(formatted.includes('不可信输入'));
+  assert.ok(!formatted.includes('id:undefined'));
+
+  const gate = new DecisionGate({ getConfig: () => base, fetchImpl: (async () => new Response('{}')) as typeof fetch });
+  const sched = new AttentionScheduler({
+    getConfig: () => base,
+    channel,
+    decisionGate: gate,
+    runtime,
+    p1MergeMs: 10,
+  });
+  sched.start();
+
+  channel.emit('social_request', { kind: 'friend', flag: 'native:u_30003:111', userId: '30003', groupId: '' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runtime.prompts.length, 1);
+  assert.equal(runtime.prompts[0].trigger, 'qq-p1');
+  assert.ok(runtime.prompts[0].text.includes('好友申请'));
+  assert.ok(runtime.prompts[0].text.includes('qq_list_friend_requests'));
+  assert.ok(runtime.prompts[0].text.includes('userId=30003'));
+  assert.ok(!runtime.prompts[0].text.includes('native:u_30003'), 'raw flag must not leak into wake prompt');
+  assert.deepEqual(channel.delivered, [], 'social wakes do not mark conversation delivery');
+
+  channel.emit('social_request', { kind: 'group_invite', flag: 'native:777001:4242', userId: '20003', groupId: '777001' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(runtime.prompts.length, 2);
+  assert.ok(runtime.prompts[1].text.includes('邀请加群'));
+  assert.ok(runtime.prompts[1].text.includes('qq_list_group_invites'));
+  assert.ok(runtime.prompts[1].text.includes('777001'));
+  sched.stop();
+});
+
 test('P2 hot-group debounce consults decision-gate and respects block vs wake decisions', async () => {
   const base = loadConfig(ROOT);
   const cfg = {
