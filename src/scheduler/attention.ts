@@ -157,11 +157,11 @@ export function formatMetadataWakePrompt(
   const footer =
     topPriority === 1
       ? allP1GroupReplies
-        ? '有人引用了你的消息，请用 qq_get_conversation_history 查看上下文。有新问题、新信息，或这事还指着你、缺你一句就接不上，就自然回应。只是把梗、表情或同一句意思抛回来，直接不调发送工具、留一句内心独白收住即可。'
-        : '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
+        ? '有人引用了你刚发的消息。用 qq_get_conversation_history 把这句和前后文看完，再决定接不接。'
+        : '有人直接来找你。用 qq_get_conversation_history 把这条和前后文看完再回。'
       : topPriority === 2
-        ? '你刚才在这个群里说过话，所以这会儿还接着看一会儿，看看后来又聊到了哪里。这条提醒里没有聊天正文，用 qq_get_conversation_history 把后面的消息看一看。看完在控制台留一句独白，说说你刚看到的就行。'
-        : '余光瞥见群里可能有感兴趣的内容，用 qq_get_conversation_history 瞄一眼，无感就略过。';
+        ? '你刚在这个群说过话，后来又来了几句。用 qq_get_conversation_history 看看后来聊到了哪里。'
+        : '这个群安静了一阵，又攒了几句。用 qq_get_conversation_history 看看是不是你想接的。';
 
   const header = formatClockHeader(opts);
   return [
@@ -181,8 +181,8 @@ export function formatSelfIntentPrompt(intent: SelfIntentRow, opts?: WakePromptM
       ? `- 目标会话：${intent.targetKey}`
       : '- 目标会话：未指定（按需决定或仅整理记录）';
   const guide = isWebui
-    ? '这是你自己之前定下或后台交回的提醒，请直接用平时口吻在控制台自然回复号主；处理完可顺手用 self_schedule_cancel(status="done") 标为完成。'
-    : '这是你自己之前定下的提醒。先按需用 qq_get_conversation_history 看一眼对方最新气氛，再决定要不要用平时口吻发消息；处理完可顺手用 self_schedule_cancel(status="done") 标为完成。';
+    ? '到点了。在这里跟号主说一声，说完用 self_schedule_cancel(status="done") 标掉。'
+    : '到点了。先用 qq_get_conversation_history 看一眼那边现在的气氛，想说再用 qq_send_message。说完或决定不说，都用 self_schedule_cancel(status="done") 标掉。';
   return [
     ...(header ? [header] : []),
     `【自己的预约提醒 #${intent.id}（${intent.kind}）】`,
@@ -209,8 +209,8 @@ export function formatDevDonePrompt(job: AgyJobRow, opts?: WakePromptMetaOptions
   const isWebui = job.notifyTargetKey === 'webui';
   const bodyText = (job.summary || job.errorText || '无摘要输出').slice(0, 1200);
   const guide = isWebui
-    ? '后台 agy 开发任务刚结束，请用角色平时自然口吻直接在这里向号主汇报结果与下一步（若失败/卡在权限，如实说明并可提议续跑）。'
-    : `后台 agy 开发任务刚结束。请先按需看一眼 ${job.notifyTargetKey} 的最新气氛，再用 qq_send_message 按平时自然口语向对方汇报要点（纯文本短气泡，勿贴大段代码/Markdown；若失败或卡住也如实说明，如需续跑可带 conversationId 派一条 kind="solo" 任务）。`;
+    ? '后台那件开发做完了。在这里跟号主说结果；没做成也照实说，要续跑就再派一条。'
+    : `后台那件开发做完了。先用 qq_get_conversation_history 看一眼 ${job.notifyTargetKey} 现在的气氛，再用 qq_send_message 把结果告诉对方。没做成也照实说，要续跑就带上 conversationId 再派一条 kind="solo"。`;
   return [
     ...(header ? [header] : []),
     `【后台开发任务结束 #${job.id}（${DEV_STATUS_LABELS[job.status] ?? job.status}）】`,
@@ -236,7 +236,7 @@ export function formatSelfThoughtPrompt(
     `- 想法：${thought.summary}`,
     ...(thought.mood ? [`- 情绪/口吻：${thought.mood}`] : []),
     `- 建议聊聊的对象：${resolvedKey || '未指定'}`,
-    '这是你刚才独处时攒下来的念头。先按需看一眼目标会话最近气氛（若正在吵架或聊沉重话题就先别硬插）；想聊就用 qq_send_message 按平时口吻自然说，不想发就直接略过。结束前可顺手调用 self_thought_resolve 标记 sent 或 dismissed。',
+    '这是你刚才自己攒下的一句。先用 qq_get_conversation_history 看一眼那边现在的气氛，想说再用 qq_send_message。说了就用 self_thought_resolve 标 sent，不说就标 dismissed。',
   ].join('\n');
 }
 

@@ -513,11 +513,11 @@ test('formatMetadataWakePrompt differentiates P1/P2/P3 tiers, filters machine ga
 
   assert.ok(p1.includes('上次独处自记（45分钟前）：刚醒有点困'));
   assert.ok(!p1.includes('当下状态：'));
-  assert.ok(p1.includes('有人直接找你'));
+  assert.ok(p1.includes('有人直接来找你'));
   assert.ok(!p1.includes('觉得无需插嘴可直接安静收尾'));
   assert.ok(!p1Expired.includes('昨晚半夜状态'));
-  assert.ok(p2.includes('接着看一会儿'));
-  assert.ok(p2.includes('留一句独白'));
+  assert.ok(p2.includes('后来又来了几句'));
+  assert.ok(p2.includes('后来聊到了哪里'));
   assert.ok(!p2.includes('延续刚才游戏话题'));
   assert.ok(!p2.includes('观察提示'));
   const p2Topic = formatMetadataWakePrompt([
@@ -525,9 +525,9 @@ test('formatMetadataWakePrompt differentiates P1/P2/P3 tiers, filters machine ga
   ]);
   assert.ok(p2Topic.includes('这会儿还在聊：还在对一局游戏的输赢'));
   assert.ok(!p2Topic.includes('观察提示'));
-  assert.ok(p3.includes('可能有感兴趣的内容'));
+  assert.ok(p3.includes('又攒了几句'));
   assert.ok(!p3.includes('聊到AI工具兴趣点'));
-  assert.ok(p3.includes('余光瞥见'));
+  assert.ok(p3.includes('是不是你想接的'));
   assert.ok(!p3MachineTag.includes('systemone:ignore'));
   assert.ok(!p3MachineTag.includes('观察提示'));
 });
@@ -811,7 +811,7 @@ test('Group quote-reply P1 tracks real round-trip exchangeStreak, allows silent 
     now += 1_000;
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 2, messageId: 'r2' }));
     assert.equal(await sched.flush(), true);
-    assert.ok(runtime.prompts[0].text.includes('直接不调发送工具、留一句内心独白收住即可'));
+    assert.ok(runtime.prompts[0].text.includes('再决定接不接'));
     assert.ok(!runtime.prompts[0].text.includes('连续引用来回'));
 
     // Assistant replies, then peer sends quote-reply that also carries native @ (classified as atMention)
@@ -821,7 +821,7 @@ test('Group quote-reply P1 tracks real round-trip exchangeStreak, allows silent 
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'atMention', replyTargetIsSelf: true, seq: 3, messageId: 'r3' }));
     assert.equal(await sched.flush(), true);
     assert.ok(runtime.prompts[1].text.includes('连续引用来回 2 轮'));
-    assert.ok(runtime.prompts[1].text.includes('直接不调发送工具、留一句内心独白收住即可'));
+    assert.ok(runtime.prompts[1].text.includes('再决定接不接'));
 
     // Owner quote-replies never emit streak note
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '99999', isOwner: true, directWakeReason: 'reply', replyTargetIsSelf: true, seq: 4, messageId: 'r4' }));
@@ -838,7 +838,7 @@ test('Group quote-reply P1 tracks real round-trip exchangeStreak, allows silent 
     now += 500;
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'reply', replyTargetIsSelf: true, seq: 7, messageId: 'r7' }));
     assert.equal(await sched.flush(), true);
-    assert.ok(runtime.prompts[4].text.includes('有人直接找你'));
+    assert.ok(runtime.prompts[4].text.includes('有人直接来找你'));
     assert.ok(runtime.prompts[4].text.includes('连续引用来回 3 轮'));
 
     // After hotWindowMs elapses, streak resets back to 1
