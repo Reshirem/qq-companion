@@ -127,17 +127,18 @@ test('P2 hot-group debounce consults decision-gate and respects block vs wake de
   const cfg = {
     ...base,
     llmProviders: { providers: [{ ...base.llmProviders.providers[0], apiKey: 'test-key-123456' }] },
-    scheduler: { ...base.scheduler, hotWindowMs: 60_000, hotDebounceMs: 25, hotExtendMs: 20, hotMaxDebounceMs: 60 },
+    scheduler: { ...base.scheduler, hotWindowMs: 60_000, hotDebounceMs: 25, hotExtendMs: 20, hotMaxDebounceMs: 60, hotRearmMs: 5_000 },
     decisionGate: { ...base.decisionGate, enabled: true, dryRun: false, ignoreConfidence: 0.75 },
   };
   let nextAction: 'ignore' | 'wake' = 'ignore';
   const gate = new DecisionGate({
     getConfig: () => cfg,
     fetchImpl: (async () =>
-      new Response(JSON.stringify({ answers: { action: { choice: nextAction, confidence: 0.92 } } }), { status: 200 })) as typeof fetch,
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: nextAction, reason: '测试判定' }) } }] }), { status: 200 })) as typeof fetch,
   });
   const channel = new FakeChannel();
-  channel.lastReply.set('group:88888', Date.now());
+  let now = 5_000_000;
+  channel.lastReply.set('group:88888', now);
   const runtime = new FakeRuntime();
   const sched = new AttentionScheduler({
     getConfig: () => cfg,
@@ -145,6 +146,7 @@ test('P2 hot-group debounce consults decision-gate and respects block vs wake de
     decisionGate: gate,
     runtime,
     p1MergeMs: 10,
+    now: () => now,
   });
   sched.start();
 
@@ -154,8 +156,9 @@ test('P2 hot-group debounce consults decision-gate and respects block vs wake de
   assert.equal(runtime.prompts.length, 0);
   assert.equal(gate.getStats().suppressed, 1);
 
-  // Second passive hot-group burst -> passed by decision-gate -> wakes runtime as qq-p2
+  // Second passive hot-group burst, after the rearm gap -> passed by decision-gate -> wakes runtime as qq-p2
   nextAction = 'wake';
+  now += 6_000;
   channel.emit('incoming', makeEvent({ seq: 11, messageId: '7002' }));
   await new Promise((r) => setTimeout(r, 120));
   assert.equal(runtime.prompts.length, 1);
@@ -212,7 +215,7 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
   const cfg = {
     ...base,
     llmProviders: { providers: [{ ...base.llmProviders.providers[0], apiKey: 'test-key-123456' }] },
-    scheduler: { ...base.scheduler, hotWindowMs: 60_000, hotDebounceMs: 20, hotExtendMs: 15, hotMaxDebounceMs: 50 },
+    scheduler: { ...base.scheduler, hotWindowMs: 60_000, hotDebounceMs: 20, hotExtendMs: 15, hotMaxDebounceMs: 50, hotRearmMs: 5_000 },
     decisionGate: { ...base.decisionGate, enabled: true, dryRun: false, includeImages: true },
   };
 
@@ -221,7 +224,7 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
     getConfig: () => cfg,
     fetchImpl: (async () => {
       gateCalls += 1;
-      return new Response(JSON.stringify({ answers: { action: { choice: 'wake', confidence: 0.9 } } }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"wake","reason":"测试判定"}' } }] }), { status: 200 });
     }) as typeof fetch,
   });
 
@@ -253,12 +256,15 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
   });
 
   const runtime = new FakeRuntime();
+  let now = 5_000_000;
+  channel.getLastAiReplyAt = () => now;
   const sched = new AttentionScheduler({
     getConfig: () => cfg,
     channel,
     decisionGate: gate,
     runtime,
     p1MergeMs: 10,
+    now: () => now,
     fetchGateImages: async (_key, ids) => {
       fetchedIds.push([...ids]);
       return [{ mimeType: 'image/png', base64: 'AAAA' }];
@@ -274,6 +280,7 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
   assert.equal(runtime.prompts.length, 1);
 
   // Case 1b: Next passive event (seq 2, text-only) must NOT re-fetch seq 1's already-evaluated image even if unreadCount > 1.
+  now += 6_000;
   unread = 3;
   channel.getRecentContext = async () => ({
     unreadCount: unread,
@@ -317,7 +324,7 @@ test('Model request failures back off exponentially, block bypasses/gate, and re
     getConfig: () => cfg,
     fetchImpl: (async () => {
       gateCalls += 1;
-      return new Response(JSON.stringify({ answers: { action: { choice: 'wake', confidence: 0.9 } } }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"wake","reason":"测试判定"}' } }] }), { status: 200 });
     }) as typeof fetch,
   });
 
@@ -513,6 +520,11 @@ test('formatMetadataWakePrompt differentiates P1/P2/P3 tiers, filters machine ga
   assert.ok(p2.includes('留一句独白'));
   assert.ok(!p2.includes('延续刚才游戏话题'));
   assert.ok(!p2.includes('观察提示'));
+  const p2Topic = formatMetadataWakePrompt([
+    { key: 'group:60001', priority: 2, reason: 'groupFollowup', userId: '20002', messageId: '105', seq: 5, unreadCount: 2, at: nowMs, topicNote: '还在对一局游戏的输赢' },
+  ]);
+  assert.ok(p2Topic.includes('这会儿还在聊：还在对一局游戏的输赢'));
+  assert.ok(!p2Topic.includes('观察提示'));
   assert.ok(p3.includes('可能有感兴趣的内容'));
   assert.ok(!p3.includes('聊到AI工具兴趣点'));
   assert.ok(p3.includes('余光瞥见'));
@@ -842,7 +854,8 @@ test('Group quote-reply P1 tracks real round-trip exchangeStreak, allows silent 
 test('AttentionScheduler drops deferred stale cold passive check once group enters hot window', async () => {
   const cfg = loadConfig(ROOT);
   cfg.qq.reminders.groupActivity = true;
-  cfg.scheduler.coldAggregateMs = 10;
+  cfg.scheduler.coldQuietMs = 10;
+  cfg.scheduler.coldMessageThreshold = 20;
   cfg.scheduler.hotWindowMs = 60_000;
   const channel = new FakeChannel();
   const runtime = new FakeRuntime();

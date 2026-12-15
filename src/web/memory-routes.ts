@@ -1,14 +1,40 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { saveConfig, type CompanionConfig, type MemoryConfig } from '../config.ts';
-import { MEMORY_SOFT_LIMITS, type MemoryStore } from '../memory/store.ts';
+import { MEMORY_SOFT_LIMITS, parsePersonFrontmatter, type MemoryStore } from '../memory/store.ts';
+
+export interface MemoryRouteQQChannelLike {
+  getScopeDisplayName?(scopeKey: string): string;
+  getKnownUserDisplayName?(userId: string): string;
+}
 
 export interface MemoryRouteContext {
   rootDir: string;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
   memoryStore?: MemoryStore;
+  qqChannel?: MemoryRouteQQChannelLike;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+}
+
+function resolveDocTitle(
+  doc: { kind: string; target: string; scopeKey?: string; title?: string; content?: string },
+  qqChannel?: MemoryRouteQQChannelLike,
+): string {
+  if (doc.title) return doc.title;
+  if (doc.kind === 'scope') {
+    const key = doc.scopeKey || doc.target;
+    return qqChannel?.getScopeDisplayName?.(key) || '';
+  }
+  if (doc.kind === 'person') {
+    if (doc.content) {
+      const fromFm = parsePersonFrontmatter(doc.content).meta.name;
+      if (fromFm) return fromFm;
+    }
+    const uid = doc.target.startsWith('person:') ? doc.target.slice('person:'.length) : '';
+    return uid ? (qqChannel?.getKnownUserDisplayName?.(uid) || '') : '';
+  }
+  return '';
 }
 
 export async function handleMemoryRoutes(
@@ -48,7 +74,10 @@ export async function handleMemoryRoutes(
       if (req.method === 'GET' && pathname === '/api/memory/index') {
         const scope = url.searchParams.get('scope') || undefined;
         const bypassEnabled = url.searchParams.get('admin') === '1';
-        const items = ctx.memoryStore.listIndex({ scope, bypassEnabled });
+        const items = ctx.memoryStore.listIndex({ scope, bypassEnabled }).map((item) => {
+          const title = resolveDocTitle(item, ctx.qqChannel);
+          return title ? { ...item, title } : item;
+        });
         ctx.sendJson(res, 200, {
           ok: true,
           result: { scope: scope || '', items, softLimits: MEMORY_SOFT_LIMITS },
@@ -59,11 +88,13 @@ export async function handleMemoryRoutes(
 
       if (req.method === 'POST' && pathname === '/api/memory/read') {
         const body = await ctx.readJsonBody(req);
-        const result = ctx.memoryStore.readTarget({
+        const rawResult = ctx.memoryStore.readTarget({
           target: String(body.target ?? ''),
           scope: typeof body.scope === 'string' && body.scope ? body.scope : undefined,
           bypassEnabled: body.admin === true,
         });
+        const title = resolveDocTitle(rawResult, ctx.qqChannel);
+        const result = title ? { ...rawResult, title } : rawResult;
         ctx.sendJson(res, 200, { ok: true, result });
         return true;
       }

@@ -547,6 +547,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
           memoryStore: deps.memoryStore,
+          qqChannel: deps.qqChannel,
           readJsonBody,
           sendJson,
         })

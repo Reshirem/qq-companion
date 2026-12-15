@@ -45,6 +45,8 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
   const enabled = Boolean(memStatus?.enabled);
   const liveBytes = TEXT_ENCODER.encode(editText).length;
   const isDirty = Boolean(activeDoc && editText !== activeDoc.content);
+  const titleByTarget = Object.fromEntries(docs.filter((d) => d.title).map((d) => [d.target, d.title]));
+  const activeTitle = activeDoc ? (activeDoc.title || titleByTarget[activeDoc.target] || '') : '';
 
   async function loadIndex(keepSelection = true) {
     try {
@@ -255,7 +257,9 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
                     onClick=${() => openTarget(hit.target)}
                   >
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                      <strong class="mono" style="font-size:12.5px">${hit.relPath}</strong>
+                      <strong style="font-size:12.5px">
+                        ${titleByTarget[hit.target] ? html`${titleByTarget[hit.target]} <span class="mono" style="opacity:0.7;font-weight:400">(${hit.relPath})</span>` : html`<span class="mono">${hit.relPath}</span>`}
+                      </strong>
                       <span class="pill mono">${hit.target}</span>
                     </div>
                     ${(hit.snippets || []).map((line) => html`
@@ -294,10 +298,15 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
                           <button
                             class="btn sm ${selectedTarget === d.target ? 'primary' : ''}"
                             style="width:100%;justify-content:space-between;margin-bottom:4px;text-align:left;gap:6px"
+                            title=${d.title ? `${d.title} (${d.target})` : d.target}
                             onClick=${() => openTarget(d.target)}
                           >
-                            <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.target}</span>
-                            <span class="mono" style="font-size:11px;opacity:${overSoft ? '1' : '0.75'};color:${overSoft ? 'var(--warn, #e0a030)' : 'inherit'}">
+                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">
+                              ${d.title
+                                ? html`<span>${d.title}</span> <span class="mono" style="opacity:0.65;font-size:11px">${d.target}</span>`
+                                : html`<span class="mono">${d.target}</span>`}
+                            </span>
+                            <span class="mono" style="font-size:11px;flex-shrink:0;opacity:${overSoft ? '1' : '0.75'};color:${overSoft ? 'var(--warn, #e0a030)' : 'inherit'}">
                               ${fmtBytes(d.bytes)}${d.softLimitBytes > 0 ? `/${fmtBytes(d.softLimitBytes)}` : ''}
                             </span>
                           </button>
@@ -312,7 +321,8 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
               ${activeDoc ? html`
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
                   <div>
-                    <strong class="mono">${activeDoc.relPath}</strong>
+                    ${activeTitle ? html`<strong style="margin-right:8px">${activeTitle}</strong>` : null}
+                    <strong class="mono" style=${activeTitle ? 'opacity:0.75;font-weight:500' : ''}>${activeDoc.relPath}</strong>
                     <span class="msg-meta mono" style="margin-left:8px;font-size:12px">
                       ${fmtBytes(liveBytes)}${activeDoc.softLimitBytes > 0 ? ` / 软上限 ${fmtBytes(activeDoc.softLimitBytes)}` : ''}
                       ${activeDoc.found ? ` · 更新于 ${fmtDateTime(activeDoc.updatedAt)}` : ' · 尚未创建（保存即新建）'}

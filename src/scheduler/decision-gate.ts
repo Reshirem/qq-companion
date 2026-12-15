@@ -3,13 +3,13 @@ import { readRoleCardParts, type CompanionConfig, type LlmProviderConfig } from 
 import { describeAge, type ModelMessageView } from '../qq/model-view.ts';
 import type { EvalStore, TurnUsage } from '../runtime/eval-store.ts';
 import {
-  callChatDecisionJson,
   callSystemOneDecision,
   emptyUsage,
   resolveProviderUrls,
   type DecisionProviderCallResult,
   type SystemOneQuestion,
 } from '../runtime/llm-providers.ts';
+import { callChatGate } from './chat-gate.ts';
 
 export type GateMode = 'hot' | 'cold';
 
@@ -28,6 +28,8 @@ export interface DecisionGateInput {
   images?: DecisionGateImage[];
   lastAiReplyAgo: string;
   roleName: string;
+  /** 上一轮普通门禁留下的当前话题。备用路径不使用。 */
+  priorTopic?: string;
 }
 
 export interface DecisionGateResult {
@@ -43,6 +45,8 @@ export interface DecisionGateResult {
   usedModel: string;
   usedFallback: boolean;
   reason: string;
+  /** 主路径给出的当前话题。仅普通对话模型填写；空字符串表示翻篇或没有一件事。备用路径不填。 */
+  topic: string;
   latencyMs: number;
 }
 
@@ -96,12 +100,6 @@ const GROUP_WAKE_QUESTIONS: Record<string, SystemOneQuestion> = {
   },
 };
 
-const CHAT_GATE_SYSTEM_PROMPT = [
-  '你是 QQ 群聊被动唤醒的轻量守门员，请结合角色基础设定、补充唤醒偏好与场景，重点根据「新增未读」判断是否值得唤醒主模型。',
-  '只输出严格 JSON：{"action":"wake"|"defer"|"ignore","confidence":0.0到1.0,"reason":"15字内简述"}。',
-  'ignore=纯水群/寒暄/纯表情斗图/只是接梗、附和或复读/不感兴趣或禁区题材/幕后聊模型程序/明确@或回复别人/话题结束；defer=对方话还没说完适合稍等；wake=新增未读在问角色、向角色求助或试探，或抛出角色确实关心的具体话题。',
-].join('\n');
-
 function stripPlaceholders(text: string): string {
   return String(text ?? '')
     .replace(/\[(?:图片|动画表情|系统表情|表情(?::[^\]]*)?)\]/g, '')
@@ -112,6 +110,17 @@ function stripPlaceholders(text: string): string {
 function modelSupportsImages(modelId: string): boolean {
   const id = String(modelId ?? '').trim().toLowerCase();
   return Boolean(id) && !id.startsWith('jev-');
+}
+
+function mergeUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    cachedReadTokens: a.cachedReadTokens + b.cachedReadTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    reasoningTokens: a.reasoningTokens + b.reasoningTokens,
+    costUsdTicks: a.costUsdTicks + b.costUsdTicks,
+    apiDurationMs: a.apiDurationMs + b.apiDurationMs,
+  };
 }
 
 function truncateChars(text: string, maxChars: number): { text: string; totalChars: number; truncated: boolean } {
@@ -288,6 +297,7 @@ export class DecisionGate {
     confidence: number;
     latencyMs: number;
     reason: string;
+    topic: string;
     message: string;
   }> {
     const cfg = this.getConfig();
@@ -304,11 +314,12 @@ export class DecisionGate {
         confidence: 0,
         latencyMs: 0,
         reason: 'missing_provider',
+        topic: '',
         message: `找不到供应商：${providerId}`,
       };
     }
     const urls = resolveProviderUrls(provider);
-    const protocol = urls.systemOneUrl ? 'systemone' : (urls.chatCompletionsUrl ? 'chat_completions' : 'none');
+    const protocol = urls.chatCompletionsUrl ? 'chat_completions' : 'none';
     const roleSection = this.buildRoleSection();
     const sample = [
       roleSection,
@@ -317,15 +328,22 @@ export class DecisionGate {
     ]
       .filter(Boolean)
       .join('\n\n');
-    const res = await this.invokeProvider(provider, model, sample, timeoutMs);
+    const res = await callChatGate({
+      provider,
+      model,
+      userPrompt: sample,
+      timeoutMs,
+      fetchImpl: this.fetchImpl,
+    });
     return {
       ok: res.ok,
       protocol,
       model: res.model || model,
       action: res.action ?? '',
-      confidence: res.confidence ?? 0,
+      confidence: 0,
       latencyMs: res.latencyMs,
-      reason: res.reason ?? res.kind ?? '',
+      reason: res.reason || res.kind || '',
+      topic: res.topic,
       message: res.ok ? '连通正常' : res.message || '调用失败',
     };
   }
@@ -363,42 +381,33 @@ export class DecisionGate {
     });
   }
 
-  private async invokeProvider(
+  private async invokeSystemOneFallback(
     provider: LlmProviderConfig,
     model: string,
     promptText: string,
     timeoutMs: number,
     images: readonly DecisionGateImage[] = [],
-  ): Promise<DecisionProviderCallResult> {
-    const urls = resolveProviderUrls(provider);
-    if (urls.systemOneUrl) {
-      const useImages = images.length > 0 && modelSupportsImages(model);
-      const state = useImages
-        ? [
-            { type: 'text', text: promptText },
-            ...images.slice(0, 2).map((img) => ({
-              type: 'image_url',
-              image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
-            })),
-          ]
-        : promptText;
-      return callSystemOneDecision({
-        provider,
-        model,
-        state,
-        questions: GROUP_WAKE_QUESTIONS,
-        timeoutMs,
-        fetchImpl: this.fetchImpl,
-      });
-    }
-    return callChatDecisionJson({
+  ): Promise<{ res: DecisionProviderCallResult; sentImages: number }> {
+    const useImages = images.length > 0 && modelSupportsImages(model);
+    const attached = useImages ? images.slice(0, 2) : [];
+    const state = attached.length
+      ? [
+          { type: 'text', text: promptText },
+          ...attached.map((img) => ({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ]
+      : promptText;
+    const res = await callSystemOneDecision({
       provider,
       model,
-      systemPrompt: CHAT_GATE_SYSTEM_PROMPT,
-      userPrompt: promptText,
+      state,
+      questions: GROUP_WAKE_QUESTIONS,
       timeoutMs,
       fetchImpl: this.fetchImpl,
     });
+    return { res, sentImages: attached.length };
   }
 
   async evaluateGroupWake(input: DecisionGateInput): Promise<DecisionGateResult> {
@@ -418,6 +427,7 @@ export class DecisionGate {
         usedModel: '',
         usedFallback: false,
         reason: 'gate_disabled',
+        topic: '',
         latencyMs: 0,
       };
     }
@@ -462,6 +472,7 @@ export class DecisionGate {
           usedModel: 'fastpath:idle-lone-sticker',
           usedFallback: false,
           reason: 'idle_lone_sticker',
+          topic: '',
           latencyMs: 0,
         };
       }
@@ -489,7 +500,7 @@ export class DecisionGate {
         roleName: input.roleName,
         model: gate.model,
         promptPreview: promptText,
-        summary: `[故障放行] 未找到供应商 ${gate.providerId}`,
+        summary: `[故障放行] model=${gate.model} fallback=false 未找到供应商 ${gate.providerId}`,
         stopReason: 'gate_fail_open',
         errorText: `未找到决策供应商：${gate.providerId}`,
         durationMs: 0,
@@ -507,35 +518,76 @@ export class DecisionGate {
         usedModel: gate.model,
         usedFallback: false,
         reason: 'missing_provider',
+        topic: '',
         latencyMs: 0,
       };
     }
 
+    const primaryRes = await callChatGate({
+      provider,
+      model: gate.model,
+      userPrompt: promptText,
+      priorTopic: input.priorTopic,
+      timeoutMs: gate.timeoutMs,
+      fetchImpl: this.fetchImpl,
+    });
+
     let usedFallback = false;
-    let res = await this.invokeProvider(provider, gate.model, promptText, gate.timeoutMs, validImages);
-    if (
-      !res.ok &&
-      (res.kind === 'policy' || res.kind === 'rate_limit') &&
-      gate.fallbackModel &&
-      gate.fallbackModel !== gate.model
-    ) {
-      usedFallback = true;
-      res = await this.invokeProvider(provider, gate.fallbackModel, promptText, gate.timeoutMs, validImages);
+    let finalAction: 'wake' | 'defer' | 'ignore' | undefined = primaryRes.ok ? primaryRes.action : undefined;
+    let finalModel = primaryRes.model || gate.model;
+    let finalConfidence = 0;
+    let finalReason = primaryRes.ok ? primaryRes.reason : '';
+    let finalTopic = primaryRes.ok ? primaryRes.topic : '';
+    let finalLatencyMs = primaryRes.latencyMs;
+    let finalUsage = primaryRes.usage;
+    let finalSentImages = 0;
+    let failKind = primaryRes.kind || 'error';
+    let failErrorText = primaryRes.message || 'decision gate failed';
+
+    if (!primaryRes.ok || !primaryRes.action) {
+      const fallbackModel = gate.fallbackModel.trim();
+      const urls = resolveProviderUrls(provider);
+      if (fallbackModel && urls.systemOneUrl) {
+        usedFallback = true;
+        const fb = await this.invokeSystemOneFallback(
+          provider,
+          fallbackModel,
+          promptText,
+          gate.timeoutMs,
+          validImages,
+        );
+        finalLatencyMs = primaryRes.latencyMs + fb.res.latencyMs;
+        finalUsage = mergeUsage(primaryRes.usage, fb.res.usage);
+        finalModel = fb.res.model || fallbackModel;
+        finalSentImages = fb.sentImages;
+        if (fb.res.ok && fb.res.action) {
+          finalAction = fb.res.action;
+          finalConfidence = fb.res.confidence ?? 0;
+          finalReason = fb.res.reason ?? '';
+          finalTopic = '';
+        } else {
+          failKind = fb.res.kind || 'error';
+          const primaryErr = primaryRes.message || primaryRes.kind || 'error';
+          const fbErr = fb.res.message || fb.res.kind || 'error';
+          failErrorText = `主路径(${gate.model}): ${primaryErr}; 备用(${fallbackModel}): ${fbErr}`;
+        }
+      }
     }
 
-    if (!res.ok || !res.action) {
+    if (!finalAction) {
       this.stats.failOpen += 1;
+      const primaryTag = usedFallback ? ` primary=${gate.model}(${primaryRes.kind || 'error'})` : '';
       this.recordEval({
         mode: input.mode,
         scopeKey: input.scopeKey,
         roleName: input.roleName,
-        model: res.model || gate.model,
+        model: finalModel,
         promptPreview: promptText,
-        summary: `[故障放行] kind=${res.kind || 'error'} model=${res.model || gate.model}`,
+        summary: `[故障放行] model=${finalModel} fallback=${usedFallback ? 'true' : 'false'}${primaryTag} kind=${failKind}`,
         stopReason: 'gate_fail_open',
-        errorText: res.message || 'decision gate failed',
-        durationMs: res.latencyMs,
-        usage: res.usage,
+        errorText: failErrorText,
+        durationMs: finalLatencyMs,
+        usage: finalUsage,
       });
       return {
         ok: false,
@@ -547,16 +599,18 @@ export class DecisionGate {
         shouldWake: true,
         shouldSuppress: false,
         shouldDefer: false,
-        usedModel: res.model || gate.model,
+        usedModel: finalModel,
         usedFallback,
-        reason: res.kind || 'error',
-        latencyMs: res.latencyMs,
+        reason: failKind,
+        topic: '',
+        latencyMs: finalLatencyMs,
       };
     }
 
-    const action = res.action;
-    const confidence = res.confidence ?? 0;
-    const wouldSuppress = action === 'ignore' && confidence >= gate.ignoreConfidence;
+    const action = finalAction;
+    const wouldSuppress = usedFallback
+      ? action === 'ignore' && finalConfidence >= gate.ignoreConfidence
+      : action === 'ignore';
     const wouldDefer = action === 'defer';
     const shouldSuppress = !gate.dryRun && wouldSuppress;
     const shouldDefer = !gate.dryRun && wouldDefer;
@@ -585,17 +639,21 @@ export class DecisionGate {
           ? '[影子拦截→放行]'
           : '[放行]';
 
-    const imgTag = validImages.length ? `imgs=${validImages.length} ` : '';
+    const imgTag = finalSentImages ? ` imgs=${finalSentImages}` : '';
+    const summary = usedFallback
+      ? `${tag} action=${action} model=${finalModel} fallback=true primary=${gate.model}(${primaryRes.kind || 'error'}) conf=${finalConfidence.toFixed(2)} threshold=${gate.ignoreConfidence}${imgTag}${finalReason ? ` ${finalReason}` : ''}`.trim()
+      : `${tag} action=${action} model=${finalModel} fallback=false${finalReason ? ` ${finalReason}` : ''}${finalTopic ? ` topic=${finalTopic}` : ''}`.trim();
+
     this.recordEval({
       mode: input.mode,
       scopeKey: input.scopeKey,
       roleName: input.roleName,
-      model: res.model,
+      model: finalModel,
       promptPreview: promptText,
-      summary: `${tag} action=${action} conf=${confidence.toFixed(2)} threshold=${gate.ignoreConfidence} ${imgTag}${res.reason ?? ''}`.trim(),
+      summary,
       stopReason,
-      durationMs: res.latencyMs,
-      usage: res.usage,
+      durationMs: finalLatencyMs,
+      usage: finalUsage,
     });
 
     return {
@@ -604,14 +662,15 @@ export class DecisionGate {
       failOpen: false,
       dryRun: gate.dryRun,
       action,
-      confidence,
+      confidence: finalConfidence,
       shouldWake,
       shouldSuppress,
       shouldDefer,
-      usedModel: res.model,
+      usedModel: finalModel,
       usedFallback,
-      reason: res.reason || action,
-      latencyMs: res.latencyMs,
+      reason: finalReason,
+      topic: finalTopic,
+      latencyMs: finalLatencyMs,
     };
   }
 }

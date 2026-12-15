@@ -11,6 +11,7 @@ import {
   extractPersonScopeParts,
   MEMORY_SOFT_LIMITS,
   parseMemoryRelPath,
+  parsePersonFrontmatter,
   splicePersonScopeSection,
   type MemoryStore,
 } from '../memory/store.ts';
@@ -85,7 +86,7 @@ const MEMORY_CONSOLIDATE_SYSTEM_PROMPT = [
   '- 若需更新当前活页纸，<<<SCOPE>>> 内必须给出**完整更新后的 Markdown 全文**（原地修改旧事、合并重复、淘汰已过期琐事），禁止写“…其余同上”“略”等省略占位符。',
   '- 优先保留稳定偏好、关系与称呼、重要决定、长期约定、群内常见梗、持续事件线与实际完成的结果；跳过纯寒暄、表情斗图、普通水群。',
   '- 记录角色未亲自发言（isSelf=false）的群友讨论时，客观写成“群里提到…… / 后来定下……”，不要写成“对方跟我说……”。',
-  '- 重要事件可在句尾附简短原话定位锚点（如 `(id:12345)`），无需搬运大段原话。',
+  '- 活页纸与月度记录只保留人话与日期（YYYY-MM-DD），严禁附带 `(id:...)` 消息锚点，也不要在正文句子里拿纯数字 QQ 号当人名（优先用群名片/昵称/关系称呼，仅 `<<<PERSON:QQ号|...>>>` 分块头使用纯数字 QQ 号）；更新旧笔记时顺手清理残留的 `(id:...)` 标签。',
   '- 当场困倦、道晚安或擦边/幻想扮演互动随话题结束即止，不写成客观现实状态或跨天待办；若体现稳定个人偏好或边界，只简记偏好/边界本身。',
   '- 第三方群友或其它 bot 的调侃、说教与单方面建议，不写入自我行为准则；仅 `ownerQQ`（标记 owner）明确认真提出或认可的调整可记录。',
   '- 控制活页纸在软上限字节内：接近或超出软上限时，把已完结的旧事件压成单行放进 <<<DIARY>>> 并从活页纸移除。',
@@ -123,6 +124,16 @@ export function isRoutineDueToday(
   return nowMinutes >= targetMinutes;
 }
 
+export function stripMessageIdAnchors(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]*[(\[（]\s*id:\s*-?\d{5,20}(?:\s*[,，、;；/|]+\s*(?:id:\s*)?-?\d{5,20})*\s*[)\]）]/gi, '')
+    .replace(/[ \t]*\bid:-?\d{15,20}\b/gi, '')
+    .replace(/[ \t]+([。；，、！？])/g, '$1')
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
+}
+
 export function validateScopeRewrite(
   prevContent: string,
   nextContent: string,
@@ -134,7 +145,8 @@ export function validateScopeRewrite(
   if (LAZY_OMISSION_RE.test(cleanNext)) {
     return { ok: false, reason: '输出疑似包含省略占位符（如“其余同上/略”），已拒绝覆写' };
   }
-  const prevBytes = Buffer.byteLength(prevContent.replace(/\r\n/g, '\n').trim(), 'utf8');
+  const prevBaseline = stripMessageIdAnchors(prevContent);
+  const prevBytes = Buffer.byteLength(prevBaseline, 'utf8');
   const nextBytes = Buffer.byteLength(cleanNext + '\n', 'utf8');
   if (softLimitBytes > 0) {
     const hardCap = Math.round(softLimitBytes * 1.5);
@@ -165,13 +177,22 @@ function formatQQBatchLine(row: { nativeId: string; unixSec: number; message: Mo
   const m = row.message;
   const ms = row.unixSec > 0 ? row.unixSec * 1000 : m.time;
   const clock = ms > 0 ? formatLocalClockLabel(ms) : '';
+  const displayName = m.sender && m.sender !== m.userId ? m.sender : '';
   const who = m.isSelf
     ? '我(角色)'
-    : `${m.sender || m.userId || '未知'}(uid=${m.userId || '?'}${m.isOwner ? ', owner' : ''})`;
-  const reply = m.replyTo?.messageId ? ` [回复 id:${m.replyTo.messageId}]` : '';
+    : displayName
+      ? `${displayName}(uid=${m.userId || '?'}${m.isOwner ? ', owner' : ''})`
+      : `发言人(uid=${m.userId || '?'}${m.isOwner ? ', owner' : ''})`;
+  let reply = '';
+  if (m.replyTo) {
+    const rWho = m.replyTo.sender && m.replyTo.sender !== m.replyTo.userId ? m.replyTo.sender : '';
+    const rText = String(m.replyTo.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    if (rWho && rText) reply = ` [回复 ${rWho}: ${rText}]`;
+    else if (rText) reply = ` [回复: ${rText}]`;
+    else if (rWho) reply = ` [回复 ${rWho}]`;
+  }
   const body = String(m.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 800);
-  const idTag = row.nativeId ? ` [id:${row.nativeId}]` : '';
-  return `- [${clock}] ${who}${reply}${idTag}: ${body}`;
+  return `- [${clock}] ${who}${reply}: ${body}`;
 }
 
 function formatSelfTurnLine(turn: EvalTurnRow): string {
@@ -381,12 +402,42 @@ function parseJsonConsolidateOutput(rawText: string): ParsedConsolidateOutput {
   return { scopeContent, peopleSections, diaryLines, summary };
 }
 
+function sanitizeConsolidateOutput(parsed: ParsedConsolidateOutput): ParsedConsolidateOutput {
+  const scopeContent = parsed.scopeContent === null ? null : stripMessageIdAnchors(parsed.scopeContent);
+  const peopleSections: ParsedConsolidateOutput['peopleSections'] = {};
+  for (const [uid, entry] of Object.entries(parsed.peopleSections)) {
+    const next: { basicImpression?: string; scopeNote?: string | null } = {};
+    if (typeof entry.basicImpression === 'string') {
+      const cleaned = stripMessageIdAnchors(entry.basicImpression);
+      if (cleaned) next.basicImpression = cleaned;
+    }
+    if (entry.scopeNote === null) {
+      next.scopeNote = null;
+    } else if (typeof entry.scopeNote === 'string') {
+      const cleaned = stripMessageIdAnchors(entry.scopeNote);
+      if (cleaned) next.scopeNote = cleaned;
+    }
+    if (next.basicImpression !== undefined || next.scopeNote !== undefined) {
+      peopleSections[uid] = next;
+    }
+  }
+  const diaryLines = parsed.diaryLines
+    .map((line) => stripMessageIdAnchors(line))
+    .filter((line) => line.length > 0);
+  return {
+    scopeContent,
+    peopleSections,
+    diaryLines,
+    summary: stripMessageIdAnchors(parsed.summary).slice(0, 120),
+  };
+}
+
 export function parseConsolidateOutput(rawText: string): ParsedConsolidateOutput {
   const cleaned = unwrapConsolidateRaw(rawText);
   if (HAS_SENTINEL_HEADER_RE.test(cleaned)) {
-    return parseSentinelConsolidateOutput(cleaned);
+    return sanitizeConsolidateOutput(parseSentinelConsolidateOutput(cleaned));
   }
-  return parseJsonConsolidateOutput(rawText);
+  return sanitizeConsolidateOutput(parseJsonConsolidateOutput(rawText));
 }
 
 function buildSystemPromptForConsolidate(rootDir: string, cfg: CompanionConfig): string {
@@ -464,6 +515,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
 
       const selectedLines: string[] = [];
       const speakerIds = new Set<string>();
+      const speakerNames = new Map<string, string>();
       let chars = 0;
       let consumedIdx = -1;
       for (let i = 0; i < rows.length; i++) {
@@ -478,7 +530,13 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
         chars += line.length + 1;
         consumedIdx = i;
         const uid = String(r.message.userId ?? '').trim();
-        if (!r.message.isSelf && USER_ID_RE.test(uid)) speakerIds.add(uid);
+        if (!r.message.isSelf && USER_ID_RE.test(uid)) {
+          speakerIds.add(uid);
+          const senderLabel = String(r.message.sender ?? '').replace(/\s+/g, ' ').trim();
+          if (senderLabel && senderLabel !== uid && !USER_ID_RE.test(senderLabel)) {
+            speakerNames.set(uid, senderLabel);
+          }
+        }
       }
       if (consumedIdx < 0) break;
       const tail = rows[consumedIdx];
@@ -498,10 +556,12 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
       for (const uid of [...speakerIds].slice(0, 20)) {
         const rawPerson = deps.memoryStore.readRawRel(`people/${uid}.md`);
         if (!rawPerson.trim()) continue;
+        const { meta } = parsePersonFrontmatter(rawPerson);
         const parts = extractPersonScopeParts(rawPerson, scopeKey);
         if (!parts.basicImpression && !parts.scopeNote) continue;
+        const personName = meta.name || speakerNames.get(uid) || '';
         peopleBlocks.push(
-          `### person:${uid}（当前 ${Buffer.byteLength(rawPerson, 'utf8')} B / 软上限 ${MEMORY_SOFT_LIMITS.person} B）\n` +
+          `### person:${uid}（${personName ? `称呼：${personName}，` : ''}当前 ${Buffer.byteLength(rawPerson, 'utf8')} B / 软上限 ${MEMORY_SOFT_LIMITS.person} B）\n` +
             `基本印象：${parts.basicImpression || '（无）'}\n` +
             `${scopeKey} 小节：${parts.scopeNote || '（无）'}`,
         );
@@ -554,7 +614,14 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
           }
           const pRel = `people/${uid}.md`;
           const prevPerson = deps.memoryStore.readRawRel(pRel);
-          const nextPerson = splicePersonScopeSection(prevPerson, uid, scopeKey, sec.scopeNote, sec.basicImpression);
+          const nextPerson = splicePersonScopeSection(
+            prevPerson,
+            uid,
+            scopeKey,
+            sec.scopeNote,
+            sec.basicImpression,
+            speakerNames.get(uid),
+          );
           const leak = checkKnownSecretLeak(nextPerson, secrets);
           if (!leak.ok) throw new Error(`${pRel}: ${leak.reason}`);
           const check = validateScopeRewrite(prevPerson, nextPerson, MEMORY_SOFT_LIMITS.person, out.diaryLines.length > 0);

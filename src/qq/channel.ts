@@ -106,7 +106,15 @@ export interface QQChannelOptions {
 const KEY_RE = /^(group|private):([1-9]\d{4,19})$/;
 const HISTORY_RECENT_WINDOW_MS = 15 * 60_000;
 const PEOPLE_RECENT_WINDOW_MS = 30 * 60_000;
+const MEMBER_NAMES_TTL_MS = 15 * 60_000;
+const MAX_CACHED_GROUPS = 50;
 const MAX_SEEN_IN_CONTEXT_IDS = 120;
+
+function cleanDisplayName(raw: unknown, userId: string): string {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!s || s === userId) return '';
+  return [...s].slice(0, 40).join('');
+}
 
 function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHistoryReadAt'>, now: number): number {
   const recent = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
@@ -139,6 +147,8 @@ export class QQChannel extends EventEmitter {
   private bufferId: string = randomUUID();
   private conversations = new Map<string, ConvState>();
   private hintedMemoryScopes = new Map<string, number>();
+  private friendNames = new Map<string, string>();
+  private groupMemberNames = new Map<string, { fetchedAt: number; names: Map<string, string> }>();
   private started = false;
 
   constructor(options: QQChannelOptions) {
@@ -201,6 +211,8 @@ export class QQChannel extends EventEmitter {
     }
     this.reminders?.close();
     this.reminders = null;
+    this.friendNames.clear();
+    this.groupMemberNames.clear();
     this.emit('status', this.getStatus());
   }
 
@@ -238,6 +250,8 @@ export class QQChannel extends EventEmitter {
   private openAccountReminders(account: string): void {
     this.reminders?.close();
     this.conversations.clear();
+    this.friendNames.clear();
+    this.groupMemberNames.clear();
     const file = path.join(this.rootDir, 'state', `ntqq-reminders-${account}.sqlite`);
     const store = this.openRemindersFn(file);
     this.reminders = store;
@@ -287,12 +301,125 @@ export class QQChannel extends EventEmitter {
       }
       for (const f of friends) {
         const id = String(f.user_id ?? '');
-        if (!id || !this.isAllowed('private', id)) continue;
-        const conv = this.ensureConv('private', id);
+        if (!id) continue;
         const label = f.remark || f.nickname || '';
+        if (label) this.rememberSenderName('private', id, id, label);
+        if (!this.isAllowed('private', id)) continue;
+        const conv = this.ensureConv('private', id);
         if (label) conv.name = label;
       }
     } catch {}
+  }
+
+  private trimGroupMemberCache(): void {
+    while (this.groupMemberNames.size > MAX_CACHED_GROUPS) {
+      const oldestKey = this.groupMemberNames.keys().next().value;
+      if (!oldestKey) break;
+      this.groupMemberNames.delete(oldestKey);
+    }
+  }
+
+  private rememberSenderName(kind: QQChatKind, peerId: string, userId: string, rawName: unknown): void {
+    const uid = String(userId ?? '').trim();
+    if (!uid) return;
+    const name = cleanDisplayName(rawName, uid);
+    if (!name) return;
+    if (kind === 'group') {
+      let entry = this.groupMemberNames.get(peerId);
+      if (!entry) {
+        entry = { fetchedAt: 0, names: new Map() };
+        this.groupMemberNames.set(peerId, entry);
+        this.trimGroupMemberCache();
+      }
+      entry.names.set(uid, name);
+    } else {
+      this.friendNames.set(uid, name);
+    }
+  }
+
+  private async resolvePeerSenderNames(kind: QQChatKind, peerId: string): Promise<ReadonlyMap<string, string> | undefined> {
+    if (kind !== 'group') return undefined;
+    const now = this.nowFn();
+    const existing = this.groupMemberNames.get(peerId);
+    if (existing && existing.fetchedAt > 0 && now - existing.fetchedAt <= MEMBER_NAMES_TTL_MS) {
+      return existing.names;
+    }
+    if (!this.transport?.getGroupMemberList) {
+      return existing?.names;
+    }
+    try {
+      const members = await this.transport.getGroupMemberList(peerId);
+      const names = new Map<string, string>(existing?.names ?? []);
+      for (const m of Array.isArray(members) ? members : []) {
+        const uid = String(m?.user_id ?? '').trim();
+        if (!uid) continue;
+        const label = cleanDisplayName(m?.card || m?.nickname, uid);
+        if (label) names.set(uid, label);
+      }
+      this.groupMemberNames.delete(peerId);
+      this.groupMemberNames.set(peerId, { fetchedAt: now, names });
+      this.trimGroupMemberCache();
+      return names;
+    } catch {
+      return existing?.names;
+    }
+  }
+
+  private applySenderNames(
+    kind: QQChatKind,
+    peerId: string,
+    msg: ModelMessageView,
+    groupMap?: ReadonlyMap<string, string>,
+  ): void {
+    const lookup = (uid: string): string => {
+      if (!uid) return '';
+      if (kind === 'group') {
+        const g = groupMap?.get(uid) || this.groupMemberNames.get(peerId)?.names.get(uid);
+        if (g) return g;
+      }
+      const f = this.friendNames.get(uid);
+      if (f) return f;
+      if (kind === 'private' && uid === peerId) {
+        const convName = cleanDisplayName(this.conversations.get(`private:${peerId}`)?.name, uid);
+        if (convName) return convName;
+      }
+      return '';
+    };
+    if (msg.userId && (!msg.sender || msg.sender === msg.userId)) {
+      const resolved = lookup(msg.userId);
+      if (resolved) msg.sender = resolved;
+    }
+    if (msg.replyTo?.userId && (!msg.replyTo.sender || msg.replyTo.sender === msg.replyTo.userId)) {
+      const resolved = lookup(msg.replyTo.userId);
+      if (resolved) msg.replyTo.sender = resolved;
+    }
+  }
+
+  /** Read-only in-memory display name lookup for WebUI (never persists unprofiled passersby). */
+  getScopeDisplayName(scopeKey: string): string {
+    const clean = String(scopeKey ?? '').trim().toLowerCase();
+    const conv = this.conversations.get(clean);
+    if (conv?.name && conv.name !== conv.peerId) return conv.name;
+    if (clean.startsWith('private:')) {
+      const uid = clean.slice('private:'.length);
+      return this.friendNames.get(uid) || '';
+    }
+    return '';
+  }
+
+  /** Read-only in-memory user display name lookup for WebUI (cache-only, no RPC). */
+  getKnownUserDisplayName(userId: string): string {
+    const uid = String(userId ?? '').trim();
+    if (!uid) return '';
+    const fromFriend = this.friendNames.get(uid);
+    if (fromFriend) return fromFriend;
+    const fromPrivConv = this.conversations.get(`private:${uid}`)?.name;
+    if (fromPrivConv && fromPrivConv !== uid) return fromPrivConv;
+    for (const entry of this.groupMemberNames.values()) {
+      const hit = entry.names.get(uid);
+      if (hit) return hit;
+    }
+    return '';
   }
 
   private async runCatchup(): Promise<void> {
@@ -390,6 +517,8 @@ export class QQChannel extends EventEmitter {
     conv.lastMessageAt = Math.max(conv.lastMessageAt, time);
 
     const view = formatRawMessageForModel(ev, { selfId, ownerQQ: cfg.qq.ownerQQ, seq });
+    this.rememberSenderName(kind, peerId, userId, ev.sender?.card || ev.sender?.nickname);
+    this.applySenderNames(kind, peerId, view);
     conv.recentMessages.push(view);
     if (conv.recentMessages.length > 30) conv.recentMessages.shift();
     conv.readReferences.push({ messageId: msgId, seq });
@@ -535,6 +664,7 @@ export class QQChannel extends EventEmitter {
 
     const cfg = this.getConfig();
     const selfId = this.transport.account;
+    const peerNames = await this.resolvePeerSenderNames(kind, peerId);
     const seqByMsgId = new Map<string, number>();
     for (const r of conv.unread) seqByMsgId.set(r.messageId, r.seq);
 
@@ -547,6 +677,7 @@ export class QQChannel extends EventEmitter {
         if (conv.readReferences.length > 200) conv.readReferences.shift();
       }
       const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: seqByMsgId.get(mid) });
+      this.applySenderNames(kind, peerId, msg, peerNames);
       return { idx, rawId: mid, msg };
     });
 
@@ -671,11 +802,13 @@ export class QQChannel extends EventEmitter {
     });
     const cfg = this.getConfig();
     const selfId = this.transport.account;
+    const peerNames = await this.resolvePeerSenderNames(kind, peerId);
     return rows.map((row) => {
       const nativeId = String(row.message_id ?? '');
       const rawTime = Number(row.time ?? 0);
       const unixSec = rawTime > 1e11 ? Math.floor(rawTime / 1000) : Math.max(0, Math.floor(rawTime));
       const message = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 1200 });
+      this.applySenderNames(kind, peerId, message, peerNames);
       return { nativeId, unixSec, message };
     });
   }

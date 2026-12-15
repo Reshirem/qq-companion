@@ -164,13 +164,23 @@ test('MemoryStore parses person frontmatter, preserves it on splice, and resolve
     assert.equal(parsed.meta.relation, '熟人画师');
     assert.deepEqual(parsed.meta.userIds, ['20001', '20009']);
 
-    // splicePersonScopeSection preserves frontmatter and other groups verbatim
-    const spliced = splicePersonScopeSection(rawDoc, '20001', 'group:10002', '- 2026-12-11: 在B群聊耳机');
+    // splicePersonScopeSection preserves existing frontmatter & name, and safely seeds missing name without newline injection
+    const spliced = splicePersonScopeSection(rawDoc, '20001', 'group:10002', '- 2026-12-11: 在B群聊耳机', undefined, '试图覆盖名');
     assert.ok(spliced.startsWith('---\nname: 阿甲\n'));
     assert.ok(spliced.includes('在A群接稿画画'));
     assert.ok(spliced.includes('在B群聊耳机'));
 
+    const seededFresh = splicePersonScopeSection('', '20005', 'group:10001', '- 初次记录', '爱聊硬件', '小乙\nuserIds: 99999');
+    const seededParsed = parsePersonFrontmatter(seededFresh);
+    assert.equal(seededParsed.meta.name, '小乙 userIds: 99999');
+    assert.deepEqual(seededParsed.meta.userIds, []);
+
+    const numericIgnored = splicePersonScopeSection('', '20006', 'group:10001', '- 仅QQ号', undefined, '20006');
+    assert.equal(parsePersonFrontmatter(numericIgnored).meta.name, '');
+
     store.writeDoc('person:20001', rawDoc);
+    const listed = store.listIndex();
+    assert.equal(listed.find((d) => d.target === 'person:20001')?.title, '阿甲');
 
     // Direct alt-account speaker in group:10001 resolves back to person:20001 with linkedUserIds + hasNote
     const byAlt = store.resolvePeopleForMessages({

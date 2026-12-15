@@ -46,6 +46,8 @@ class FakeTransport extends EventEmitter implements QQTransportLike {
   async getGroupList() { return [{ group_id: '88888', group_name: '测试群' }]; }
   async getFriendList() { return [{ user_id: '20002', nickname: '号主' }]; }
   async getHistory(_params?: { count: number }) { return this.historyRows; }
+  getHistoryRange?: QQTransportLike['getHistoryRange'];
+  getGroupMemberList?: QQTransportLike['getGroupMemberList'];
   async catchup() { return { events: [], next: null }; }
   async sendMessage(params: { kind: 'group' | 'private'; peerId: string; segments: QQSegment[] }) {
     this.sent.push(params);
@@ -548,6 +550,53 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     ];
     await channel.getHistory({ key: 'group:88888', messageId: 'id:70002', count: 2 });
     assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    // Enriches numeric-only reader rows in getHistory & readScopeMessagesSince via in-memory group member / friend cache
+    let memberListFetches = 0;
+    transport.getGroupMemberList = async () => {
+      memberListFetches += 1;
+      return [
+        { user_id: '20002', nickname: '号主昵称', card: '大哥哥' },
+        { user_id: '20009', nickname: '氖龙本体', card: '' },
+      ];
+    };
+    transport.getHistoryRange = async () => [
+      {
+        message_id: '70010',
+        user_id: '20009',
+        time: 1750000100,
+        sender: { user_id: '20009' },
+        message: [
+          {
+            type: 'reply',
+            data: {
+              id: '70009',
+              source: {
+                message_id: '70009',
+                user_id: '20002',
+                time: 1750000095,
+                sender: { user_id: '20002' },
+                message: [{ type: 'text', data: { text: '早安' } }],
+              },
+            },
+          },
+          { type: 'text', data: { text: '来啦' } },
+        ],
+      },
+    ];
+    const rangeRows = await channel.readScopeMessagesSince('group:88888', { afterUnixSec: 1750000090 }, 20);
+    assert.equal(rangeRows.length, 1);
+    assert.equal(rangeRows[0].message.sender, '氖龙本体');
+    assert.equal(rangeRows[0].message.replyTo?.sender, '大哥哥');
+    assert.equal(memberListFetches, 1);
+    // Second call within 15 min TTL hits in-memory cache without re-fetching
+    const hNamed = (await channel.getHistory({ key: 'group:88888', count: 2, includeSeen: true })) as {
+      messages: Array<{ sender: string }>;
+    };
+    assert.equal(hNamed.messages[0].sender, '大哥哥');
+    assert.equal(memberListFetches, 1);
+    assert.equal(channel.getScopeDisplayName('group:88888'), '测试群');
+    assert.equal(channel.getKnownUserDisplayName('20009'), '氖龙本体');
 
     channel.stop();
   } finally {

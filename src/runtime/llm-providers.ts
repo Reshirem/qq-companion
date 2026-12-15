@@ -109,7 +109,7 @@ export function resolveProviderApiKey(provider: LlmProviderConfig): string {
   return resolveProviderKeyInfo(provider).key;
 }
 
-function sanitizeSnippet(text: string): string {
+export function sanitizeSnippet(text: string): string {
   return String(text ?? '')
     .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer [REDACTED]')
     .replace(/\boc_sk_[A-Za-z0-9_-]+/g, '[REDACTED]')
@@ -118,7 +118,7 @@ function sanitizeSnippet(text: string): string {
     .slice(0, 240);
 }
 
-function classifyHttpError(status: number, text: string): { kind: DecisionCallFailureKind; message: string } {
+export function classifyHttpError(status: number, text: string): { kind: DecisionCallFailureKind; message: string } {
   const snippet = sanitizeSnippet(text);
   if (status === 429) {
     const isQuota = /EntitlementError|quota|insufficient|exceeded.*allowance|weekly\s+limit|monthly\s+limit|credits/i.test(snippet);
@@ -134,7 +134,7 @@ function classifyHttpError(status: number, text: string): { kind: DecisionCallFa
   return { kind: 'error', message: `HTTP ${status}：${snippet}` };
 }
 
-function extractUsage(rawUsage: unknown, latencyMs: number): TurnUsage {
+export function extractUsage(rawUsage: unknown, latencyMs: number): TurnUsage {
   const u = (rawUsage && typeof rawUsage === 'object' ? rawUsage : {}) as Record<string, unknown>;
   const oc = (u.opencode && typeof u.opencode === 'object' ? u.opencode : {}) as Record<string, unknown>;
   const ocTok = (oc.tokens && typeof oc.tokens === 'object' ? oc.tokens : {}) as Record<string, unknown>;

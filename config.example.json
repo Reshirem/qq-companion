@@ -104,7 +104,7 @@
     "enabled": false,
     "dryRun": true,
     "providerId": "opencode-go",
-    "model": "gemini-decision-1",
+    "model": "muse-ember-1.1",
     "fallbackModel": "jev-1.14",
     "ignoreConfidence": 0.78,
     "contextMessages": 10,

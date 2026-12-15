@@ -48,7 +48,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'memory_search',
     description:
-      '按关键词检索本地长期记忆与月度记录。交流涉及跨天旧事、约定、偏好或对方问“还记得吗”时主动调用；建议在群聊/私聊里传 scope 避免跨场合泄漏。若命中带 (id:<messageId>) 的旧事件且需看原话，可用 qq_get_conversation_history 按锚点回查。',
+      '按关键词检索本地长期记忆与月度记录。交流涉及跨天旧事、约定、偏好或对方问“还记得吗”时主动调用；建议在群聊/私聊里传 scope 避免跨场合泄漏。',
     inputSchema: {
       type: 'object',
       properties: {

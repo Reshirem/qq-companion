@@ -24,6 +24,8 @@ export interface QueuedWake {
   unreadCount: number;
   at: number;
   gateReason?: string;
+  /** 普通门禁留下的当前话题。只在这一次叫醒里带给主会话，不累积。 */
+  topicNote?: string;
   replyBaselineAt?: number;
   replyTargetIsSelf?: boolean;
   exchangeStreak?: number;
@@ -139,10 +141,11 @@ export function formatMetadataWakePrompt(
     const streakNote = (it.exchangeStreak ?? 0) >= 2
       ? `，近期已与该发送者连续引用来回 ${it.exchangeStreak} 轮`
       : '';
+    const topicNote = it.topicNote ? `\n  这会儿还在聊：${it.topicNote}` : '';
     const confirmNote = it.needsConfirm
       ? '，状态：上一轮处理因网络/超时中断且尚未发出回复，请结合最新上下文确认是否仍适合回应'
       : '';
-    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${streakNote}${confirmNote}）`;
+    return `- ${it.key}（原因：${it.reason}，发送者：userId=${it.userId}，消息：id:${it.messageId} / seq:${it.seq}，未读 ${it.unreadCount} 条${streakNote}${confirmNote}）${topicNote}`;
   });
 
   const topPriority = items.reduce<WakePriority>(
@@ -154,7 +157,7 @@ export function formatMetadataWakePrompt(
   const footer =
     topPriority === 1
       ? allP1GroupReplies
-        ? '有人引用了你的消息，请用 qq_get_conversation_history 查看上下文；若有新问题、新信息或值得接的话头就自然回应，若只是顺口附和、客套收尾或同义复读，直接不调发送工具、留一句内心独白收住即可。'
+        ? '有人引用了你的消息，请用 qq_get_conversation_history 查看上下文。有新问题、新信息，或这事还指着你、缺你一句就接不上，就自然回应。只是把梗、表情或同一句意思抛回来，直接不调发送工具、留一句内心独白收住即可。'
         : '有人直接找你，请用 qq_get_conversation_history 查看上下文并自然回应。'
       : topPriority === 2
         ? '你刚才在这个群里说过话，所以这会儿还接着看一会儿，看看后来又聊到了哪里。这条提醒里没有聊天正文，用 qq_get_conversation_history 把后面的消息看一看。看完在控制台留一句独白，说说你刚看到的就行。'
@@ -267,8 +270,11 @@ export class AttentionScheduler extends EventEmitter {
   private coldDebounces = new Map<string, PendingDebounce>();
   private deferredWhileBusy = new Map<string, { mode: 'hot' | 'cold'; entry: PendingDebounce }>();
   private evaluatingPassive = new Set<string>();
-  private coldLastWakeAt = new Map<string, number>();
+  private coldBuckets = new Map<string, { since: number; count: number }>();
+  private hotRearmAt = new Map<string, number>();
   private gateSeenSeq = new Map<string, number>();
+  /** 每个群此刻还在聊的一段。翻篇时删除，不追加。 */
+  private groupTopics = new Map<string, string>();
   private replyExchanges = new Map<string, { count: number; lastPeerAt: number }>();
   private flushTimer: NodeJS.Timeout | null = null;
   private flushDueAt = 0;
@@ -358,6 +364,9 @@ export class AttentionScheduler extends EventEmitter {
     for (const d of this.coldDebounces.values()) clearTimeout(d.timer);
     this.hotDebounces.clear();
     this.coldDebounces.clear();
+    this.coldBuckets.clear();
+    this.hotRearmAt.clear();
+    this.groupTopics.clear();
     this.deferredWhileBusy.clear();
     this.replyExchanges.clear();
     this.flushTimer = null;
@@ -542,15 +551,66 @@ export class AttentionScheduler extends EventEmitter {
     const isHot = lastReplyAt > 0 && now - lastReplyAt <= cfg.scheduler.hotWindowMs;
 
     if (isHot && cfg.qq.reminders.groupFollowup) {
+      this.coldBuckets.delete(ev.key);
+      this.cancelColdTimer(ev.key);
       this.armHotDebounce(ev, now);
       return;
     }
 
     if (!isHot && cfg.qq.reminders.groupActivity) {
-      const lastCold = this.coldLastWakeAt.get(ev.key) ?? 0;
-      if (now - lastCold < cfg.scheduler.coldCooldownMs) return;
-      this.armColdDebounce(ev, now);
+      this.noteColdMessage(ev, now);
     }
+  }
+
+  private cancelColdTimer(key: string): void {
+    const cold = this.coldDebounces.get(key);
+    if (!cold) return;
+    clearTimeout(cold.timer);
+    this.coldDebounces.delete(key);
+  }
+
+  /** 冷群按安静时长或条数先到先问。热窗口内不计数，问完两者都清零。 */
+  private noteColdMessage(ev: IncomingQQEvent, now: number): void {
+    const sched = this.getConfig().scheduler;
+    const bucket = this.coldBuckets.get(ev.key) ?? { since: now, count: 0 };
+    bucket.count += 1;
+    this.coldBuckets.set(ev.key, bucket);
+    const quietDue = bucket.since + sched.coldQuietMs;
+    const byCount = bucket.count >= sched.coldMessageThreshold;
+    const byTime = now >= quietDue;
+    if (byCount || byTime) {
+      this.cancelColdTimer(ev.key);
+      this.resetColdBucket(ev.key);
+      void this.evaluatePassive('cold', {
+        firstAt: bucket.since,
+        latestEvent: ev,
+        deferredOnce: false,
+        timer: setTimeout(() => undefined, 0),
+      });
+      return;
+    }
+    this.armColdTimer(ev, quietDue - now);
+  }
+
+  private resetColdBucket(key: string): void {
+    this.coldBuckets.delete(key);
+  }
+
+  private armColdTimer(ev: IncomingQQEvent, delayMs: number): void {
+    this.cancelColdTimer(ev.key);
+    const entry: PendingDebounce = {
+      firstAt: this.nowFn(),
+      latestEvent: ev,
+      deferredOnce: false,
+      timer: setTimeout(() => {
+        this.coldDebounces.delete(ev.key);
+        this.resetColdBucket(ev.key);
+        void this.evaluatePassive('cold', entry);
+      }, Math.max(0, delayMs)),
+    };
+    entry.timer.unref();
+    this.coldDebounces.set(ev.key, entry);
+    this.emit('status', this.getStatus());
   }
 
   private cancelDebounces(key: string): void {
@@ -569,6 +629,8 @@ export class AttentionScheduler extends EventEmitter {
 
   private armHotDebounce(ev: IncomingQQEvent, now: number): void {
     const sched = this.getConfig().scheduler;
+    const rearmAt = this.hotRearmAt.get(ev.key) ?? 0;
+    if (now < rearmAt) return;
     const existing = this.hotDebounces.get(ev.key);
     let firstAt = now;
     let delay = sched.hotDebounceMs;
@@ -592,27 +654,6 @@ export class AttentionScheduler extends EventEmitter {
     this.emit('status', this.getStatus());
   }
 
-  private armColdDebounce(ev: IncomingQQEvent, now: number): void {
-    const sched = this.getConfig().scheduler;
-    const existing = this.coldDebounces.get(ev.key);
-    if (existing) {
-      existing.latestEvent = ev;
-      return;
-    }
-    const entry: PendingDebounce = {
-      firstAt: now,
-      latestEvent: ev,
-      deferredOnce: false,
-      timer: setTimeout(() => {
-        this.coldDebounces.delete(ev.key);
-        void this.evaluatePassive('cold', entry);
-      }, sched.coldAggregateMs),
-    };
-    entry.timer.unref();
-    this.coldDebounces.set(ev.key, entry);
-    this.emit('status', this.getStatus());
-  }
-
   private async evaluatePassive(mode: 'hot' | 'cold', entry: PendingDebounce): Promise<void> {
     if (this.sleeping || this.backoffUntil > this.nowFn()) return;
     const ev = entry.latestEvent;
@@ -623,7 +664,10 @@ export class AttentionScheduler extends EventEmitter {
     }
     if (mode === 'cold') {
       const lastReplyAt = this.channel.getLastAiReplyAt(ev.key);
-      if (lastReplyAt > 0 && this.nowFn() - lastReplyAt <= this.getConfig().scheduler.hotWindowMs) {
+      const sched = this.getConfig().scheduler;
+      if (lastReplyAt > 0 && this.nowFn() - lastReplyAt <= sched.hotWindowMs) {
+        this.resetColdBucket(ev.key);
+        this.cancelColdTimer(ev.key);
         return;
       }
     }
@@ -660,6 +704,9 @@ export class AttentionScheduler extends EventEmitter {
           images = await this.fetchGateImages(ev.key, mediaIds, 2).catch(() => []);
         }
       }
+      if (mode === 'hot') {
+        this.hotRearmAt.set(ev.key, this.nowFn() + cfg.scheduler.hotRearmMs);
+      }
       const decision = await this.decisionGate.evaluateGroupWake({
         scopeKey: ev.key,
         mode,
@@ -668,9 +715,15 @@ export class AttentionScheduler extends EventEmitter {
         images,
         lastAiReplyAgo: ctx.lastAiReplyAgo,
         roleName: this.runtime.getStatus().roleName || cfg.activeRole,
+        priorTopic: this.groupTopics.get(ev.key) ?? '',
       });
       if (!decision.shouldDefer) {
         this.gateSeenSeq.set(ev.key, Math.max(prevGateSeq, ev.seq));
+      }
+      if (!decision.usedFallback && !decision.failOpen && !decision.skipped) {
+        const topic = decision.topic.trim();
+        if (topic) this.groupTopics.set(ev.key, topic);
+        else this.groupTopics.delete(ev.key);
       }
       this.emit('status', this.getStatus());
 
@@ -690,10 +743,10 @@ export class AttentionScheduler extends EventEmitter {
         return;
       }
 
-      if (mode === 'cold') this.coldLastWakeAt.set(ev.key, this.nowFn());
       const gateReason = !decision.skipped && !decision.failOpen && decision.reason
         ? sanitizeGateReason(decision.reason)
         : '';
+      const topicNote = this.groupTopics.get(ev.key) ?? '';
       this.enqueue({
         key: ev.key,
         priority: mode === 'hot' ? 2 : 3,
@@ -704,6 +757,7 @@ export class AttentionScheduler extends EventEmitter {
         unreadCount: ctx.unreadCount,
         at: this.nowFn(),
         ...(gateReason ? { gateReason } : {}),
+        ...(topicNote ? { topicNote } : {}),
       });
       this.scheduleFlush(50);
     } finally {

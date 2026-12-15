@@ -17,6 +17,8 @@ import {
 import {
   isRoutineDueToday,
   parseConsolidateOutput,
+  stripMessageIdAnchors,
+  validateScopeRewrite,
   type ConsolidateQQChannelLike,
 } from '../src/life/memory-consolidate.ts';
 import { rollbackPromptChange, runPromptOptimize } from '../src/life/prompt-optimizer.ts';
@@ -626,11 +628,11 @@ test('SoloLifeRunner runs memory_consolidate with no_tools guard, whitelist filt
                   '# 群聊笔记：10002',
                   '',
                   '- 旧事项',
-                  '- 2026-12-10: 周末打"怪猎" C:\\Games\\MH (id:21)',
+                  '- 2026-12-10: 周末打"怪猎" C:\\Games\\MH (id:7718082256134749278)(id:7718081271024473456)',
                   '<<<PERSON:20002|impression>>>',
-                  '动作游戏常客',
+                  '动作游戏常客 (id:7718082256134749278)',
                   '<<<PERSON:20002|note>>>',
-                  '爱打"怪猎"',
+                  '爱打"怪猎" [id:7718081271024473456]',
                   '<<<END>>>',
                 ].join('\n'),
               },
@@ -669,11 +671,17 @@ test('SoloLifeRunner runs memory_consolidate with no_tools guard, whitelist filt
     );
     assert.equal(seenPrompts.length, 1);
     assert.ok(seenPrompts[0].includes('group:10002'));
+    assert.ok(!seenPrompts[0].includes('[id:'));
     assert.equal(lifeStore.getMemoryScopeCursor('group:10002')?.lastNativeId, '21');
     assert.equal(lifeStore.getMemoryScopeCursor('group:10001')?.lastNativeId, '10');
-    assert.ok(memoryStore.readRawRel('scopes/group-10002.md').includes('周末打"怪猎" C:\\Games\\MH'));
-    assert.ok(memoryStore.readRawRel('people/20002.md').includes('爱打"怪猎"'));
-    assert.ok(memoryStore.readRawRel('people/20002.md').includes('动作游戏常客'));
+    const savedScope = memoryStore.readRawRel('scopes/group-10002.md');
+    const savedPerson = memoryStore.readRawRel('people/20002.md');
+    assert.ok(savedScope.includes('周末打"怪猎" C:\\Games\\MH'));
+    assert.ok(!savedScope.includes('id:7718'));
+    assert.ok(savedPerson.startsWith('---\nname: 乙\n---\n'));
+    assert.ok(savedPerson.includes('爱打"怪猎"'));
+    assert.ok(savedPerson.includes('动作游戏常客'));
+    assert.ok(!savedPerson.includes('id:7718'));
     const backupDirs = fs.readdirSync(path.join(tmpDir, 'state', 'memory-backups'));
     assert.ok(backupDirs.length >= 1);
     const consolidateTurns = evalStore.listTurns({ trigger: 'memory-consolidate' }).items;
@@ -729,10 +737,27 @@ test('parseConsolidateOutput parses zero-escape sentinel blocks, strips think/co
     /无效分块头/,
   );
 
-  // 4. Legacy JSON fallback remains intact
-  const legacy = parseConsolidateOutput('{"scopeContent":null,"peopleSections":{},"diaryLines":[],"summary":"兼容旧JSON"}');
-  assert.equal(legacy.scopeContent, null);
+  // 4. Legacy JSON fallback remains intact and strips message ID anchors
+  const legacy = parseConsolidateOutput(
+    '{"scopeContent":"# 笔记\\n- 公告 18969518 已发 (id:7718082256134749278)(id:7718081271024473456)。","peopleSections":{},"diaryLines":["2026-12-10 [group:10002]: 旧事 （id:7718082256134749278）"],"summary":"兼容旧JSON"}',
+  );
+  assert.equal(legacy.scopeContent, '# 笔记\n- 公告 18969518 已发。');
+  assert.deepEqual(legacy.diaryLines, ['2026-12-10 [group:10002]: 旧事']);
   assert.equal(legacy.summary, '兼容旧JSON');
+
+  // 5. stripMessageIdAnchors preserves ordinary numbers while validateScopeRewrite uses stripped baseline
+  assert.equal(
+    stripMessageIdAnchors('- 2026-12-14: 公告 18969518，来源 gameID535 (id:7717958049527806206, id:7717958121157872658)。'),
+    '- 2026-12-14: 公告 18969518，来源 gameID535。',
+  );
+  const idHeavyPrev = '# 会话笔记：group:10002\n\n' + Array.from(
+    { length: 12 },
+    (_, i) => `- 2026-12-11: 条目${i + 1}保留事实 (id:77180000000000000${10 + i})(id:77180000000000000${30 + i})(id:77180000000000000${50 + i})`,
+  ).join('\n');
+  const cleanedNext = stripMessageIdAnchors(idHeavyPrev);
+  assert.ok(Buffer.byteLength(cleanedNext, 'utf8') < Buffer.byteLength(idHeavyPrev, 'utf8') * 0.6);
+  assert.equal(validateScopeRewrite(idHeavyPrev, cleanedNext, 6144, false).ok, true);
+  assert.equal(validateScopeRewrite(idHeavyPrev, '# 会话笔记：group:10002\n\n- 2026-12-11: 只剩一条', 6144, false).ok, false);
 });
 
 test('runPromptOptimize enforces thresholds and proposal guards, auto-applies with full backup, rolls back cleanly, and blocks re-applying rolled-back patch', async () => {

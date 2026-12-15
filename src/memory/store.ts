@@ -16,6 +16,7 @@ export interface MemoryDocMeta {
   target: string;
   kind: MemoryDocKind;
   scopeKey: string;
+  title?: string;
   bytes: number;
   softLimitBytes: number;
   lineCount: number;
@@ -318,17 +319,39 @@ export function filterPersonMarkdownByScope(raw: string, scopeKey: string): stri
   return blocks.join('\n\n').trim() + '\n';
 }
 
+function sanitizeFrontmatterName(raw: string | undefined, userId: string): string {
+  const clean = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+  if (!clean || clean === userId || USER_ID_RE.test(clean) || /^---+$/.test(clean)) return '';
+  return [...clean].slice(0, 40).join('');
+}
+
 export function splicePersonScopeSection(
   raw: string,
   userId: string,
   scopeKey: string,
   nextScopeNote: string | null | undefined,
   nextBasicImpression?: string | null,
+  defaultName?: string,
 ): string {
   const cleanScope = scopeKey.trim().toLowerCase();
   if (!SCOPE_KEY_RE.test(cleanScope)) throw new Error(`人物小节仅支持 group:<id> 或 private:<id>：${scopeKey}`);
+  const { meta, frontmatterBlock } = parsePersonFrontmatter(raw);
   const parsed = splitLevel2Sections(raw);
-  const preamble = parsed.preamble || `# 人物笔记：${userId}`;
+  let preamble = parsed.preamble || `# 人物笔记：${userId}`;
+  const seedName = !meta.name ? sanitizeFrontmatterName(defaultName, userId) : '';
+  if (seedName) {
+    if (frontmatterBlock) {
+      const nextFm = `---\nname: ${seedName}\n${frontmatterBlock.slice(4)}`;
+      preamble = preamble.replace(frontmatterBlock, () => nextFm);
+    } else {
+      preamble = `---\nname: ${seedName}\n---\n${preamble}`;
+    }
+  }
   const sections = parsed.sections.map((s) => ({ ...s }));
 
   if (typeof nextBasicImpression === 'string') {
@@ -684,11 +707,13 @@ export class MemoryStore {
           if (info.kind === 'diary' && !filterDiaryByScope(content, scope)) continue;
         }
       }
+      const title = info.kind === 'person' ? parsePersonFrontmatter(content).meta.name : '';
       out.push({
         relPath: info.relPath,
         target: info.target,
         kind: info.kind,
         scopeKey: info.scopeKey,
+        ...(title ? { title } : {}),
         bytes: Number(r.bytes ?? 0),
         softLimitBytes: info.softLimitBytes,
         lineCount: Number(r.line_count ?? 0),

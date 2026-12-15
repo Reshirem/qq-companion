@@ -11,7 +11,10 @@ import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function makeConfig(overrides: Partial<CompanionConfig['decisionGate']> = {}, providerOverrides?: Partial<CompanionConfig['llmProviders']['providers'][0]>): CompanionConfig {
+function makeConfig(
+  overrides: Partial<CompanionConfig['decisionGate']> = {},
+  providerOverrides?: Partial<CompanionConfig['llmProviders']['providers'][0]>,
+): CompanionConfig {
   const base = loadConfig(ROOT);
   const provider = {
     ...base.llmProviders.providers[0],
@@ -26,7 +29,7 @@ function makeConfig(overrides: Partial<CompanionConfig['decisionGate']> = {}, pr
       enabled: true,
       dryRun: false,
       providerId: provider.id,
-      model: 'gemini-decision-1',
+      model: 'muse-ember-1.1',
       fallbackModel: 'jev-1.14',
       ignoreConfidence: 0.78,
       ...overrides,
@@ -39,6 +42,16 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'content-type': 'application/json' },
   });
+}
+
+function chatJsonResponse(content: string, usage?: Record<string, unknown>, status = 200): Response {
+  return jsonResponse(
+    {
+      choices: [{ message: { content } }],
+      ...(usage ? { usage } : {}),
+    },
+    status,
+  );
 }
 
 test('DecisionGate bypasses cleanly when disabled without recording eval rows', async () => {
@@ -88,83 +101,189 @@ test('DecisionGate uses zero-cost fastpath for cold lone sticker and logs to eva
   store.close();
 });
 
-test('DecisionGate evaluates System One block/pass, respects dryRun, falls back on policy 400, and records eval_turns', async () => {
+test('DecisionGate uses chat-gate primary with minimal reasoning, ignores confidence threshold, falls back to jev-1.14 System One on any error, and fails open only when both fail', async () => {
   const store = new EvalStore(':memory:');
-  let cfg = makeConfig({ dryRun: false, ignoreConfidence: 0.78 });
-  const calledModels: string[] = [];
+  let cfg = makeConfig({ dryRun: false, ignoreConfidence: 0.99 });
+  const requests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  let scenario:
+    | 'primary_ignore'
+    | 'primary_wake_machine_reason'
+    | 'primary_bad_json_fb_low_conf_ignore'
+    | 'primary_500_fb_high_conf_ignore'
+    | 'both_fail' = 'primary_ignore';
 
   const gate = new DecisionGate({
     getConfig: () => cfg,
     evalStore: store,
-    fetchImpl: (async (_url, init) => {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { model: string };
-      calledModels.push(payload.model);
-      if (calledModels.length === 1) {
-        return jsonResponse({
-          answers: { action: { choice: 'ignore', confidence: 0.91 } },
-          usage: { input_tokens: 200, output_tokens: 10, opencode: { allowance: 0.00002 } },
+    fetchImpl: (async (url, init) => {
+      const urlStr = String(url);
+      const headers = Object.fromEntries(new Headers(init?.headers).entries());
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      requests.push({ url: urlStr, headers, body });
+
+      const isSystemOne = urlStr.includes('/systemone');
+      if (scenario === 'primary_ignore') {
+        assert.equal(isSystemOne, false);
+        return chatJsonResponse('{"action":"ignore","reason":"只是在玩梗","topic":""}', {
+          prompt_tokens: 200,
+          completion_tokens: 18,
+          opencode: { allowance: 0.00002 },
         });
       }
-      if (calledModels.length === 2) {
-        return jsonResponse({ error: 'blocked by safety policy' }, 400);
+      if (scenario === 'primary_wake_machine_reason') {
+        assert.equal(isSystemOne, false);
+        return chatJsonResponse('{"action":"wake","reason":"systemone:wake","topic":"还在对一局游戏的输赢"}');
       }
-      return jsonResponse({
-        answers: { action: { choice: 'wake', confidence: 0.85 } },
-        usage: { input_tokens: 180, output_tokens: 8 },
-      });
+      if (scenario === 'primary_bad_json_fb_low_conf_ignore') {
+        if (!isSystemOne) return chatJsonResponse('not valid json');
+        return jsonResponse({
+          answers: { action: { choice: 'ignore', confidence: 0.62 } },
+          usage: { input_tokens: 180, output_tokens: 8 },
+        });
+      }
+      if (scenario === 'primary_500_fb_high_conf_ignore') {
+        if (!isSystemOne) return jsonResponse({ error: 'upstream 500' }, 500);
+        return jsonResponse({
+          answers: { action: { choice: 'ignore', confidence: 0.91 } },
+          usage: { input_tokens: 180, output_tokens: 8 },
+        });
+      }
+      // both_fail
+      if (!isSystemOne) return jsonResponse({ error: 'rate limited' }, 429);
+      return jsonResponse({ error: 'systemone down' }, 503);
     }) as typeof fetch,
   });
 
-  // 1) Active high-confidence ignore -> suppressed & recorded
+  // 1) Primary chat-gate: sends reasoning_effort="minimal", max_tokens=256, no images, direct ignore even with ignoreConfidence=0.99
+  scenario = 'primary_ignore';
   const r1 = await gate.evaluateGroupWake({
     scopeKey: 'group:12345',
     mode: 'hot',
     unreadCount: 2,
-    messages: [{ messageId: 'id:1', userId: '20002', sender: '甲', text: '哈哈哈哈', time: Date.now() }],
+    messages: [{ messageId: 'id:1', userId: '20002', sender: '甲', text: '哈哈哈哈接个梗', time: Date.now() }],
+    images: [{ mimeType: 'image/jpeg', base64: 'AAAA' }],
     lastAiReplyAgo: '30s',
     roleName: '小热狗',
   });
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].url.endsWith('/chat/completions'));
+  assert.equal(requests[0].headers['x-opencode-session'], 'qq-companion-decision-gate');
+  assert.equal(requests[0].body.model, 'muse-ember-1.1');
+  assert.equal(requests[0].body.temperature, 0);
+  assert.equal(requests[0].body.max_tokens, 256);
+  assert.equal(requests[0].body.reasoning_effort, 'minimal');
+  assert.deepEqual(requests[0].body.response_format, { type: 'json_object' });
+  const msgs0 = requests[0].body.messages as Array<{ role: string; content: unknown }>;
+  assert.equal(typeof msgs0[1].content, 'string');
+  assert.ok(!JSON.stringify(requests[0].body).includes('image_url'));
   assert.equal(r1.shouldSuppress, true);
   assert.equal(r1.shouldWake, false);
+  assert.equal(r1.usedModel, 'muse-ember-1.1');
+  assert.equal(r1.usedFallback, false);
+  assert.equal(r1.reason, '只是在玩梗');
+  assert.equal(r1.topic, '');
 
-  // 2) Policy 400 on primary -> retries fallbackModel and passes
+  // 2) Machine-tag reason from chat-gate is stripped to empty string
+  scenario = 'primary_wake_machine_reason';
   const r2 = await gate.evaluateGroupWake({
     scopeKey: 'group:12345',
     mode: 'hot',
     unreadCount: 1,
-    messages: [{ messageId: 'id:2', userId: '20002', sender: '甲', text: '继续聊刚才那个', time: Date.now() }],
+    messages: [{ messageId: 'id:2', userId: '20002', sender: '甲', text: '你觉得这个咋样', time: Date.now() }],
     lastAiReplyAgo: '40s',
     roleName: '小热狗',
+    priorTopic: '刚才还在聊午饭吃什么',
   });
-  assert.equal(r2.usedFallback, true);
-  assert.equal(r2.usedModel, 'jev-1.14');
+  const priorMsgs = requests.at(-1)?.body.messages as Array<{ content: string }>;
+  assert.ok(String(priorMsgs[1].content).includes('【上一轮留下的话题】刚才还在聊午饭吃什么'));
   assert.equal(r2.shouldWake, true);
-  assert.deepEqual(calledModels, ['gemini-decision-1', 'gemini-decision-1', 'jev-1.14']);
+  assert.equal(r2.usedFallback, false);
+  assert.equal(r2.reason, '');
+  assert.equal(r2.topic, '还在对一局游戏的输赢');
 
-  // 3) Dry-Run mode shadows ignore without suppressing
-  cfg = makeConfig({ dryRun: true, ignoreConfidence: 0.78 });
-  const dryGate = new DecisionGate({
-    getConfig: () => cfg,
-    evalStore: store,
-    fetchImpl: (async () => jsonResponse({ answers: { action: { choice: 'ignore', confidence: 0.95 } } })) as typeof fetch,
-  });
-  const r3 = await dryGate.evaluateGroupWake({
+  // 3) Invalid JSON on primary -> falls back to System One jev-1.14; ignore below ignoreConfidence lets through
+  cfg = makeConfig({ dryRun: false, ignoreConfidence: 0.78 });
+  scenario = 'primary_bad_json_fb_low_conf_ignore';
+  const reqBefore3 = requests.length;
+  const r3 = await gate.evaluateGroupWake({
     scopeKey: 'group:12345',
     mode: 'hot',
     unreadCount: 1,
-    messages: [{ messageId: 'id:3', userId: '20002', sender: '乙', text: '水一句', time: Date.now() }],
+    messages: [{ messageId: 'id:3', userId: '20002', sender: '甲', text: '继续聊刚才那个', time: Date.now() }],
+    lastAiReplyAgo: '45s',
+    roleName: '小热狗',
+  });
+  assert.equal(requests.length - reqBefore3, 2);
+  assert.ok(requests[reqBefore3].url.endsWith('/chat/completions'));
+  assert.ok(requests[reqBefore3 + 1].url.endsWith('/systemone'));
+  assert.equal(requests[reqBefore3 + 1].body.model, 'jev-1.14');
+  assert.equal(r3.usedFallback, true);
+  assert.equal(r3.usedModel, 'jev-1.14');
+  assert.equal(r3.shouldSuppress, false);
+  assert.equal(r3.shouldWake, true);
+  assert.equal(r3.topic, '');
+
+  // 4) HTTP 500 on primary -> falls back to System One jev-1.14; ignore >= ignoreConfidence suppresses
+  scenario = 'primary_500_fb_high_conf_ignore';
+  const r4 = await gate.evaluateGroupWake({
+    scopeKey: 'group:12345',
+    mode: 'hot',
+    unreadCount: 1,
+    messages: [{ messageId: 'id:4', userId: '20002', sender: '乙', text: '纯复读', time: Date.now() }],
+    lastAiReplyAgo: '50s',
+    roleName: '小热狗',
+  });
+  assert.equal(r4.usedFallback, true);
+  assert.equal(r4.usedModel, 'jev-1.14');
+  assert.equal(r4.shouldSuppress, true);
+  assert.equal(r4.shouldWake, false);
+
+  // 5) Both primary and fallback fail -> fail-open
+  scenario = 'both_fail';
+  const reqBefore5 = requests.length;
+  const r5 = await gate.evaluateGroupWake({
+    scopeKey: 'group:12345',
+    mode: 'hot',
+    unreadCount: 1,
+    messages: [{ messageId: 'id:5', userId: '20002', sender: '乙', text: '问个问题', time: Date.now() }],
     lastAiReplyAgo: '1m',
     roleName: '小热狗',
   });
-  assert.equal(r3.shouldWake, true);
-  assert.equal(r3.shouldSuppress, false);
+  assert.equal(requests.length - reqBefore5, 2);
+  assert.equal(r5.failOpen, true);
+  assert.equal(r5.shouldWake, true);
+  assert.equal(r5.usedFallback, true);
+  assert.equal(r5.usedModel, 'jev-1.14');
+
+  // 6) Dry-Run mode shadows primary ignore without suppressing
+  cfg = makeConfig({ dryRun: true, ignoreConfidence: 0.99 });
+  scenario = 'primary_ignore';
+  const r6 = await gate.evaluateGroupWake({
+    scopeKey: 'group:12345',
+    mode: 'hot',
+    unreadCount: 1,
+    messages: [{ messageId: 'id:6', userId: '20002', sender: '乙', text: '水一句', time: Date.now() }],
+    lastAiReplyAgo: '1m',
+    roleName: '小热狗',
+  });
+  assert.equal(r6.shouldWake, true);
+  assert.equal(r6.shouldSuppress, false);
 
   const logged = store.listTurns({ trigger: 'decision-gate' });
-  assert.equal(logged.total, 3);
+  assert.equal(logged.total, 6);
+  // Most recent first: r6, r5, r4, r3, r2, r1
   assert.deepEqual(
     logged.items.map((x) => x.stopReason),
-    ['gate_shadow_ignore', 'gate_wake', 'gate_suppressed'],
+    ['gate_shadow_ignore', 'gate_fail_open', 'gate_suppressed', 'gate_wake', 'gate_wake', 'gate_suppressed'],
   );
+  assert.deepEqual(
+    logged.items.map((x) => x.model),
+    ['muse-ember-1.1', 'jev-1.14', 'jev-1.14', 'jev-1.14', 'muse-ember-1.1', 'muse-ember-1.1'],
+  );
+  assert.ok(logged.items[0].assistantText.includes('fallback=false'));
+  assert.ok(logged.items[1].assistantText.includes('fallback=true') && logged.items[1].assistantText.includes('model=jev-1.14'));
+  assert.ok(logged.items[2].assistantText.includes('fallback=true') && logged.items[2].assistantText.includes('model=jev-1.14'));
+  assert.ok(logged.items[5].assistantText.includes('fallback=false') && logged.items[5].assistantText.includes('model=muse-ember-1.1'));
   store.close();
 });
 
@@ -175,14 +294,14 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
     { id: 'local-openai', preset: 'custom', baseUrl: 'http://127.0.0.1:9999/v1', systemOneUrl: '' },
   );
 
+  const seenBodies: Array<Record<string, unknown>> = [];
   const okGate = new DecisionGate({
     getConfig: () => customCfg,
     evalStore: store,
-    fetchImpl: (async () =>
-      jsonResponse({
-        choices: [{ message: { content: '{"action":"ignore","confidence":0.88,"reason":"纯水群"}' } }],
-        usage: { prompt_tokens: 150, completion_tokens: 20 },
-      })) as typeof fetch,
+    fetchImpl: (async (_url, init) => {
+      seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return chatJsonResponse('{"action":"ignore","reason":"纯水群"}', { prompt_tokens: 150, completion_tokens: 20 });
+    }) as typeof fetch,
   });
   const r1 = await okGate.evaluateGroupWake({
     scopeKey: 'group:55555',
@@ -194,8 +313,10 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
   });
   assert.equal(r1.shouldSuppress, true);
   assert.equal(r1.reason, '纯水群');
+  assert.equal(seenBodies[0].reasoning_effort, 'minimal');
+  assert.equal(seenBodies[0].max_tokens, 256);
 
-  // Network error -> fail-open & logged
+  // Network error with no System One fallback -> fail-open & logged with fallback=false
   const errGate = new DecisionGate({
     getConfig: () => customCfg,
     evalStore: store,
@@ -211,9 +332,11 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
   });
   assert.equal(r2.failOpen, true);
   assert.equal(r2.shouldWake, true);
+  assert.equal(r2.usedFallback, false);
 
   const turns = store.listTurns({ trigger: 'decision-gate' });
   assert.equal(turns.items[0].stopReason, 'gate_fail_open');
+  assert.ok(turns.items[0].assistantText.includes('fallback=false'));
   assert.ok(turns.items[0].flags.includes('error_stop'));
 
   const testOk = await okGate.testConnectivity();
@@ -227,38 +350,80 @@ test('DecisionGate supports custom OpenAI JSON endpoint and fails open safely on
   store.close();
 });
 
-test('DecisionGate marks unread boundary, sends multimodal images to gemini-decision-1, and strips images on jev fallback', async () => {
-  const sentBodies: Array<{ model: string; state: unknown }> = [];
-  const cfg = makeConfig({ dryRun: false, includeImages: true, model: 'gemini-decision-1', fallbackModel: 'jev-1.14' });
-  const gate = new DecisionGate({
-    getConfig: () => cfg,
-    fetchImpl: (async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model: string; state: unknown };
-      sentBodies.push(body);
-      if (sentBodies.length === 1) return jsonResponse({ error: 'safety blocked' }, 400);
+test('DecisionGate marks unread boundary, never sends images to primary chat-gate, strips images on jev-1.14 fallback, and only attaches images on multimodal System One fallback', async () => {
+  const sampleMessages = [
+    { messageId: 'id:1', userId: '20002', sender: '甲', text: '旧消息'.repeat(100), time: 1000 },
+    { messageId: 'id:2', userId: '20003', sender: '乙', text: '看这张新图', time: 2000, hasMedia: true },
+    { messageId: 'id:3', userId: '10001', sender: '小热狗', text: '刚发出的回复', time: 2500, isSelf: true },
+  ];
+  const sampleImages = [{ mimeType: 'image/jpeg', base64: 'AAAA' }];
+
+  // Case A: default fallback jev-1.14 -> primary has no images, jev-1.14 fallback also strips images
+  const jevRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const jevCfg = makeConfig({ dryRun: false, includeImages: true, model: 'muse-ember-1.1', fallbackModel: 'jev-1.14' });
+  const jevGate = new DecisionGate({
+    getConfig: () => jevCfg,
+    fetchImpl: (async (url, init) => {
+      const urlStr = String(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      jevRequests.push({ url: urlStr, body });
+      if (!urlStr.includes('/systemone')) return jsonResponse({ error: 'timeout or failure' }, 502);
       return jsonResponse({ answers: { action: { choice: 'wake', confidence: 0.85 } } });
     }) as typeof fetch,
   });
 
-  const res = await gate.evaluateGroupWake({
+  const jevRes = await jevGate.evaluateGroupWake({
     scopeKey: 'group:12345',
     mode: 'hot',
     unreadCount: 1,
-    messages: [
-      { messageId: 'id:1', userId: '20002', sender: '甲', text: '旧消息'.repeat(100), time: 1000 },
-      { messageId: 'id:2', userId: '20003', sender: '乙', text: '看这张新图', time: 2000, hasMedia: true },
-      { messageId: 'id:3', userId: '10001', sender: '小热狗', text: '刚发出的回复', time: 2500, isSelf: true },
-    ],
-    images: [{ mimeType: 'image/jpeg', base64: 'AAAA' }],
+    messages: sampleMessages,
+    images: sampleImages,
     lastAiReplyAgo: '30s',
     roleName: '小热狗',
   });
-  assert.equal(res.usedFallback, true);
-  assert.equal(Array.isArray(sentBodies[0].state), true);
-  const textState = String(sentBodies[1].state);
+  assert.equal(jevRes.usedFallback, true);
+  assert.equal(jevRes.usedModel, 'jev-1.14');
+  assert.equal(jevRequests.length, 2);
+  assert.ok(jevRequests[0].url.endsWith('/chat/completions'));
+  assert.ok(!JSON.stringify(jevRequests[0].body).includes('image_url'));
+  assert.ok(jevRequests[1].url.endsWith('/systemone'));
+  assert.equal(jevRequests[1].body.model, 'jev-1.14');
+  assert.equal(typeof jevRequests[1].body.state, 'string');
+  const textState = String(jevRequests[1].body.state);
   assert.ok(textState.includes('长消息已截断'));
   assert.ok(textState.indexOf('以下为新增未读') < textState.indexOf('看这张新图'));
-  assert.equal(typeof sentBodies[1].state, 'string');
+
+  // Case B: multimodal System One fallback model -> primary still sends no images, only System One fallback carries images
+  const mmRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const mmCfg = makeConfig({ dryRun: false, includeImages: true, model: 'muse-ember-1.1', fallbackModel: 'gpt-6-luna-decision' });
+  const mmGate = new DecisionGate({
+    getConfig: () => mmCfg,
+    fetchImpl: (async (url, init) => {
+      const urlStr = String(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      mmRequests.push({ url: urlStr, body });
+      if (!urlStr.includes('/systemone')) return jsonResponse({ error: 'primary error' }, 500);
+      return jsonResponse({ answers: { action: { choice: 'wake', confidence: 0.85 } } });
+    }) as typeof fetch,
+  });
+
+  const mmRes = await mmGate.evaluateGroupWake({
+    scopeKey: 'group:12345',
+    mode: 'hot',
+    unreadCount: 1,
+    messages: sampleMessages,
+    images: sampleImages,
+    lastAiReplyAgo: '30s',
+    roleName: '小热狗',
+  });
+  assert.equal(mmRes.usedFallback, true);
+  assert.equal(mmRes.usedModel, 'gpt-6-luna-decision');
+  assert.equal(mmRequests.length, 2);
+  assert.ok(mmRequests[0].url.endsWith('/chat/completions'));
+  assert.ok(!JSON.stringify(mmRequests[0].body).includes('image_url'));
+  assert.ok(mmRequests[1].url.endsWith('/systemone'));
+  assert.equal(Array.isArray(mmRequests[1].body.state), true);
+  assert.ok(JSON.stringify(mmRequests[1].body.state).includes('data:image/jpeg;base64,AAAA'));
 });
 
 test('DecisionGate injects base role card directly, isolates .ext.md, respects useBaseRoleCard toggle and max-char truncation, and includes role section in testConnectivity', async () => {
@@ -283,9 +448,10 @@ test('DecisionGate injects base role card directly, isolates .ext.md, respects u
 
     const gatePrompts: string[] = [];
     const fakeFetch = (async (_url: string | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      gatePrompts.push(String(body.state ?? ''));
-      return jsonResponse({ answers: { action: { choice: 'wake', confidence: 0.9 } } });
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+      const userMsg = body.messages?.find((m) => m.role === 'user')?.content ?? '';
+      gatePrompts.push(String(userMsg));
+      return chatJsonResponse('{"action":"wake","reason":"问角色显卡看法"}');
     }) as typeof fetch;
 
     const gate = new DecisionGate({ rootDir: tmpDir, getConfig: () => cfg, fetchImpl: fakeFetch });
@@ -312,6 +478,7 @@ test('DecisionGate injects base role card directly, isolates .ext.md, respects u
     // 2. testConnectivity() also embeds the base role section (without .ext.md)
     const conn = await gate.testConnectivity();
     assert.equal(conn.ok, true);
+    assert.equal(conn.protocol, 'chat_completions');
     assert.ok(gatePrompts[1].includes('BASE_ROLE_INTEREST_GPU_AND_GAMES'));
     assert.ok(!gatePrompts[1].includes('EXTENDED_PRIVATE_CONTENT_MUST_NEVER_ENTER_GATE'));
 

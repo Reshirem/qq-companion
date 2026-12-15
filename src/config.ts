@@ -63,8 +63,12 @@ export interface SchedulerConfig {
   hotDebounceMs: number;
   hotExtendMs: number;
   hotMaxDebounceMs: number;
-  coldAggregateMs: number;
-  coldCooldownMs: number;
+  /** 热群同一观察段里，两次被动评估的最短间隔。第一眼仍走热群防抖。 */
+  hotRearmMs: number;
+  /** 冷群安静多久后问一次门禁。与 coldMessageThreshold 先到先问，问完两者都清零。 */
+  coldQuietMs: number;
+  /** 冷群累计多少条新消息后问一次门禁。热窗口内的消息不计入。 */
+  coldMessageThreshold: number;
   sleepSchedule: SleepScheduleConfig;
 }
 
@@ -307,8 +311,9 @@ const DEFAULT_CONFIG: CompanionConfig = {
     hotDebounceMs: 5_000,
     hotExtendMs: 3_000,
     hotMaxDebounceMs: 10_000,
-    coldAggregateMs: 60_000,
-    coldCooldownMs: 1_200_000,
+    hotRearmMs: 30_000,
+    coldQuietMs: 300_000,
+    coldMessageThreshold: 20,
     sleepSchedule: { enabled: false, sleepTime: '', wakeTime: '' },
   },
   llmProviders: { providers: DEFAULT_PROVIDERS },
@@ -316,7 +321,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
     enabled: false,
     dryRun: true,
     providerId: 'opencode-go',
-    model: 'gemini-decision-1',
+    model: 'muse-ember-1.1',
     fallbackModel: 'jev-1.14',
     ignoreConfidence: 0.78,
     contextMessages: 10,
@@ -583,8 +588,14 @@ export function loadConfig(rootDir: string): CompanionConfig {
       hotDebounceMs,
       hotExtendMs: clampInt(rawSched.hotExtendMs, DEFAULT_CONFIG.scheduler.hotExtendMs, 0, 30_000),
       hotMaxDebounceMs: clampInt(rawSched.hotMaxDebounceMs, DEFAULT_CONFIG.scheduler.hotMaxDebounceMs, hotDebounceMs, 120_000),
-      coldAggregateMs: clampInt(rawSched.coldAggregateMs, DEFAULT_CONFIG.scheduler.coldAggregateMs, 5_000, 600_000),
-      coldCooldownMs: clampInt(rawSched.coldCooldownMs, DEFAULT_CONFIG.scheduler.coldCooldownMs, 60_000, 14_400_000),
+      hotRearmMs: clampInt(rawSched.hotRearmMs, DEFAULT_CONFIG.scheduler.hotRearmMs, 5_000, 600_000),
+      coldQuietMs: clampInt(
+        rawSched.coldQuietMs ?? rawSched.coldAggregateMs,
+        DEFAULT_CONFIG.scheduler.coldQuietMs,
+        5_000,
+        3_600_000,
+      ),
+      coldMessageThreshold: clampInt(rawSched.coldMessageThreshold, DEFAULT_CONFIG.scheduler.coldMessageThreshold, 1, 500),
       sleepSchedule: {
         enabled: rawSleep.enabled === true && Boolean(sleepTime && wakeTime && sleepTime !== wakeTime),
         sleepTime,
