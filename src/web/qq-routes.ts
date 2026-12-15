@@ -198,6 +198,9 @@ export async function handleQQRoutes(
         sendDelayPerCharMs: body.sendDelayPerCharMs !== undefined
           ? clampInt(body.sendDelayPerCharMs, prevQQ.sendDelayPerCharMs, 0, 500)
           : prevQQ.sendDelayPerCharMs,
+        cardSignUrl: body.cardSignUrl !== undefined
+          ? validateUrlOrEmpty(body.cardSignUrl, '卡片签名服务地址')
+          : prevQQ.cardSignUrl,
         reminders: nextReminders,
       };
 

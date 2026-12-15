@@ -3,11 +3,13 @@ import path from 'node:path';
 import type { CompanionConfig } from '../config.ts';
 import type { NormalizedCropRect } from '../media/detail.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
+import type { QQCardService, SendQQCardParams } from '../qq/card-service.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
 
 export interface MediaRouteContext {
   getConfig: () => CompanionConfig;
   mediaService?: QQMediaService;
+  cardService?: QQCardService;
   marketStickers?: MarketStickerStore;
   getMediaRoot?: () => string;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
@@ -93,6 +95,58 @@ export async function handleMediaRoutes(
       }
       const result = await ctx.marketStickers.annotatePackWithVision(String(body.packId ?? ''), provider, model);
       ctx.sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+    return false;
+  }
+
+  if (pathname.startsWith('/api/qq/cards/')) {
+    if (!ctx.cardService) {
+      ctx.sendJson(res, 503, { error: 'QQ 卡片服务未初始化' });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/cards/detail') {
+      const cardIndexParam = url.searchParams.get('cardIndex');
+      const includeRawParam = url.searchParams.get('includeRaw');
+      const data = await ctx.cardService.getCardDetail({
+        key: url.searchParams.get('key') || '',
+        messageId: url.searchParams.get('messageId') || '',
+        ...(cardIndexParam !== null && cardIndexParam !== '' ? { cardIndex: Number(cardIndexParam) } : {}),
+        ...(includeRawParam !== null ? { includeRaw: includeRawParam !== 'false' } : {}),
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/qq/cards/templates') {
+      const includeSkeletonParam = url.searchParams.get('includeSkeleton');
+      const scanHistoryParam = url.searchParams.get('scanHistory');
+      const scanDaysParam = url.searchParams.get('scanDays');
+      const limitParam = url.searchParams.get('limit');
+      const data = await ctx.cardService.listCardTemplates({
+        category: url.searchParams.get('category') || undefined,
+        query: url.searchParams.get('query') || undefined,
+        templateKey: url.searchParams.get('templateKey') || undefined,
+        includeSkeleton: includeSkeletonParam === 'true',
+        limit: limitParam ? Number(limitParam) : undefined,
+        scanHistory: scanHistoryParam === 'true',
+        scanDays: scanDaysParam ? Number(scanDaysParam) : undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/cards/scan') {
+      const body = await ctx.readJsonBody(req);
+      const result = await ctx.cardService.scanHistoryCards({
+        days: body.days !== undefined ? Number(body.days) : undefined,
+        limit: body.limit !== undefined ? Number(body.limit) : undefined,
+      });
+      ctx.sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/cards/send') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.cardService.sendCard(body as unknown as SendQQCardParams);
+      ctx.sendJson(res, 200, data);
       return true;
     }
     return false;

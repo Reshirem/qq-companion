@@ -1,4 +1,4 @@
-import { extractCardsFromSegments, formatQQCardText, parseQQCard, truncateCodePoints, type CompactQQCard } from './card.ts';
+import { extractCardsFromSegments, formatQQCardText, parseQQSegmentCard, truncateCodePoints, type CompactQQCard } from './card.ts';
 
 export interface MediaDescriptor {
   kind: 'image' | 'sticker' | 'face' | 'video' | 'cardCover';
@@ -96,8 +96,8 @@ export function segmentToMediaDescriptor(seg: { type?: string; data?: Record<str
       };
     }
   }
-  if (seg.type === 'card' || seg.type === 'json') {
-    const card = parseQQCard(d.data ?? d.content ?? d);
+  if (seg.type === 'card' || seg.type === 'json' || seg.type === 'ark' || seg.type === 'xml') {
+    const card = parseQQSegmentCard(seg);
     if (card?.previewUrl && !card.invite) {
       return { kind: 'cardCover', url: card.previewUrl, summary: card.tag ? `${card.tag}卡片封面` : '卡片封面' };
     }
@@ -124,7 +124,17 @@ function segmentText(seg: unknown): string {
     case 'reply': return '[引用]';
     case 'forward': return '[合并转发]';
     case 'card':
-    case 'json': return formatQQCardText(d.data ?? d.content ?? d);
+    case 'json':
+    case 'ark':
+    case 'xml':
+    case 'redPacket':
+    case 'calendar':
+    case 'markdown':
+    case 'button':
+    case 'location': {
+      const parsed = parseQQSegmentCard(s);
+      return parsed ? formatQQCardText(parsed) : formatQQCardText(d.data ?? d.content ?? d);
+    }
     default: return `[${s.type ?? '消息'}]`;
   }
 }

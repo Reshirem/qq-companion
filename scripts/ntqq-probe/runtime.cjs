@@ -318,14 +318,31 @@ module.exports = function startChannel(receiver, endpoint) {
       if (t && t.atType) {
         type = 'at'; data = { qq: t.atType === 1 ? 'all' : t.atNtUid === self.uid ? account : number(t.atUid) || t.atNtUid,
           name: String(t.content || '').replace(/^@/, '') };
-      } else if (t) { type = 'text'; data = { text: t.content }; }
+      } else if (t) {
+        type = 'text';
+        const li = t.linkInfo && typeof t.linkInfo === 'object' ? t.linkInfo : null;
+        const linkInfo = li && (li.title || li.desc || li.url || li.showText)
+          ? {
+              ...(li.title ? { title: String(li.title) } : {}),
+              ...(li.desc ? { desc: String(li.desc) } : {}),
+              ...(li.url ? { url: String(li.url) } : {}),
+              ...(li.showText ? { showText: String(li.showText) } : {}),
+              ...(li.icon ? { icon: String(li.icon) } : {}),
+            }
+          : null;
+        data = { text: t.content, ...(linkInfo ? { linkInfo } : {}) };
+      }
       else if (q) { type = 'reply'; data = { id: number(q.sourceMsgIdInRecords) || number(q.replayMsgId), nativeSelf: q.senderUidStr === self.uid }; }
       else if (pic) { type = 'image'; data = { file: pic.md5HexStr, sub_type: pic.picSubType, summary: pic.summary }; }
       else if (element.faceElement) { type = 'face'; data = { id: element.faceElement.faceIndex }; }
       else if (element.marketFaceElement) { const f = element.marketFaceElement; type = 'mface'; data = { emoji_id: f.emojiId, emoji_package_id: f.emojiPackageId, summary: f.faceName }; }
       else if (element.multiForwardMsgElement) {
+        const mf = element.multiForwardMsgElement;
         type = 'forward';
-        data = {id: context ? `native:${context.rootId}:${row.msgId}` : `native:${row.msgId}`};
+        data = {
+          id: context ? `native:${context.rootId}:${row.msgId}` : `native:${row.msgId}`,
+          ...(typeof mf.xmlContent === 'string' && mf.xmlContent.trim() ? { xmlContent: mf.xmlContent.slice(0, 8192) } : {}),
+        };
       }
       else if (element.videoElement) {
         const v = element.videoElement;
@@ -344,7 +361,112 @@ module.exports = function startChannel(receiver, endpoint) {
         };
       }
       else if (element.fileElement) { type = 'file'; data = { name: element.fileElement.fileName }; }
-      else if (element.arkElement) { type = 'card'; data = { data: String(element.arkElement.bytesData || '') }; }
+      else if (element.arkElement) {
+        const ark = element.arkElement;
+        const li = ark.linkInfo && typeof ark.linkInfo === 'object' ? ark.linkInfo : null;
+        const linkInfo = li && (li.title || li.desc || li.icon || li.tencentDocType != null)
+          ? {
+              ...(li.title ? { title: String(li.title) } : {}),
+              ...(li.desc ? { desc: String(li.desc) } : {}),
+              ...(li.icon ? { icon: String(li.icon) } : {}),
+              ...(li.richStatus != null ? { richStatus: Number(li.richStatus) } : {}),
+              ...(li.tencentDocType != null ? { tencentDocType: Number(li.tencentDocType) } : {}),
+            }
+          : null;
+        type = 'card';
+        data = { data: String(ark.bytesData || ''), ...(linkInfo ? { linkInfo } : {}) };
+      }
+      else if (element.xmlElement) {
+        const x = element.xmlElement;
+        type = 'xml';
+        data = {
+          content: String(x.content || x.bytesMeta || ''),
+          ...(x.busiType != null ? { busiType: Number(x.busiType) } : {}),
+          ...(x.busiId != null ? { busiId: Number(x.busiId) } : {}),
+          ...(x.serviceType != null ? { serviceType: Number(x.serviceType) } : {}),
+        };
+      }
+      else if (element.structLongMsgElement) {
+        const s = element.structLongMsgElement;
+        type = 'xml';
+        data = {
+          content: String(s.xmlContent || ''),
+          ...(s.resId ? { resId: String(s.resId) } : {}),
+          longMsg: true,
+        };
+      }
+      else if (element.walletElement) {
+        const w = element.walletElement;
+        const rcv = w.receiver && typeof w.receiver === 'object' ? w.receiver : {};
+        const snd = w.sender && typeof w.sender === 'object' ? w.sender : {};
+        type = 'redPacket';
+        data = {
+          title: String(rcv.title || snd.title || w.title || ''),
+          subTitle: String(rcv.subTitle || snd.subTitle || w.subTitle || ''),
+          notice: String(rcv.notice || snd.notice || ''),
+          ...(w.msgType != null ? { msgType: Number(w.msgType) } : {}),
+          ...(w.redChannel != null ? { redChannel: Number(w.redChannel) } : {}),
+        };
+      }
+      else if (element.calendarElement) {
+        const c = element.calendarElement;
+        const expireTimeMs = Number(c.expireTimeMs || c.startTime || 0);
+        type = 'calendar';
+        data = {
+          summary: String(c.summary || c.title || ''),
+          msg: String(c.msg || c.location || ''),
+          ...(Number.isFinite(expireTimeMs) && expireTimeMs > 0 ? { expireTimeMs } : {}),
+          ...(c.schema ? { schema: String(c.schema) } : {}),
+        };
+      }
+      else if (element.markdownElement) {
+        type = 'markdown';
+        data = { content: String(element.markdownElement.content || '').slice(0, 4000) };
+      }
+      else if (element.inlineKeyboardElement) {
+        const kb = element.inlineKeyboardElement;
+        const rows = Array.isArray(kb.rows)
+          ? kb.rows.slice(0, 10).map(r =>
+              (Array.isArray(r?.buttons) ? r.buttons.slice(0, 10) : []).map(btn => ({
+                label: String(btn?.renderData?.label || ''),
+                ...(btn?.renderData?.visitedLabel ? { visitedLabel: String(btn.renderData.visitedLabel) } : {}),
+                ...(btn?.action?.type != null ? { actionType: Number(btn.action.type) } : {}),
+              })).filter(b => b.label)
+            ).filter(r => r.length > 0)
+          : [];
+        type = 'button';
+        data = {
+          ...(kb.botAppid ? { botAppid: String(kb.botAppid) } : {}),
+          rows,
+        };
+      }
+      else if (element.shareLocationElement) {
+        const l = element.shareLocationElement;
+        type = 'location';
+        data = {
+          name: String(l.name || l.text || ''),
+          address: String(l.address || ''),
+          ...(l.lat != null && Number.isFinite(Number(l.lat)) ? { lat: Number(l.lat) } : {}),
+          ...((l.lon != null || l.lng != null) && Number.isFinite(Number(l.lon ?? l.lng)) ? { lng: Number(l.lon ?? l.lng) } : {}),
+          ...(l.ext ? { ext: String(l.ext).slice(0, 1000) } : {}),
+        };
+      }
+      else if (element.liveGiftElement) {
+        const g = element.liveGiftElement;
+        type = 'liveGift';
+        data = {
+          name: String(g.giftName || g.materialId || ''),
+          text: String(g.kLiveGiftText || g.text || ''),
+        };
+      }
+      else if (element.avRecordElement) {
+        type = 'call';
+        data = { text: String(element.avRecordElement.text || '') };
+      }
+      else if (element.giphyElement) {
+        type = 'image';
+        data = { summary: '[GIF表情]' };
+      }
       else { type = '其他消息'; data = {}; }
       if (context && (type === 'image' || type === 'mface' || type === 'video')) {
         data.nativeForwardId = context.id;
@@ -898,6 +1020,7 @@ module.exports = function startChannel(receiver, endpoint) {
     const peer = await resolvePrivatePeer(p.peer, { prepareForSend: true });
     const elements = [];
     let stickerFormat;
+    let hasCardElement = false;
     const mentionedUserIds = [];
     let memberNamesPromise = null;
     const INVISIBLE_AT_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff]+/g;
@@ -1054,6 +1177,38 @@ module.exports = function startChannel(receiver, endpoint) {
           elements.push({elementType: 2, elementId: '', picElement: {sourcePath, fileName, fileSize: String(bytes.length),
             picType: gif ? 2000 : png ? 1001 : webp ? 1002 : 1000, picSubType, picWidth: size.width, picHeight: size.height,
             md5HexStr, original: true, thumbPath: new Map(), summary: d.summary || '[表情]' }});
+        } else if (seg.type === 'card' || seg.type === 'json' || seg.type === 'ark') {
+          const bytesData = typeof d?.data === 'string'
+            ? d.data
+            : (typeof d === 'string' ? d : JSON.stringify(d?.data ?? d ?? ''));
+          if (!bytesData || !bytesData.trim()) throw Error('Ark 卡片内容不能为空');
+          elements.push({
+            elementType: 10,
+            elementId: '',
+            arkElement: { bytesData, linkInfo: null, subElementType: null },
+          });
+          hasCardElement = true;
+        } else if (seg.type === 'xml') {
+          const content = String(d?.content ?? d?.data ?? '');
+          if (!content.trim()) throw Error('XML 卡片内容不能为空');
+          elements.push({
+            elementType: 12,
+            elementId: '',
+            xmlElement: {
+              busiType: Number(d?.busiType ?? 0),
+              busiId: Number(d?.busiId ?? 0),
+              c2cType: Number(d?.c2cType ?? 0),
+              serviceType: Number(d?.serviceType ?? 0),
+              ctrlFlag: Number(d?.ctrlFlag ?? 0),
+              content,
+              templId: String(d?.templId ?? ''),
+              seqId: String(d?.seqId ?? '0'),
+              templParam: new Map(),
+              pbReserv: new Uint8Array(0),
+              members: new Map(),
+            },
+          });
+          hasCardElement = true;
         } else throw Error('QQ 直连未支持此发送元素');
       }
       if (pendingAutoAtSpacer) {
@@ -1068,7 +1223,10 @@ module.exports = function startChannel(receiver, endpoint) {
       if (socket.destroyed || String(globalThis.authData?.uin) !== account) throw Error('QQ 连接已关闭');
       const delivered = new Promise((resolve, reject) => {
         slides.set(tag, {peer, resolve, reject});
-        timer = setTimeout(() => reject(Error('QQ 发送回执超时，投递结果未知')), 12000);
+        const timeoutMsg = hasCardElement
+          ? 'QQ 卡片发送回执超时（可能因卡片未签名、模板不兼容或触发腾讯风控被拦截）'
+          : 'QQ 发送回执超时，投递结果未知';
+        timer = setTimeout(() => reject(Error(timeoutMsg)), 12000);
       });
       const [, receipt] = await Promise.all([svc.sendMsg('0', {...peer, guildId: tag}, elements, new Map()).then(checked), delivered]);
       return {
@@ -1112,6 +1270,93 @@ module.exports = function startChannel(receiver, endpoint) {
         : await svc.getMsgsIncludeSelf(peer, p.anchor || '0', p.count, p.older);
       const rows = checked(res).msgList.filter(r => sameChatKind(r.chatType, peer.chatType) && r.peerUid === peer.peerUid);
       return Promise.all(rows.map(message));
+    }
+    if (action === 'get_raw_message') {
+      const row = await original(p.peer, p.messageId);
+      sameAccount();
+      return message(row);
+    }
+    if (action === 'get_recommend_contact_ark') {
+      const targetKind = String(p.targetKind || '').trim();
+      const targetId = number(p.targetId);
+      if (!targetId) throw Error('目标 QQ 号或群号无效');
+      if (targetKind === 'user') {
+        if (!buddySvc || typeof buddySvc.getBuddyRecommendContactArkJson !== 'function') {
+          throw Error('当前 QQ 版本未提供原生好友名片 Ark 接口');
+        }
+        const res = checked(await buddySvc.getBuddyRecommendContactArkJson(targetId, String(p.phone || '-')));
+        sameAccount();
+        const arkJson = String(res?.arkMsg || res?.arkJson || '');
+        if (!arkJson.trim()) throw Error('QQ 未返回有效的好友名片 Ark JSON');
+        return { arkJson };
+      }
+      if (targetKind === 'group') {
+        if (!groupSvc || typeof groupSvc.getGroupRecommendContactArkJson !== 'function') {
+          throw Error('当前 QQ 版本未提供原生群名片 Ark 接口');
+        }
+        const res = checked(await groupSvc.getGroupRecommendContactArkJson(targetId));
+        sameAccount();
+        const arkJson = String(res?.arkMsg || res?.arkJson || '');
+        if (!arkJson.trim()) throw Error('QQ 未返回有效的群名片 Ark JSON');
+        return { arkJson };
+      }
+      throw Error('名片类型必须是 user 或 group');
+    }
+    if (action === 'send_forward_msgs') {
+      const srcPeer = await resolvePrivatePeer(p.srcPeer);
+      const dstPeer = await resolvePrivatePeer(p.dstPeer, { prepareForSend: true });
+      const rawIds = Array.isArray(p.messageIds) ? p.messageIds.map(String).filter(messageId) : [];
+      if (!rawIds.length || rawIds.length > 30) throw Error('转发消息条数须在 1～30 条之间');
+      const msgInfos = [];
+      for (const id of rawIds) {
+        const row = await original(srcPeer, id);
+        msgInfos.push({
+          msgId: String(row.msgId),
+          senderShowName: String(row.sendMemberName || row.sendNickName || row.senderUin || ''),
+        });
+      }
+      sameAccount();
+      const commentText = typeof p.comment === 'string' ? p.comment.trim() : '';
+      const commentElements = commentText
+        ? [{ elementType: 1, elementId: '', textElement: { content: commentText, atType: 0, atUid: '', atNtUid: '', atTinyId: '' } }]
+        : [];
+      const tag = String(svc.generateMsgUniqueId(dstPeer.chatType, String(Date.now())));
+      if (!number(tag)) throw Error('QQ 未生成转发发送标识');
+      let timer;
+      try {
+        const delivered = new Promise((resolve, reject) => {
+          slides.set(tag, { peer: dstPeer, resolve, reject });
+          timer = setTimeout(() => resolve({}), 4000);
+        });
+        if (p.single === true && msgInfos.length === 1 && typeof svc.forwardMsgWithComment === 'function') {
+          const res = await svc.forwardMsgWithComment(
+            [msgInfos[0].msgId],
+            srcPeer,
+            [{ ...dstPeer, guildId: '' }],
+            commentElements,
+            new Map(),
+          );
+          if (res?.result != null) checked(res);
+          const receipt = await delivered;
+          return { ...(receipt && typeof receipt === 'object' ? receipt : {}), forwarded: 1, single: true };
+        }
+        if (typeof svc.multiForwardMsgWithComment !== 'function') {
+          throw Error('当前 QQ 版本未提供原生合并转发接口');
+        }
+        const res = await svc.multiForwardMsgWithComment(
+          msgInfos,
+          srcPeer,
+          { ...dstPeer, guildId: '' },
+          commentElements,
+          new Map(),
+        );
+        if (res?.result != null) checked(res);
+        const receipt = await delivered;
+        return { ...(receipt && typeof receipt === 'object' ? receipt : {}), forwarded: msgInfos.length };
+      } finally {
+        slides.delete(tag);
+        clearTimeout(timer);
+      }
     }
     if (action === 'fetch_message_image') return fetchMessageImage(p);
     if (action === 'fetch_message_video') return fetchMessageVideo(p);

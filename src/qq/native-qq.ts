@@ -354,17 +354,30 @@ export class NativeQQ extends EventEmitter {
     };
     if (this.read) {
       const messages = (await this.read('history', query)) as RawQQMessage[];
-      const noticeIds = messages
-        .filter((row) => row.message?.some((s) => s.type === 'notice'))
+      const hydrateIds = messages
+        .filter((row) =>
+          row.message?.some(
+            (s) =>
+              s.type === 'notice' ||
+              s.data?.incomplete === true ||
+              (s.type === 'card' && !s.data?.data),
+          ),
+        )
         .map((row) => String(row.message_id));
-      if (noticeIds.length) {
-        const notices = (await this.call('history', {
+      if (hydrateIds.length) {
+        const hydrated = (await this.call('history', {
           peer: await this.peer(params.kind, params.peerId),
-          ids: noticeIds,
-        })) as RawQQMessage[];
+          ids: hydrateIds,
+        }).catch(() => [])) as RawQQMessage[];
         for (let i = 0; i < messages.length; i++) {
-          const resolved = notices.find((r) => String(r.message_id) === String(messages[i].message_id));
-          if (resolved?.notice_type === 'notify' && resolved.sub_type === 'poke') messages[i] = resolved;
+          const resolved = hydrated.find((r) => String(r.message_id) === String(messages[i].message_id));
+          if (!resolved) continue;
+          const origHasNotice = messages[i].message?.some((s) => s.type === 'notice');
+          if (origHasNotice) {
+            if (resolved.notice_type === 'notify' && resolved.sub_type === 'poke') messages[i] = resolved;
+          } else if (Array.isArray(resolved.message) && resolved.message.length > 0) {
+            messages[i] = resolved;
+          }
         }
       }
       if (messages.length || !query.anchor) return messages;
@@ -451,6 +464,66 @@ export class NativeQQ extends EventEmitter {
     if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
     const res = await this.call('get_group_member_list', { group_id: String(groupId) });
     return Array.isArray(res) ? (res as Array<{ user_id: string; nickname?: string; card?: string; role?: string }>) : [];
+  }
+
+  async getRawMessage(params: { kind: QQChatKind; peerId: string; messageId: string }): Promise<RawQQMessage | null> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const peer = await this.peer(params.kind, params.peerId);
+    const res = await this.call('get_raw_message', { peer, messageId: String(params.messageId) });
+    return res && typeof res === 'object' ? (res as RawQQMessage) : null;
+  }
+
+  async getRecommendContactArk(params: { targetKind: 'user' | 'group'; targetId: string; phone?: string }): Promise<string> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const res = (await this.call('get_recommend_contact_ark', {
+      targetKind: params.targetKind,
+      targetId: String(params.targetId),
+      ...(params.phone ? { phone: params.phone } : {}),
+    })) as { arkJson?: string } | null;
+    const arkJson = String(res?.arkJson ?? '').trim();
+    if (!arkJson) throw new Error('QQ 未返回有效的推荐名片 Ark JSON');
+    return arkJson;
+  }
+
+  async sendForwardMessages(params: {
+    srcKind: QQChatKind;
+    srcPeerId: string;
+    dstKind: QQChatKind;
+    dstPeerId: string;
+    messageIds: string[];
+    comment?: string;
+    single?: boolean;
+  }): Promise<{ message_id?: string; forwarded?: number; single?: boolean }> {
+    if (!this.call) throw new Error(this.health.hint || 'QQ 独立通道未连接');
+    const [srcPeer, dstPeer] = await Promise.all([
+      this.peer(params.srcKind, params.srcPeerId),
+      this.peer(params.dstKind, params.dstPeerId),
+    ]);
+    return (await this.call(
+      'send_forward_msgs',
+      {
+        srcPeer,
+        dstPeer,
+        messageIds: params.messageIds.map(String),
+        ...(params.comment ? { comment: params.comment } : {}),
+        ...(params.single === true ? { single: true } : {}),
+      },
+      25_000,
+    )) as { message_id?: string; forwarded?: number; single?: boolean };
+  }
+
+  async scanHistoryCards(params: {
+    days?: number;
+    limit?: number;
+    allowedGroups?: string[];
+    allowedPrivate?: string[];
+    denyGroups?: string[];
+    denyPrivate?: string[];
+    allowAll?: boolean;
+  } = {}): Promise<Array<{ key: string; messageId: string; time: number; data: string }>> {
+    if (!this.read) return [];
+    const res = await this.read('scan_cards', params, 30_000);
+    return Array.isArray(res) ? (res as Array<{ key: string; messageId: string; time: number; data: string }>) : [];
   }
 
   /** Expose active RPC handles for companion media helpers (native-media.ts). */

@@ -15,6 +15,7 @@ import {
   classifyIncomingWake,
   compactModelData,
   describeAge,
+  extractSegmentsSummary,
   isPokeToSelf,
   type QQSegment,
   type RawQQMessage,
@@ -127,6 +128,20 @@ test('model-view formats relative ages, compacts model payloads, and classifies 
     isPokeToSelf({ notice_type: 'notify', sub_type: 'poke', self_id: '10001', sender_id: '20002', target_id: '10001' }),
     true,
   );
+
+  // Extended rich card segments (XML, redPacket, calendar, location, markdown+button, forward preview)
+  const richSummary = extractSegmentsSummary([
+    { type: 'xml', data: { content: '<msg serviceID="1" brief="[分享] XML卡"><item><title>XML标题</title></item></msg>' } },
+    { type: 'redPacket', data: { title: '新年快乐' } },
+    { type: 'location', data: { name: '故宫', address: '北京', lat: 39.9163, lng: 116.3972 } },
+    { type: 'forward', data: { id: 'native:55', xmlContent: '<msg serviceID="35" brief="[聊天记录]"><item><title>群聊记录</title></item><summary>查看2条转发消息</summary></msg>' } },
+  ]);
+  assert.ok(richSummary.text.includes('XML标题'));
+  assert.ok(richSummary.text.includes('[红包：新年快乐]'));
+  assert.ok(richSummary.text.includes('故宫'));
+  assert.ok(richSummary.text.includes('native:55'));
+  assert.ok(richSummary.mediaKinds.includes('card'));
+  assert.ok(richSummary.mediaKinds.includes('forward'));
 });
 
 test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, history ack, and poke', async () => {
@@ -254,7 +269,7 @@ test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, histor
   channel.stop();
 });
 
-test('qq stdio MCP server responds to initialize and exposes the 13 QQ and media MCP tools', async () => {
+test('qq stdio MCP server responds to initialize and exposes the 16 QQ, media, and card MCP tools', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -299,6 +314,9 @@ test('qq stdio MCP server responds to initialize and exposes the 13 QQ and media
       'qq_list_stickers',
       'qq_get_sticker_image',
       'qq_send_sticker',
+      'qq_get_card_detail',
+      'qq_list_card_templates',
+      'qq_send_card',
     ],
   );
 });
@@ -342,18 +360,22 @@ test('WebUI QQ config & provider routes persist settings, hot-toggle QQChannel, 
     return { handled, status, data };
   }
 
-  // Save QQ config and hot-start QQChannel
+  // Save QQ config (including optional cardSignUrl) and hot-start QQChannel
   const r1 = await invoke('POST', '/api/qq/config', {
     enabled: true,
     ownerQQ: '20002',
     allow: { groups: '88888, 99999', private: '20002' },
     attentionKeywords: '小狗, 出来玩',
+    cardSignUrl: 'https://sign.example.com/ark',
     reminders: { groupActivity: true },
   });
   assert.equal(r1.status, 200);
   assert.equal(connectedCount, 1);
   assert.deepEqual(cfg.qq.allow.groups, ['88888', '99999']);
+  assert.equal(cfg.qq.cardSignUrl, 'https://sign.example.com/ark');
   assert.equal(cfg.qq.reminders.groupActivity, true);
+
+  await assert.rejects(() => invoke('POST', '/api/qq/config', { cardSignUrl: 'javascript:alert(1)' }), /http\/https/);
 
   // Hot-stop QQChannel when toggled off
   const r2 = await invoke('POST', '/api/qq/config', { enabled: false });
@@ -400,6 +422,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     const memoryStore = new MemoryStore({ rootDir: tmpDir, dbPath: ':memory:', getConfig: () => cfg });
     memoryStore.writeDoc('person:20002', '---\nname: 号主哥哥\nrelation: 主人\n---\n# 人物笔记：20002\n\n## 基本印象\n\n喜欢折腾\n');
 
+    let observedCalls = 0;
     const channel = new QQChannel({
       rootDir: tmpDir,
       getConfig: () => cfg,
@@ -407,6 +430,9 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       transport,
       openReminders: () => openNativeReminders(':memory:'),
       resolvePeople: (params) => memoryStore.resolvePeopleForMessages(params),
+      observeCardSegments: (segs) => {
+        if (segs?.some((s) => s.type === 'card')) observedCalls += 1;
+      },
       now: () => clock,
     });
     await channel.start();
@@ -597,6 +623,27 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     assert.equal(memberListFetches, 1);
     assert.equal(channel.getScopeDisplayName('group:88888'), '测试群');
     assert.equal(channel.getKnownUserDisplayName('20009'), '氖龙本体');
+
+    // Card segment observation fires on live incoming event, history read, and night range scan
+    const sampleCardSeg: QQSegment = {
+      type: 'card',
+      data: { data: JSON.stringify({ app: 'com.tencent.structmsg', view: 'news', meta: { news: { title: 't', jumpUrl: 'https://example.com' } } }) },
+    };
+    transport.emit('group', {
+      self_id: '10001',
+      group_id: '88888',
+      user_id: '20002',
+      message_id: '70099',
+      time: 1750000200,
+      message: [sampleCardSeg],
+    });
+    assert.equal(observedCalls, 1);
+    transport.historyRows = [{ message_id: '70099', user_id: '20002', time: 1750000200, message: [sampleCardSeg] }];
+    await channel.getHistory({ key: 'group:88888', count: 1, includeSeen: true });
+    assert.equal(observedCalls, 2);
+    transport.getHistoryRange = async () => [{ message_id: '70099', user_id: '20002', time: 1750000200, message: [sampleCardSeg] }];
+    await channel.readScopeMessagesSince('group:88888', { afterUnixSec: 1750000150 }, 10);
+    assert.equal(observedCalls, 3);
 
     channel.stop();
   } finally {

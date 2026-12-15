@@ -49,6 +49,26 @@ export interface QQTransportLike extends EventEmitter {
   sendMessage(params: { kind: QQChatKind; peerId: string; segments: QQSegment[] }): Promise<{ message_id?: string; marketResourceMissing?: boolean; mentionedUserIds?: string[] }>;
   sendPoke(params: { kind: QQChatKind; peerId: string; targetUserId: string }): Promise<unknown>;
   getGroupMemberList?(groupId: string): Promise<Array<{ user_id: string; nickname?: string; card?: string; role?: string }>>;
+  getRawMessage?(params: { kind: QQChatKind; peerId: string; messageId: string }): Promise<RawQQMessage | null>;
+  getRecommendContactArk?(params: { targetKind: 'user' | 'group'; targetId: string; phone?: string }): Promise<string>;
+  sendForwardMessages?(params: {
+    srcKind: QQChatKind;
+    srcPeerId: string;
+    dstKind: QQChatKind;
+    dstPeerId: string;
+    messageIds: string[];
+    comment?: string;
+    single?: boolean;
+  }): Promise<{ message_id?: string; forwarded?: number; single?: boolean }>;
+  scanHistoryCards?(params?: {
+    days?: number;
+    limit?: number;
+    allowedGroups?: string[];
+    allowedPrivate?: string[];
+    denyGroups?: string[];
+    denyPrivate?: string[];
+    allowAll?: boolean;
+  }): Promise<Array<{ key: string; messageId: string; time: number; data: string }>>;
 }
 
 export interface IncomingQQEvent {
@@ -100,6 +120,7 @@ export interface QQChannelOptions {
     selfUserId?: string;
   }) => Record<string, Record<string, unknown>>;
   getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
+  observeCardSegments?: (segments: readonly QQSegment[] | undefined) => void;
   now?: () => number;
 }
 
@@ -139,6 +160,7 @@ export class QQChannel extends EventEmitter {
   private readonly openRemindersFn: (file: string) => NativeRemindersStore;
   private readonly resolvePeople?: QQChannelOptions['resolvePeople'];
   private readonly getMemoryScopeMeta?: (key: string) => { exists: boolean; bytes: number };
+  private readonly observeCardSegments?: QQChannelOptions['observeCardSegments'];
   private readonly nowFn: () => number;
   private readonly injectedTransport: boolean;
   private transport: QQTransportLike | null = null;
@@ -159,6 +181,7 @@ export class QQChannel extends EventEmitter {
     this.openRemindersFn = options.openReminders ?? openNativeReminders;
     this.resolvePeople = options.resolvePeople;
     this.getMemoryScopeMeta = options.getMemoryScopeMeta;
+    this.observeCardSegments = options.observeCardSegments;
     this.nowFn = options.now ?? (() => Date.now());
     this.injectedTransport = Boolean(options.transport);
     if (options.transport) this.transport = options.transport;
@@ -492,6 +515,7 @@ export class QQChannel extends EventEmitter {
     if (this.reminders?.seen(key, msgId)) return;
 
     const conv = this.ensureConv(kind, peerId);
+    this.observeCardSegments?.(ev.message);
     const extracted = extractSegmentsSummary(ev.message);
     const isPoke = isPokeToSelf(ev);
     if (ev.post_type === 'notice' && !isPoke) return;
@@ -670,6 +694,7 @@ export class QQChannel extends EventEmitter {
 
     const returnedIds = new Set<string>();
     const formattedEntries = rawRows.map((row, idx) => {
+      this.observeCardSegments?.(row.message);
       const mid = String(row.message_id ?? '');
       if (mid) returnedIds.add(mid);
       if (mid && !conv.readReferences.some((r) => r.messageId === mid)) {
@@ -804,6 +829,7 @@ export class QQChannel extends EventEmitter {
     const selfId = this.transport.account;
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
     return rows.map((row) => {
+      this.observeCardSegments?.(row.message);
       const nativeId = String(row.message_id ?? '');
       const rawTime = Number(row.time ?? 0);
       const unixSec = rawTime > 1e11 ? Math.floor(rawTime / 1000) : Math.max(0, Math.floor(rawTime));
@@ -951,6 +977,7 @@ export class QQChannel extends EventEmitter {
       getNativeQQ: (): NativeQQ | null => (this.transport instanceof NativeQQ ? this.transport : null),
       getTransport: (): QQTransportLike | null => this.transport,
       getAccount: (): string => this.transport?.account || '',
+      getSecrets: (): readonly string[] => this.getSecrets(),
       isAllowed: (kind: QQChatKind, peerId: string): boolean => this.isAllowed(kind, peerId),
       resolveRef: (key: string, ref: string | number | undefined): string | undefined => {
         const conv = this.conversations.get(key);

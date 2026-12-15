@@ -49,6 +49,7 @@ export interface QQConfig {
   allowAllWhenEmpty: boolean;
   attentionKeywords: string[];
   sendDelayPerCharMs: number;
+  cardSignUrl: string;
   reminders: QQRemindersConfig;
 }
 
@@ -295,6 +296,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
     allowAllWhenEmpty: false,
     attentionKeywords: [],
     sendDelayPerCharMs: 20,
+    cardSignUrl: '',
     reminders: {
       private: true,
       atMention: true,
@@ -522,6 +524,18 @@ function normalizeRoutineSchedule(
   };
 }
 
+function normalizeOptionalHttpUrl(val: unknown): string {
+  const s = typeof val === 'string' ? val.trim().slice(0, 512) : '';
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) return '';
+    return s;
+  } catch {
+    return '';
+  }
+}
+
 export function loadConfig(rootDir: string): CompanionConfig {
   const raw = readJsonFile(path.join(rootDir, 'config.json')) ?? {};
   const rawGrok = asObj(raw.grok);
@@ -572,6 +586,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
       allowAllWhenEmpty: rawQQ.allowAllWhenEmpty === true,
       attentionKeywords: wordList(rawQQ.attentionKeywords),
       sendDelayPerCharMs: clampInt(rawQQ.sendDelayPerCharMs, DEFAULT_CONFIG.qq.sendDelayPerCharMs, 0, 500),
+      cardSignUrl: normalizeOptionalHttpUrl(rawQQ.cardSignUrl),
       reminders: {
         private: rawRem.private !== false,
         atMention: rawRem.atMention !== false,

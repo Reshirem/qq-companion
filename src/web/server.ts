@@ -16,6 +16,7 @@ import type { DevJobStore } from '../dev/store.ts';
 import type { SoloLifeRunner } from '../life/solo-runner.ts';
 import type { LifeStore } from '../life/store.ts';
 import type { MemoryStore } from '../memory/store.ts';
+import type { QQCardService } from '../qq/card-service.ts';
 import type { QQChannel } from '../qq/channel.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
@@ -45,6 +46,7 @@ export interface WebServerDeps {
   evalStore: EvalStore;
   qqChannel?: QQChannel;
   mediaService?: QQMediaService;
+  cardService?: QQCardService;
   marketStickers?: MarketStickerStore;
   memoryStore?: MemoryStore;
   webSearch?: WebSearchService;
@@ -559,6 +561,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         await handleMediaRoutes(req, res, url, {
           getConfig: deps.getConfig,
           mediaService: deps.mediaService,
+          cardService: deps.cardService,
           marketStickers: deps.marketStickers,
           getMediaRoot: () => deps.qqChannel?.getMediaHost().getNativeQQ()?.mediaRoot || '',
           readJsonBody,

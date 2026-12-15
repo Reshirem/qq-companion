@@ -28,7 +28,7 @@ def message_schema():
     for name, number, field_type in (
         ("at_type", 45102, 5), ("at_uin", 45103, 4), ("at_uid", 45105, 12),
         ("quote_uid", 40020, 12), ("quote_seq", 47402, 3), ("private_quote_seq", 47419, 3),
-        ("subtype", 45003, 5), ("size", 45405, 3), ("md5", 45406, 12),
+        ("subtype", 45003, 5), ("file_name", 45402, 12), ("size", 45405, 3), ("md5", 45406, 12),
         ("video_duration", 45410, 5), ("thumb_width", 45411, 5), ("thumb_height", 45412, 5),
         ("video_width", 45413, 5), ("video_height", 45414, 5),
         ("face_id", 47601, 5), ("face_label", 47602, 12),
@@ -44,7 +44,9 @@ def message_schema():
 MsgBody = message_schema()
 SEGMENT_TYPES = {1: "text", 2: "image", 3: "file", 4: "voice", 5: "video", 6: "face",
                  7: "reply", 8: "notice", 9: "redPacket", 10: "card", 11: "marketFace",
-                 14: "markdown", 16: "forward", 17: "button", 21: "call"}
+                 12: "xml", 13: "liveGift", 14: "markdown", 15: "structLongMsg",
+                 16: "forward", 17: "button", 19: "calendar", 21: "call", 23: "location"}
+INCOMPLETE_KINDS = {9, 12, 13, 14, 15, 17, 19, 23}
 
 
 def decode_segments(blob, cache=None):
@@ -75,15 +77,27 @@ def decode_segments(blob, cache=None):
                         item["width"] = width
                     if height > 0:
                         item["height"] = height
+            elif part.kind == 3:
+                if part.HasField("file_name"):
+                    name = part.file_name.decode("utf-8", errors="replace").strip()
+                    if name:
+                        item["name"] = name
+                if part.HasField("size"):
+                    item["sizeBytes"] = part.size
             elif part.kind == 6:
                 if part.HasField("face_id"):
                     item["faceId"] = str(part.face_id)
                 if part.face_label:
                     item["label"] = part.face_label.decode("utf-8", errors="replace")
-            elif part.kind == 10 and part.HasField("ark_data"):
-                raw_card = part.ark_data.decode("utf-8", errors="replace").strip()
-                if raw_card:
-                    item["data"] = raw_card
+            elif part.kind == 10:
+                if part.HasField("ark_data"):
+                    raw_card = part.ark_data.decode("utf-8", errors="replace").strip()
+                    if raw_card:
+                        item["data"] = raw_card
+                    else:
+                        item["incomplete"] = True
+                else:
+                    item["incomplete"] = True
             elif part.kind == 11:
                 ident = digest_hex(part.emoji_id)
                 if ident:
@@ -92,10 +106,13 @@ def decode_segments(blob, cache=None):
                     item["packageId"] = str(part.package_id)
                 if part.market_label:
                     item["label"] = part.market_label.decode("utf-8", errors="replace")
+            elif part.kind in INCOMPLETE_KINDS:
+                item["incomplete"] = True
             if cache is not None and part.kind in (2, 5, 11):
                 item["localFiles"] = cache.resolve(item)
             if item["type"] == "unknown":
                 item["nativeType"] = part.kind
+                item["incomplete"] = True
             segments.append(item)
         return segments or [{"type": "unsupported"}]
     except (DecodeError, UnicodeDecodeError):

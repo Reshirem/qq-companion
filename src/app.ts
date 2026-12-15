@@ -14,6 +14,8 @@ import { DevJobStore } from './dev/store.ts';
 import { SoloLifeRunner } from './life/solo-runner.ts';
 import { LifeStore } from './life/store.ts';
 import { MemoryStore } from './memory/store.ts';
+import { QQCardService } from './qq/card-service.ts';
+import { CardTemplateStore } from './qq/card-templates.ts';
 import { QQChannel } from './qq/channel.ts';
 import { MarketStickerStore } from './qq/market-stickers.ts';
 import { QQMediaService } from './qq/media-service.ts';
@@ -70,6 +72,7 @@ const evalStore = new EvalStore(dbPath, getSecrets);
 const lifeStore = new LifeStore(dbPath);
 const devStore = new DevJobStore(dbPath, { getSecrets });
 const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
+const cardTemplateStore = new CardTemplateStore(dbPath);
 
 const initialGrokModel = resolveActiveGrokModelId(config.grok);
 try {
@@ -112,10 +115,16 @@ const qqChannel = new QQChannel({
   getSecrets,
   resolvePeople: (params) => memoryStore.resolvePeopleForMessages(params),
   getMemoryScopeMeta: (key) => memoryStore.getScopeMeta(key),
+  observeCardSegments: (segs) => { cardTemplateStore.observeSegments(segs); },
 });
 runtime.on('context_reset', () => qqChannel.resetReadContextCache());
 const marketStickers = new MarketStickerStore({ rootDir: ROOT });
 const mediaService = new QQMediaService({ channel: qqChannel, marketStickers });
+const cardService = new QQCardService({
+  channel: qqChannel,
+  templates: cardTemplateStore,
+  getConfig: () => config,
+});
 const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
 
 let pendingPromptReload = false;
@@ -190,6 +199,7 @@ const server = createWebServer({
   evalStore,
   qqChannel,
   mediaService,
+  cardService,
   marketStickers,
   memoryStore,
   webSearch,
@@ -212,6 +222,7 @@ function shutdown(signal: string): void {
   qqChannel.stop();
   runtime.stop();
   memoryStore.close();
+  cardTemplateStore.close();
   devStore.close();
   lifeStore.close();
   evalStore.close();

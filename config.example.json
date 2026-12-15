@@ -30,6 +30,7 @@
     "allowAllWhenEmpty": false,
     "attentionKeywords": [],
     "sendDelayPerCharMs": 20,
+    "cardSignUrl": "",
     "reminders": {
       "private": true,
       "atMention": true,

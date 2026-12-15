@@ -1,5 +1,5 @@
 import type { QQRemindersConfig } from '../config.ts';
-import { extractCardsFromSegments, formatQQCardText, type CompactQQCard } from './card.ts';
+import { extractCardsFromSegments, formatQQCardText, parseQQSegmentCard, type CompactQQCard } from './card.ts';
 import { extractForwardIds } from './forward.ts';
 
 export interface QQSegment {
@@ -127,10 +127,31 @@ export function extractSegmentsSummary(segments: readonly QQSegment[] | undefine
     } else if (type === 'forward') {
       mediaKinds.push('forward');
       const fid = String(data.id ?? '').trim();
-      parts.push(fid ? `[转发消息 id=${fid}]` : '[合并转发]');
-    } else if (type === 'card' || type === 'json') {
+      const fwdCard = typeof data.xmlContent === 'string' && data.xmlContent.trim() ? parseQQSegmentCard(seg) : null;
+      const fwdHint = fwdCard
+        ? [fwdCard.title, fwdCard.desc].filter(Boolean).join(' / ').slice(0, 80)
+        : '';
+      parts.push(fid ? (fwdHint ? `[转发消息 id=${fid}｜${fwdHint}]` : `[转发消息 id=${fid}]`) : (fwdHint ? `[合并转发：${fwdHint}]` : '[合并转发]'));
+    } else if (
+      type === 'card' ||
+      type === 'json' ||
+      type === 'ark' ||
+      type === 'xml' ||
+      type === 'redPacket' ||
+      type === 'calendar' ||
+      type === 'markdown' ||
+      type === 'button' ||
+      type === 'location'
+    ) {
       mediaKinds.push('card');
-      parts.push(formatQQCardText(data.data ?? data.content ?? data));
+      const parsed = parseQQSegmentCard(seg);
+      parts.push(parsed ? formatQQCardText(parsed) : formatQQCardText(data.data ?? data.content ?? data));
+    } else if (type === 'liveGift') {
+      const giftLabel = String(data.text || data.name || '').trim();
+      parts.push(giftLabel ? `[礼物:${giftLabel}]` : '[礼物]');
+    } else if (type === 'call') {
+      const callLabel = String(data.text || '').trim();
+      parts.push(callLabel ? `[通话:${callLabel}]` : '[通话]');
     } else if (type === 'file') {
       const name = String(data.name ?? '').trim();
       parts.push(name ? `[文件:${name}]` : '[文件]');

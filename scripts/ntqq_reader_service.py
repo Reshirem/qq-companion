@@ -72,11 +72,18 @@ def format_row(db, table, peer, row, account, self_uid, resolve_reply=True, repl
         elif kind == "marketFace":
             kind, data = "mface", {"emoji_id": item.get("emojiId"), "emoji_package_id": item.get("packageId"),
                                    "summary": item.get("label", "")}
+        elif kind == "file":
+            data = {
+                **({"name": item["name"]} if item.get("name") else {}),
+                **({"size": item["sizeBytes"]} if item.get("sizeBytes") else {}),
+            }
         elif kind == "card":
-            data = {"data": item["data"]} if item.get("data") else {}
+            data = {"data": item["data"]} if item.get("data") else {"incomplete": True}
         elif kind == "forward":
             # Resolve through this source's original QQ message, not a guessed resource ID.
             data = {"id": "native:" + str(mid)}
+        elif kind in ("xml", "redPacket", "liveGift", "markdown", "structLongMsg", "button", "calendar", "location", "unknown"):
+            data = {"incomplete": True}
         else:
             data = {}
         segments.append({"type": kind, "data": data})
@@ -160,6 +167,56 @@ def read(db, action, params, account, self_uid):
                     break
             if len(cards) >= limit:
                 break
+        return cards
+    if action == "scan_cards":
+        days = max(1, min(90, int(params.get("days", 30))))
+        limit = max(1, min(1000, int(params.get("limit", 400))))
+        since = int(params["since"]) if params.get("since") is not None else int(time.time()) - days * 86400
+        allow_all = bool(params.get("allowAll", False))
+        allow_groups = {str(x) for x in (params.get("allowedGroups") or []) if str(x)}
+        allow_private = {str(x) for x in (params.get("allowedPrivate") or []) if str(x)}
+        deny_groups = {str(x) for x in (params.get("denyGroups") or []) if str(x)}
+        deny_private = {str(x) for x in (params.get("denyPrivate") or []) if str(x)}
+
+        def allowed_peer(chat_kind, peer_id):
+            deny = deny_groups if chat_kind == "group" else deny_private
+            if peer_id in deny:
+                return False
+            allow = allow_groups if chat_kind == "group" else allow_private
+            if allow:
+                return peer_id in allow
+            return allow_all
+
+        scan_per_table = min(max(limit * 12, 2000), 12000)
+        cards = []
+        for chat_kind in ("group", "private"):
+            if len(cards) >= limit:
+                break
+            table = TABLES[chat_kind]
+            peer_expr = peer_column(table)
+            rows = db.execute(
+                f"SELECT [40001],[40050],[40800],{peer_expr} FROM {table} "
+                f"WHERE [40050]>=? AND {peer_expr}>0 AND [40800] IS NOT NULL "
+                "ORDER BY [40050] DESC, [40001] DESC LIMIT ?",
+                (since, scan_per_table),
+            ).fetchall()
+            for mid, stamp, blob, peer in rows:
+                peer_str = str(peer)
+                if not allowed_peer(chat_kind, peer_str):
+                    continue
+                for part in decode_segments(blob):
+                    raw = part.get("data") or ""
+                    if part.get("type") == "card" and raw:
+                        cards.append({
+                            "key": f"{chat_kind}:{peer_str}",
+                            "messageId": str(mid),
+                            "time": stamp,
+                            "data": raw,
+                        })
+                        if len(cards) >= limit:
+                            break
+                if len(cards) >= limit:
+                    break
         return cards
     if action == "range":
         table = TABLES[params["kind"]]
