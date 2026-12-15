@@ -546,6 +546,12 @@ test('resolveProviderUrls derives /models URLs and fetchProviderModels normalize
           { id: 'jev-1.14', name: 'Jev 1.14', type: 'decision' },
           { id: 'qwen4-max', name: 'Qwen4 Max', type: 'chat', limit: { context: 262144 } },
           { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', type: 'chat' },
+          {
+            id: 'muse-ember-1.1-free',
+            name: 'Muse Ember 1.1 Free',
+            type: 'chat',
+            capabilities: { reasoning: { supported: true, effort: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'bogus'] } },
+          },
           { id: 'qwen4-max', name: 'Duplicate', type: 'chat' },
         ],
       })) as typeof fetch,
@@ -553,9 +559,11 @@ test('resolveProviderUrls derives /models URLs and fetchProviderModels normalize
   assert.equal(okRes.ok, true);
   assert.deepEqual(
     okRes.models.map((m) => m.id),
-    ['deepseek-v4.1-flash', 'qwen4-max', 'jev-1.14', 'text-embedding-3-small'],
+    ['deepseek-v4.1-flash', 'muse-ember-1.1-free', 'qwen4-max', 'jev-1.14', 'text-embedding-3-small'],
   );
-  assert.equal(okRes.models[1].contextWindow, 262144);
+  assert.equal(okRes.models[2].contextWindow, 262144);
+  // Upstream tiers beyond Grok's native menu survive (bogus values dropped).
+  assert.deepEqual(okRes.models[1].efforts, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
   const errRes = await fetchProviderModels({
     provider: { ...baseProvider, preset: 'opencode-go' },

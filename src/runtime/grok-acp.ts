@@ -181,8 +181,9 @@ function parseModelsFromList(rawModels: unknown): AvailableModelOption[] {
     const meta = (m._meta && typeof m._meta === 'object' ? m._meta : {}) as Record<string, unknown>;
     const rawEfforts = Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts : [];
     const efforts = rawEfforts
-      .map((e) => String((e as Record<string, unknown>)?.value ?? (e as Record<string, unknown>)?.id ?? ''))
-      .filter((v): v is ReasoningEffort => v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh');
+      .map((e) => String((e as Record<string, unknown>)?.value ?? (e as Record<string, unknown>)?.id ?? '').trim().toLowerCase())
+      .filter((v): v is ReasoningEffort =>
+        v === 'none' || v === 'minimal' || v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max');
     list.push({ id, name, efforts: efforts.length ? efforts : ['low', 'medium', 'high'] });
   }
   return list;
@@ -388,10 +389,13 @@ export function syncSessionSummaryModel(cwd: string, sessionId: string, model: s
 const MANAGED_MODEL_BEGIN = '# >>> qq-companion managed-provider-model (auto-synced on switch; do not edit manually) >>>';
 const MANAGED_MODEL_END = '# <<< qq-companion managed-provider-model <<<';
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  none: 'None',
+  minimal: 'Minimal',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'Extra High',
+  max: 'Max',
 };
 
 export interface ManagedGrokModelInput {
@@ -425,6 +429,29 @@ function stripManagedGrokModelBlock(raw: string): string {
   if (!after) return `${before}\n`;
   if (!before) return `${after}\n`;
   return `${before}\n\n${after}`;
+}
+
+/**
+ * Extract the `reasoning_efforts` menu previously declared in the managed block.
+ * Boot-time sync passes no provider meta (meta === undefined); preserving the last
+ * declared menu keeps non-Grok tiers (e.g. Ember `max`/`minimal` on OpenCode Go,
+ * which Grok CLI only accepts when its session menu advertises them) across restarts.
+ * Callers that did resolve meta (including a null miss) replace the menu explicitly.
+ */
+function extractManagedEfforts(raw: string): ReasoningEffort[] {
+  const begin = raw.indexOf(MANAGED_MODEL_BEGIN);
+  if (begin < 0) return [];
+  const endIdx = raw.indexOf(MANAGED_MODEL_END, begin);
+  const block = raw.slice(begin, endIdx >= 0 ? endIdx : raw.length);
+  const m = /reasoning_efforts\s*=\s*\[([\s\S]*?)\]/.exec(block);
+  if (!m) return [];
+  const valid = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  const out: ReasoningEffort[] = [];
+  for (const hit of m[1].matchAll(/id\s*=\s*"([^"]+)"/g)) {
+    const clean = hit[1].trim().toLowerCase() as ReasoningEffort;
+    if (valid.has(clean) && !out.includes(clean)) out.push(clean);
+  }
+  return out;
 }
 
 function formatManagedGrokModelBlock(input: ManagedGrokModelInput): { profileKey: string; block: string } {
@@ -503,7 +530,14 @@ export function syncManagedGrokModelConfig(
   let profileKey = '';
   let nextLf = stripped;
   if (input) {
-    const rendered = formatManagedGrokModelBlock(input);
+    let effectiveInput = input;
+    if (input.meta === undefined) {
+      const preservedEfforts = extractManagedEfforts(previousRaw);
+      if (preservedEfforts.length) {
+        effectiveInput = { ...input, meta: { efforts: preservedEfforts } };
+      }
+    }
+    const rendered = formatManagedGrokModelBlock(effectiveInput);
     profileKey = rendered.profileKey;
     const base = stripped.replace(/\n+$/, '');
     nextLf = base ? `${base}\n\n${rendered.block}\n` : `${rendered.block}\n`;

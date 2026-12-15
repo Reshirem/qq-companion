@@ -399,7 +399,7 @@ export async function callRoutineChatCompletion(opts: {
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const combinedSignal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
   let effectiveMaxTokens = opts.maxTokens ?? DEFAULT_ROUTINE_MAX_TOKENS;
-  let sentEffort = SUPPORTED_GROK_EFFORTS.has(opts.reasoningEffort as ReasoningEffort)
+  let sentEffort = SUPPORTED_REASONING_EFFORTS.has(opts.reasoningEffort as ReasoningEffort)
     ? (opts.reasoningEffort as ReasoningEffort)
     : '';
 
@@ -507,7 +507,7 @@ export interface ProviderModelItem {
   efforts: ReasoningEffort[];
 }
 
-const SUPPORTED_GROK_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
+const SUPPORTED_REASONING_EFFORTS = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 export interface ProviderModelsResult {
   ok: boolean;
@@ -580,7 +580,7 @@ export async function fetchProviderModels(opts: {
       const efforts: ReasoningEffort[] = [];
       for (const ef of rawEfforts) {
         const cleanEf = String(ef ?? '').trim().toLowerCase() as ReasoningEffort;
-        if (SUPPORTED_GROK_EFFORTS.has(cleanEf) && !efforts.includes(cleanEf)) efforts.push(cleanEf);
+        if (SUPPORTED_REASONING_EFFORTS.has(cleanEf) && !efforts.includes(cleanEf)) efforts.push(cleanEf);
       }
       models.push({
         id,

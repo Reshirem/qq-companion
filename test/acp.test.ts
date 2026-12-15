@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildManagedGrokModelKey, resolveActiveGrokModelId, type LlmProviderConfig } from '../src/config.ts';
+import { buildManagedGrokModelKey, normalizeEffort, resolveActiveGrokModelId, type LlmProviderConfig } from '../src/config.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import {
   buildCarryoverPrompt,
@@ -219,6 +219,12 @@ test('buildGrokChildEnv disables subscription-bound tools, injects models.defaul
   assert.equal(env.GROK_SUBAGENTS, undefined);
   const args = buildGrokAgentArgs({ pluginDir: 'C:\\tmp\\plugin', model: 'grok-4.7-relay', reasoningEffort: 'medium' });
   assert.ok(args.includes('--disable-web-search'));
+  // Wider upstream tiers (OpenCode Go menus) pass through to the Grok CLI startup arg.
+  assert.equal(normalizeEffort('max'), 'max');
+  assert.equal(normalizeEffort('minimal'), 'minimal');
+  assert.equal(normalizeEffort('bogus', 'high'), 'high');
+  const maxArgs = buildGrokAgentArgs({ pluginDir: 'C:\\tmp\\plugin', model: 'opencode-go--muse-ember-1.1-free', reasoningEffort: 'max' });
+  assert.equal(maxArgs[maxArgs.indexOf('--reasoning-effort') + 1], 'max');
   const disIdx = args.indexOf('--disallowed-tools');
   assert.ok(disIdx >= 0 && args[disIdx + 1] === DISALLOWED_BUILTIN_TOOLS);
   for (const name of ['scheduler_create', 'scheduler_list', 'scheduler_delete']) {
@@ -308,7 +314,7 @@ test('syncManagedGrokModelConfig upserts, replaces, removes, and restores fenced
       {
         provider: goProvider,
         modelId: 'deepseek-v4.1-flash',
-        meta: { name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000, vision: true, efforts: ['low', 'high'] },
+        meta: { name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000, vision: true, efforts: ['minimal', 'low', 'high', 'max'] },
       },
       tmpHome,
     );
@@ -322,6 +328,8 @@ test('syncManagedGrokModelConfig upserts, replaces, removes, and restores fenced
     assert.ok(after1.includes('api_backend = "chat_completions"'));
     assert.ok(after1.includes('"x-opencode-session" = "qq-companion-main"'));
     assert.ok(after1.includes('{ id = "high", value = "high", label = "High" }'));
+    assert.ok(after1.includes('{ id = "minimal", value = "minimal", label = "Minimal" }'));
+    assert.ok(after1.includes('{ id = "max", value = "max", label = "Max" }'));
 
     // Replace in-place with custom provider (no duplicate managed blocks, no x-opencode-session header)
     const s2 = syncManagedGrokModelConfig(
@@ -339,6 +347,20 @@ test('syncManagedGrokModelConfig upserts, replaces, removes, and restores fenced
     // Restore rolls back s2 -> after1 byte-for-byte
     restoreManagedGrokConfig(s2);
     assert.equal(fs.readFileSync(cfgPath, 'utf8'), after1);
+
+    // Boot-style sync (no meta resolved) preserves the previously declared effort menu,
+    // while an explicit meta replaces it.
+    syncManagedGrokModelConfig({ provider: goProvider, modelId: 'deepseek-v4.1-flash' }, tmpHome);
+    const preserved = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(preserved.includes('{ id = "max", value = "max", label = "Max" }'));
+    assert.ok(preserved.includes('{ id = "minimal", value = "minimal", label = "Minimal" }'));
+    syncManagedGrokModelConfig(
+      { provider: goProvider, modelId: 'deepseek-v4.1-flash', meta: { efforts: ['low'] } },
+      tmpHome,
+    );
+    const replaced = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(replaced.includes('{ id = "low", value = "low", label = "Low" }'));
+    assert.ok(!replaced.includes('id = "max"'));
 
     // Passing null removes managed block and restores original user content cleanly
     const s3 = syncManagedGrokModelConfig(null, tmpHome);

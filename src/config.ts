@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+/**
+ * Upstream reasoning-effort vocabulary (OpenAI-compatible providers / OpenCode Go
+ * `capabilities.reasoning.effort`, also Grok CLI canonical levels). A given model's
+ * menu is a subset — e.g. native Grok models only advertise low..xhigh, while
+ * Muse Ember on OpenCode Go advertises minimal..max.
+ */
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type LlmProviderPreset = 'opencode-go' | 'opencode-console' | 'custom';
 
 export interface GrokConfig {
@@ -216,7 +222,7 @@ export const CORE_PROMPT_MAX_BYTES = 5 * 1024;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 export const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const EXT_ROLE_RE = /\.ext\.md$/i;
-const VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
+const VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
 const VALID_AGY_MODES = new Set<AgyPermissionMode>(['auto', 'accept-edits', 'plan', 'bypass']);
 

@@ -170,7 +170,7 @@ export function ChatPanel({
   const currentSelectValue = isViewingActiveProvider
     ? (selectedProvider ? (activeConfigModel || '') : (runtime?.model || 'grok-4.7'))
     : '';
-  const activeEffortList = (() => {
+  const activeEffortListRaw = (() => {
     if (activeProviderId) {
       const activeList = providerModelsMap[activeProviderId]?.models || [];
       const found = activeList.find((m) => m.id === activeConfigModel);
@@ -181,6 +181,10 @@ export function ChatPanel({
     }
     return ['low', 'medium', 'high', 'xhigh'];
   })();
+  // Keep the actually-applied tier selectable while its provider menu is still loading.
+  const activeEffortList = runtime?.reasoningEffort && !activeEffortListRaw.includes(runtime.reasoningEffort)
+    ? [...activeEffortListRaw, runtime.reasoningEffort]
+    : activeEffortListRaw;
   const currentEffortValue = activeEffortList.includes(runtime?.reasoningEffort)
     ? runtime.reasoningEffort
     : activeEffortList[0];

@@ -357,6 +357,14 @@ export function createWebServer(deps: WebServerDeps): http.Server {
             profileKey = snapshot.profileKey;
           } else {
             snapshot = syncManagedGrokModelConfig(null);
+            // Native Grok models only advertise their own tier menu (low..xhigh);
+            // clamp wider upstream tiers (e.g. max) back to a supported/native effort.
+            const nativeMeta = deps.runtime.getStatus().availableModels.find((m) => m.id === model);
+            if (nativeMeta?.efforts?.length && !nativeMeta.efforts.includes(effort)) {
+              effort = nativeMeta.efforts.includes(cfg.grok.reasoningEffort)
+                ? cfg.grok.reasoningEffort
+                : nativeMeta.efforts[0];
+            }
           }
         } catch (err) {
           sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
