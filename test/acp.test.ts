@@ -348,12 +348,29 @@ test('syncManagedGrokModelConfig upserts, replaces, removes, and restores fenced
     restoreManagedGrokConfig(s2);
     assert.equal(fs.readFileSync(cfgPath, 'utf8'), after1);
 
-    // Boot-style sync (no meta resolved) preserves the previously declared effort menu,
-    // while an explicit meta replaces it.
+    // Boot-style sync (undefined) and transient /models miss (null) preserve the previously
+    // declared effort menu for the same profileKey, do not bleed across different models,
+    // and are replaced when an explicit meta object is passed.
     syncManagedGrokModelConfig({ provider: goProvider, modelId: 'deepseek-v4.1-flash' }, tmpHome);
     const preserved = fs.readFileSync(cfgPath, 'utf8');
     assert.ok(preserved.includes('{ id = "max", value = "max", label = "Max" }'));
     assert.ok(preserved.includes('{ id = "minimal", value = "minimal", label = "Minimal" }'));
+
+    syncManagedGrokModelConfig({ provider: goProvider, modelId: 'deepseek-v4.1-flash', meta: null }, tmpHome);
+    const preservedOnNull = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(preservedOnNull.includes('{ id = "max", value = "max", label = "Max" }'));
+    assert.ok(preservedOnNull.includes('{ id = "minimal", value = "minimal", label = "Minimal" }'));
+
+    syncManagedGrokModelConfig({ provider: goProvider, modelId: 'other-model' }, tmpHome);
+    const otherModelCfg = fs.readFileSync(cfgPath, 'utf8');
+    assert.ok(otherModelCfg.includes('[model."opencode-go--other-model"]'));
+    assert.ok(!otherModelCfg.includes('reasoning_efforts'));
+
+    // Restore s1 then verify explicit meta replaces the preserved menu
+    syncManagedGrokModelConfig(
+      { provider: goProvider, modelId: 'deepseek-v4.1-flash', meta: { efforts: ['minimal', 'max'] } },
+      tmpHome,
+    );
     syncManagedGrokModelConfig(
       { provider: goProvider, modelId: 'deepseek-v4.1-flash', meta: { efforts: ['low'] } },
       tmpHome,

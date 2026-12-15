@@ -53,6 +53,9 @@ const PROMPT_STATUS_LABELS = {
   note: ['只读观察', ''],
 };
 
+const ALL_UPSTREAM_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const DEFAULT_ACP_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+
 function defaultRoutinesDraft(raw) {
   const mem = raw?.memory_consolidate || {};
   const opt = raw?.prompt_optimize || {};
@@ -134,6 +137,21 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
   const availableModels = Array.isArray(statusData?.runtime?.availableModels)
     ? statusData.runtime.availableModels
     : [];
+  const activeRuntimeModel = statusData?.runtime?.model || '';
+
+  function resolveEffortOptions({ providerId = '', model = '', current = '' }) {
+    let list;
+    if (providerId) {
+      const models = providerModelsMap[providerId]?.models || [];
+      const found = models.find((m) => m.id === model);
+      list = found?.efforts?.length ? found.efforts : ALL_UPSTREAM_EFFORTS;
+    } else {
+      const targetModel = model || cfgDraft?.model || activeRuntimeModel;
+      const found = availableModels.find((m) => m.id === targetModel);
+      list = found?.efforts?.length ? found.efforts : DEFAULT_ACP_EFFORTS;
+    }
+    return current && !list.includes(current) ? [...list, current] : list;
+  }
 
   async function loadSessions(triggerKey = sessionFilter) {
     try {
@@ -704,10 +722,11 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                           onChange=${(e) => updateRoutineDraft(meta.id, { reasoningEffort: e.target.value })}
                         >
                           <option value="">${isAcp ? '继承默认' : '默认（不传）'}</option>
-                          <option value="low">low</option>
-                          <option value="medium">medium</option>
-                          <option value="high">high</option>
-                          <option value="xhigh">xhigh</option>
+                          ${resolveEffortOptions({
+                            providerId: draft.providerId,
+                            model: draft.model,
+                            current: draft.reasoningEffort,
+                          }).map((ef) => html`<option value=${ef}>${ef}</option>`)}
                         </select>
                       </label>
                     </div>
@@ -1008,10 +1027,10 @@ export function LifePanel({ statusData, liveSoloTurn, devLogEvent, onRefresh, on
                 <span>思考档（留空跟主会话）</span>
                 <select value=${cfgDraft.reasoningEffort} onChange=${(e) => setCfgDraft({ ...cfgDraft, reasoningEffort: e.target.value })}>
                   <option value="">继承主会话</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
+                  ${resolveEffortOptions({
+                    model: cfgDraft.model,
+                    current: cfgDraft.reasoningEffort,
+                  }).map((ef) => html`<option value=${ef}>${ef}</option>`)}
                 </select>
               </label>
               <label class="field">

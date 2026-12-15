@@ -432,17 +432,23 @@ function stripManagedGrokModelBlock(raw: string): string {
 }
 
 /**
- * Extract the `reasoning_efforts` menu previously declared in the managed block.
- * Boot-time sync passes no provider meta (meta === undefined); preserving the last
- * declared menu keeps non-Grok tiers (e.g. Ember `max`/`minimal` on OpenCode Go,
- * which Grok CLI only accepts when its session menu advertises them) across restarts.
- * Callers that did resolve meta (including a null miss) replace the menu explicitly.
+ * Extract the `reasoning_efforts` menu previously declared in the managed block for the
+ * same profileKey. Both boot-time sync (`meta === undefined`) and transient `/models`
+ * misses (`meta === null`) preserve the last declared menu for the same model so non-Grok
+ * tiers (e.g. Ember `max`/`minimal` on OpenCode Go, which Grok CLI only accepts when its
+ * session menu advertises them) survive restarts and temporary `/models` failures.
+ * Switching to a different profileKey starts fresh; an explicit `meta` object replaces it.
  */
-function extractManagedEfforts(raw: string): ReasoningEffort[] {
+function extractManagedEfforts(raw: string, expectedProfileKey?: string): ReasoningEffort[] {
   const begin = raw.indexOf(MANAGED_MODEL_BEGIN);
   if (begin < 0) return [];
   const endIdx = raw.indexOf(MANAGED_MODEL_END, begin);
   const block = raw.slice(begin, endIdx >= 0 ? endIdx : raw.length);
+  if (expectedProfileKey) {
+    const header = `[model.${tomlBasicString(expectedProfileKey)}]`;
+    const lines = block.replace(/\r\n/g, '\n').split('\n');
+    if (!lines.some((line) => line.trim() === header)) return [];
+  }
   const m = /reasoning_efforts\s*=\s*\[([\s\S]*?)\]/.exec(block);
   if (!m) return [];
   const valid = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -531,8 +537,9 @@ export function syncManagedGrokModelConfig(
   let nextLf = stripped;
   if (input) {
     let effectiveInput = input;
-    if (input.meta === undefined) {
-      const preservedEfforts = extractManagedEfforts(previousRaw);
+    if (input.meta == null && input.provider.id.trim() && String(input.modelId ?? '').trim()) {
+      const targetKey = buildManagedGrokModelKey(input.provider.id, input.modelId);
+      const preservedEfforts = extractManagedEfforts(previousRaw, targetKey);
       if (preservedEfforts.length) {
         effectiveInput = { ...input, meta: { efforts: preservedEfforts } };
       }
