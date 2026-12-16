@@ -261,6 +261,25 @@ export function classifyWakeBatchTrust(batch: readonly QueuedWake[], ownerQQ: st
   return allPureOwnerDm ? 'trusted' : 'external';
 }
 
+/**
+ * Pure trust classification for proactive wakes (`delegate`, `self-intent`, `self-thought`):
+ * ONLY WebUI console or pure `private:<ownerQQ>` targets retain `trusted` authority.
+ * Any external group chat or non-owner DM target drops to `external`, because proactive
+ * prompts direct the foreground brain to inspect external chat history before replying.
+ */
+export function classifyProactiveTargetTrust(
+  targetKey: string | undefined,
+  ownerQQ: string,
+  options: { emptyIsWebui?: boolean } = {},
+): TrustTier {
+  const clean = String(targetKey ?? '').trim().toLowerCase();
+  if (!clean) return options.emptyIsWebui ? 'trusted' : 'external';
+  if (clean === 'webui') return 'trusted';
+  const owner = String(ownerQQ ?? '').trim().toLowerCase();
+  if (owner && clean === `private:${owner}`) return 'trusted';
+  return 'external';
+}
+
 export function formatSelfThoughtPrompt(
   thought: SelfThoughtRow,
   resolvedKey: string,
@@ -1054,11 +1073,14 @@ export class AttentionScheduler extends EventEmitter {
     if (delIdx >= 0) {
       const [task] = this.pendingDelegateReports.splice(delIdx, 1);
       const meta = this.buildPromptMeta(now);
+      const ownerQQ = this.getConfig().qq.ownerQQ.trim();
+      const targetKey = String(task.notifyTargetKey ?? '').trim();
       const ok = await this.runProactiveTurn({
         trigger: 'delegate',
         prompt: formatDelegateDonePrompt(task, meta.opts),
         stateTs: meta.stateTs,
-        trustTier: 'trusted',
+        trustTier: classifyProactiveTargetTrust(targetKey, ownerQQ, { emptyIsWebui: true }),
+        sourceScope: targetKey || 'webui',
       });
       if (!ok) {
         this.pendingDelegateReports.unshift(task);
@@ -1076,11 +1098,14 @@ export class AttentionScheduler extends EventEmitter {
     const intent = this.lifeStore.claimNextDueIntent({ soloOnly: false, nowMs: now });
     if (intent) {
       const meta = this.buildPromptMeta(now);
+      const targetKey = String(intent.targetKey ?? '').trim();
+      const targetTrust = classifyProactiveTargetTrust(targetKey, cfg.qq.ownerQQ, { emptyIsWebui: true });
       return await this.runProactiveTurn({
         trigger: 'self-intent',
         prompt: formatSelfIntentPrompt(intent, meta.opts),
         stateTs: meta.stateTs,
-        trustTier: intent.allowAgy ? 'trusted' : 'external',
+        trustTier: intent.allowAgy && targetTrust === 'trusted' ? 'trusted' : 'external',
+        sourceScope: targetKey || 'webui',
       });
     }
 
@@ -1113,10 +1138,14 @@ export class AttentionScheduler extends EventEmitter {
   private async runThoughtHandoff(thought: SelfThoughtRow, resolvedKey: string, now: number): Promise<boolean> {
     const beforeReplyAt = resolvedKey ? this.channel.getLastAiReplyAt(resolvedKey) : 0;
     const meta = this.buildPromptMeta(now);
+    const ownerQQ = this.getConfig().qq.ownerQQ.trim();
+    const cleanTarget = String(resolvedKey ?? '').trim();
     const ok = await this.runProactiveTurn({
       trigger: 'self-thought',
       prompt: formatSelfThoughtPrompt(thought, resolvedKey, meta.opts),
       stateTs: meta.stateTs,
+      trustTier: classifyProactiveTargetTrust(cleanTarget, ownerQQ, { emptyIsWebui: false }),
+      sourceScope: cleanTarget || 'proactive',
     });
     if (ok && resolvedKey && this.lifeStore && this.channel.getLastAiReplyAt(resolvedKey) > beforeReplyAt) {
       this.lifeStore.resolveThought(thought.id, 'sent');
@@ -1131,11 +1160,12 @@ export class AttentionScheduler extends EventEmitter {
     prompt: string;
     stateTs?: number;
     trustTier?: TrustTier;
+    sourceScope?: string;
   }): Promise<boolean> {
     this.flushing = true;
-    const trustTier: TrustTier = params.trustTier ?? 'trusted';
+    const trustTier: TrustTier = params.trustTier ?? 'external';
     this.activeTurnTrustTier = trustTier;
-    this.activeTurnSourceScope = 'proactive';
+    this.activeTurnSourceScope = params.sourceScope || 'proactive';
     this.emit('status', this.getStatus());
     this.onLifeChange?.();
 

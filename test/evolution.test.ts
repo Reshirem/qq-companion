@@ -17,6 +17,7 @@ import { EvolutionStore } from '../src/evolution/store.ts';
 import { getGitHead, removeEvolutionWorktree, runGit } from '../src/evolution/worktree.ts';
 import { ExtensionRegistry } from '../src/extensions/registry.ts';
 import { LifeStore } from '../src/life/store.ts';
+import { MemoryStore } from '../src/memory/store.ts';
 import { computeRoleHash, normalizeLineEndings, type BrainRuntime, type BrainTurnResult } from '../src/runtime/brain.ts';
 import { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
@@ -1128,5 +1129,231 @@ test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEv
   } finally {
     if (prevSupervised === undefined) delete process.env.QQ_COMPANION_SUPERVISED;
     else process.env.QQ_COMPANION_SUPERVISED = prevSupervised;
+  }
+});
+
+test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/canceled state to lifeStore and guards stop()+close() races', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-mem-state-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let now = Date.parse('2026-12-17T04:00:00+08:00');
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.memory.enabled = true;
+  cfg.llmProviders.providers = [
+    {
+      id: 'opencode-go',
+      name: 'OpenCode Go',
+      preset: 'opencode-go',
+      baseUrl: '',
+      systemOneUrl: '',
+      apiKey: 'sk-test-opencode-key',
+      apiKeyEnv: '',
+    },
+  ];
+  cfg.autonomy.routines.memory_consolidate = {
+    enabled: true,
+    time: '04:00',
+    providerId: 'opencode-go',
+    model: 'muse-ember-1.1-free',
+    reasoningEffort: 'xhigh',
+    useGroupWhitelist: false,
+    groups: [],
+  };
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const memoryStore = new MemoryStore({ rootDir: tmpDir, dbPath, getConfig: () => cfg });
+
+  // Seed one webui turn so self-consolidation always invokes the configured model
+  evalStore.recordTurn({
+    turnId: 'webui-seed-1',
+    sessionId: 's1',
+    trigger: 'webui',
+    model: 'grok-4.6',
+    reasoningEffort: 'xhigh',
+    roleName: '小测',
+    promptPreview: '记得提醒我明天看公告',
+    assistantText: '好的记住啦',
+    thinkingText: '',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    errorText: '',
+    durationMs: 300,
+    usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 100 },
+  });
+  lifeStore.saveRoutineRun('memory_consolidate', {
+    lastAutoDate: '2026-12-17',
+    lastRunAt: now - 86_400_000,
+    lastStatus: 'ok',
+    lastSummary: '昨日成功',
+    lastError: '',
+    cursorId: 0,
+  });
+
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: 'test', roleName: '小测', coreBytes: 4, roleBytes: 0, coreOverBudget: false },
+    gitCommit: 'afa569b',
+    evalStore,
+  });
+
+  let fetchMode: 'http410' | 'ok' | 'hang_then_cancel' | 'hang_then_stop' = 'http410';
+  let releaseHang: () => void = () => {};
+  let runner!: EvolutionRunner;
+  runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    memoryStore,
+    evalStore,
+    now: () => now,
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      if (fetchMode === 'http410') {
+        now += 750;
+        return new Response(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'ModelDeprecated', message: 'Model muse-ember-1.1-free has been deprecated. Use muse-ember-1.1 instead.' },
+            metadata: { model: 'muse-ember-1.1-free', replacement: 'muse-ember-1.1' },
+          }),
+          { status: 410, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (fetchMode === 'ok') {
+        now += 1200;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '<<<SUMMARY>>>\n记录看公告提醒\n<<<SCOPE>>>\n# 自我笔记\n\n- 2026-12-17: 记得提醒看公告\n<<<END>>>',
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 30 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (fetchMode === 'hang_then_cancel') {
+        now += 400;
+        await new Promise<void>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('canceled')), { once: true });
+        });
+      }
+      await new Promise<void>((resolve) => {
+        releaseHang = resolve;
+      });
+      return new Response('aborted', { status: 500 });
+    }) as typeof fetch,
+  });
+
+  try {
+    // 1. HTTP 410 failure must truthfully persist lastStatus='error' + lastError + lastRunAt (preserving lastAutoDate)
+    const errRes = await runner.runMemoryConsolidateNow('auto');
+    assert.equal(errRes.started, true);
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.status, 'error');
+    const errState = lifeStore.getRoutineState('memory_consolidate');
+    assert.equal(errState.lastAutoDate, '2026-12-17');
+    assert.equal(errState.lastStatus, 'error');
+    assert.equal(errState.lastRunAt, now);
+    assert.equal(errState.lastDurationMs, 750);
+    assert.ok(errState.lastError.includes('HTTP 410'));
+    assert.ok(errState.lastError.includes('ModelDeprecated'));
+
+    // 2. Switching to muse-ember-1.1 and running again persists lastStatus='ok', summary, clears lastError, and advances cursorId
+    cfg.autonomy.routines.memory_consolidate.model = 'muse-ember-1.1';
+    fetchMode = 'ok';
+    const okRes = await runner.runMemoryConsolidateNow('manual');
+    assert.equal(okRes.started, true);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 'ok');
+    const okState = lifeStore.getRoutineState('memory_consolidate');
+    assert.equal(okState.lastAutoDate, '2026-12-17');
+    assert.equal(okState.lastStatus, 'ok');
+    assert.equal(okState.lastRunAt, now);
+    assert.equal(okState.lastDurationMs, 1200);
+    assert.equal(okState.lastError, '');
+    assert.ok(okState.lastSummary.includes('记录看公告提醒'));
+    assert.ok(okState.cursorId > 0);
+
+    // 3. Re-running with no new records persists lastStatus='skipped'
+    const skipRes = await runner.runMemoryConsolidateNow('manual');
+    assert.equal(skipRes.ok, true);
+    assert.equal(skipRes.status, 'skipped');
+    assert.equal(lifeStore.getRoutineState('memory_consolidate').lastStatus, 'skipped');
+
+    // 4. Manual cancel mid-flight persists lastStatus='canceled'
+    evalStore.recordTurn({
+      turnId: 'webui-seed-cancel',
+      sessionId: 's1',
+      trigger: 'webui',
+      model: 'grok-4.6',
+      reasoningEffort: 'xhigh',
+      roleName: '小测',
+      promptPreview: '取消测试记录',
+      assistantText: '收到',
+      thinkingText: '',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      errorText: '',
+      durationMs: 100,
+      usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 50 },
+    });
+    fetchMode = 'hang_then_cancel';
+    const cancelPending = runner.runMemoryConsolidateNow('manual');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(await runner.cancel(), true);
+    const canceledRes = await cancelPending;
+    assert.equal(canceledRes.started, true);
+    assert.equal(canceledRes.ok, false);
+    assert.equal(canceledRes.status, 'canceled');
+    const canceledState = lifeStore.getRoutineState('memory_consolidate');
+    assert.equal(canceledState.lastStatus, 'canceled');
+    assert.equal(canceledState.lastDurationMs, 400);
+    assert.ok(canceledState.lastError.includes('中止'));
+
+    // 5. Stop() + SQLite close mid-flight must NOT throw in finally
+    evalStore.recordTurn({
+      turnId: 'webui-seed-2',
+      sessionId: 's1',
+      trigger: 'webui',
+      model: 'grok-4.6',
+      reasoningEffort: 'xhigh',
+      roleName: '小测',
+      promptPreview: '第二条测试记录',
+      assistantText: '收到',
+      thinkingText: '',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      errorText: '',
+      durationMs: 100,
+      usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 50 },
+    });
+    fetchMode = 'hang_then_stop';
+    const pendingRun = runner.runMemoryConsolidateNow('manual');
+    await new Promise((r) => setTimeout(r, 15));
+    runner.stop();
+    lifeStore.close();
+    releaseHang();
+    const afterStop = await pendingRun;
+    assert.equal(afterStop.started, true);
+  } finally {
+    try { runner.stop(); } catch {}
+    try { brainManager.stop(); } catch {}
+    try { memoryStore.close(); } catch {}
+    try { evalStore.close(); } catch {}
+    try { lifeStore.close(); } catch {}
+    try { evoStore.close(); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

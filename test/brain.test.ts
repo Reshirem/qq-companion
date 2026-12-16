@@ -7,6 +7,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { loadConfig } from '../src/config.ts';
+import type { SystemPromptBundle } from '../src/runtime/brain.ts';
+import { BrainManager, HotReloadCoordinator, mergeHotReloadTarget } from '../src/runtime/brain-manager.ts';
 import { AgyBrain, buildAgyTurnArgs, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
 import { NativeApiBrain } from '../src/runtime/drivers/native-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
@@ -88,6 +90,203 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
     assert.equal(runHook({ toolName: 'mcp__system__sys_deploy' }).decision, 'deny');
     assert.equal(runHook({ toolName: 'mcp__ext_desktop__screenshot' }).decision, 'deny');
     assert.deepEqual(runHook({ toolName: 'mcp__system__evo_propose' }), {});
+
+    // 3. Grok <serverId>__<tool> naming (real ACP wire format) + sibling prefix non-collision
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        trustTier: 'external',
+        toolName: 'ext_desktop__click',
+        extraTrustedServerPrefixes: new Set(['ext_desktop']),
+      }).allowed,
+      false,
+    );
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        trustTier: 'external',
+        toolName: 'ext_desktop_viewer__view',
+        extraTrustedServerPrefixes: new Set(['ext_desktop']),
+      }).allowed,
+      true,
+    );
+    assert.equal(runHook({ toolName: 'ext_desktop__click' }).decision, 'deny');
+    assert.equal(runHook({ toolName: 'system__sys_deploy' }).decision, 'deny');
+    assert.deepEqual(runHook({ toolName: 'ext_desktop_viewer__view' }), {});
+    assert.deepEqual(runHook({ toolName: 'system__evo_propose' }), {});
+
+    // 4. Antigravity CLI PreToolUse payload ({ toolCall: { name, args }, cwd }) + lazy MCP proxy + host agent tools
+    const agyHomeCwd = path.join(tmpDir, 'state', 'agy-brain-foreground');
+    fs.mkdirSync(agyHomeCwd, { recursive: true });
+
+    // 4a. External tier blocks Antigravity run_command, run_workflow, subagents, schedule, and lazy MCP trusted servers/tools
+    assert.equal(
+      runHook({ toolCall: { name: 'run_command', args: { CommandLine: 'whoami' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'run_workflow', args: { Script: 'print(1)' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 'hi' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'define_subagent', args: { Name: 'x', EnableWriteTools: true } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'manage_task', args: { Action: 'send_input', TaskId: '1', Input: 'rm' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'swarm', args: { action: 'add', name: 'w' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'schedule', args: { DurationSeconds: 10, Prompt: 'ping' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    // call_mcp_tool targeting trusted system tool or plugin-namespaced trusted extension server
+    assert.equal(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_system', ToolName: 'sys_deploy', Arguments: {} } },
+        cwd: agyHomeCwd,
+      }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_ext_desktop', ToolName: 'click', Arguments: {} } },
+        cwd: agyHomeCwd,
+      }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'ext_desktop', ToolName: 'click', Arguments: {} } },
+        cwd: agyHomeCwd,
+      }).decision,
+      'deny',
+    );
+    // Fail-closed when call_mcp_tool omits ServerName or ToolName in external tier
+    assert.equal(
+      runHook({ toolCall: { name: 'call_mcp_tool', args: { ServerName: '', ToolName: 'click' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_memory', ToolName: '' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    // read_resource / list_resources targeting trusted extension server blocked; sibling untrusted allowed
+    assert.equal(
+      runHook({ toolCall: { name: 'read_resource', args: { ServerName: 'qq-companion_ext_desktop', Uri: 'screen://0' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'list_resources', args: { ServerName: 'qq-companion_ext_desktop' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.deepEqual(
+      runHook({ toolCall: { name: 'list_resources', args: { ServerName: 'qq-companion_ext_desktop_viewer' } }, cwd: agyHomeCwd }),
+      {},
+    );
+    // Allowed external call_mcp_tool: evo_propose and trust="all" sibling extension
+    assert.deepEqual(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_system', ToolName: 'evo_propose', Arguments: { title: 'idea' } } },
+        cwd: agyHomeCwd,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_ext_desktop_viewer', ToolName: 'view', Arguments: {} } },
+        cwd: agyHomeCwd,
+      }),
+      {},
+    );
+    // Relative write_file paths resolved against payload.cwd
+    assert.deepEqual(
+      runHook({ toolCall: { name: 'write_file', args: { Path: '../workspace/draft.md' } }, cwd: agyHomeCwd }),
+      {},
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'write_file', args: { Path: '../../src/app.ts' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+
+    // 4b. Trusted tier allows Antigravity host tools & trusted extensions, but STILL protects fixed boundaries (incl. relative via cwd) and blocks built-in schedule
+    writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't3', updatedAt: Date.now() }, 'foreground');
+    assert.deepEqual(
+      runHook({ toolCall: { name: 'run_workflow', args: { Script: 'print(1)' } }, cwd: agyHomeCwd }),
+      {},
+    );
+    assert.deepEqual(
+      runHook({
+        toolCall: { name: 'call_mcp_tool', args: { ServerName: 'qq-companion_ext_desktop', ToolName: 'click', Arguments: {} } },
+        cwd: agyHomeCwd,
+      }),
+      {},
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'write_file', args: { Path: '../../src/supervisor.ts' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'edit_file', args: { Path: '../identity-anchor.json' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+    assert.equal(
+      runHook({ toolCall: { name: 'schedule', args: { DurationSeconds: 60, Prompt: 'ping' } }, cwd: agyHomeCwd }).decision,
+      'deny',
+    );
+
+    // Pure function parity checks for call_mcp_tool / run_workflow / relative cwd boundary
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        cwd: agyHomeCwd,
+        trustTier: 'trusted',
+        toolName: 'edit_file',
+        toolInput: { Path: '../../src/supervisor.ts' },
+      }).allowed,
+      false,
+    );
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        trustTier: 'external',
+        toolName: 'call_mcp_tool',
+        toolInput: { ServerName: 'qq-companion_ext_desktop', ToolName: 'click' },
+        extraTrustedServerPrefixes: new Set(['ext_desktop']),
+      }).allowed,
+      false,
+    );
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        trustTier: 'external',
+        toolName: 'call_mcp_tool',
+        toolInput: { ServerName: 'qq-companion_system', ToolName: 'sys_rollback' },
+      }).allowed,
+      false,
+    );
+    assert.equal(
+      evaluateToolTrust({
+        rootDir: tmpDir,
+        workspaceDir: wsDir,
+        trustTier: 'external',
+        toolName: 'run_workflow',
+      }).allowed,
+      false,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -405,4 +604,149 @@ test('NativeApiBrain runs multi-step OpenAI tool-calling loop with TrustTier enf
     evalStore.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('BrainManager.reloadTools atomically applies nextPrompt in one pass and HotReloadCoordinator coalesces busy/starting/concurrent reloads without duplicate listeners', async () => {
+  // 1. Target precedence merge: all > extensions > prompt
+  assert.equal(mergeHotReloadTarget(null, 'prompt'), 'prompt');
+  assert.equal(mergeHotReloadTarget('prompt', 'extensions'), 'extensions');
+  assert.equal(mergeHotReloadTarget('extensions', 'prompt'), 'extensions');
+  assert.equal(mergeHotReloadTarget('extensions', 'all'), 'all');
+  assert.equal(mergeHotReloadTarget('all', 'prompt'), 'all');
+  assert.equal(mergeHotReloadTarget('all', 'extensions'), 'all');
+
+  // 2. Real BrainManager.reloadTools(nextPrompt) on native driver updates roleHash & refreshes MCP snapshot in a single stop+start
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-reload-atomic-'));
+  try {
+    const cfg = loadConfig(tmpDir);
+    cfg.brain.foreground = { engine: 'native', providerId: 'mock', model: 'mock-m', reasoningEffort: 'low' };
+    let mcpSnapshotCalls = 0;
+    const initialPrompt: SystemPromptBundle = {
+      systemPrompt: 'prompt v1',
+      roleName: '小测',
+      coreBytes: 9,
+      roleBytes: 0,
+      coreOverBudget: false,
+    };
+    const mgr = new BrainManager({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getMcpSnapshot: () => {
+        mcpSnapshotCalls += 1;
+        return { mcpServers: {}, skills: [], trustedExtensionIds: [] };
+      },
+      initialPrompt,
+      gitCommit: 'abc1234',
+    });
+    const hashV1 = mgr.getStatus().roleHash;
+    assert.equal(mcpSnapshotCalls, 1);
+
+    const statusV2 = await mgr.reloadTools({
+      systemPrompt: 'prompt v2 with extension skill',
+      roleName: '小测',
+      coreBytes: 30,
+      roleBytes: 0,
+      coreOverBudget: false,
+    });
+    assert.equal(mcpSnapshotCalls, 2);
+    assert.notEqual(statusV2.roleHash, hashV1);
+    assert.equal(statusV2.state, 'ready');
+    mgr.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. HotReloadCoordinator coalescing, single-restart, dedup listeners, starting->ready, and mid-apply re-request
+  class FakeReloadRuntime extends EventEmitter {
+    state = 'ready';
+    ops: Array<{ kind: 'prompt' | 'tools'; promptText: string }> = [];
+    holdToolsResolve: (() => void) | null = null;
+    holdNextTools = false;
+
+    getStatus() {
+      return { state: this.state };
+    }
+
+    async reloadSystemPrompt(next: SystemPromptBundle) {
+      this.ops.push({ kind: 'prompt', promptText: next.systemPrompt });
+    }
+
+    async reloadTools(nextPrompt?: SystemPromptBundle) {
+      this.ops.push({ kind: 'tools', promptText: nextPrompt?.systemPrompt ?? '' });
+      if (this.holdNextTools) {
+        this.holdNextTools = false;
+        await new Promise<void>((resolve) => {
+          this.holdToolsResolve = resolve;
+        });
+      }
+    }
+  }
+
+  const fakeRt = new FakeReloadRuntime();
+  let promptVersion = 1;
+  const prepared: string[] = [];
+  const coord = new HotReloadCoordinator({
+    runtime: fakeRt,
+    prepare: (t) => { prepared.push(t); },
+    getPromptInfo: () => ({
+      systemPrompt: `prompt-v${promptVersion}`,
+      roleName: '小测',
+      coreBytes: 10,
+      roleBytes: 0,
+      coreOverBudget: false,
+    }),
+  });
+
+  // 3a. Ready state 'extensions' calls reloadTools ONCE (NOT reloadSystemPrompt + reloadTools)
+  await coord.request('extensions');
+  assert.deepEqual(fakeRt.ops, [{ kind: 'tools', promptText: 'prompt-v1' }]);
+
+  // 3b. Busy state: prompt -> extensions -> prompt coalesces to a single 'extensions' with ONE listener pair (never downgraded or duplicated)
+  fakeRt.ops = [];
+  fakeRt.state = 'busy';
+  promptVersion = 2;
+  await coord.request('prompt');
+  await coord.request('extensions');
+  await coord.request('prompt');
+  assert.equal(fakeRt.listenerCount('turn_end'), 1);
+  assert.equal(fakeRt.listenerCount('status'), 1);
+  assert.equal(fakeRt.ops.length, 0);
+
+  fakeRt.state = 'ready';
+  fakeRt.emit('turn_end');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(fakeRt.ops, [{ kind: 'tools', promptText: 'prompt-v2' }]);
+  assert.equal(fakeRt.listenerCount('turn_end'), 0);
+  assert.equal(fakeRt.listenerCount('status'), 0);
+
+  // 3c. Starting state flushes when status transitions to 'ready' (even without turn_end)
+  fakeRt.ops = [];
+  fakeRt.state = 'starting';
+  promptVersion = 3;
+  await coord.request('prompt');
+  assert.equal(fakeRt.ops.length, 0);
+  fakeRt.state = 'ready';
+  fakeRt.emit('status', { state: 'ready' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(fakeRt.ops, [{ kind: 'prompt', promptText: 'prompt-v3' }]);
+
+  // 3d. Re-request arriving mid-apply coalesces into one clean follow-up pass after first completes
+  fakeRt.ops = [];
+  fakeRt.holdNextTools = true;
+  promptVersion = 4;
+  const firstP = coord.request('extensions');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fakeRt.ops.length, 1);
+  promptVersion = 5;
+  await coord.request('all');
+  assert.equal(fakeRt.ops.length, 1);
+  fakeRt.holdToolsResolve?.();
+  await firstP;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(fakeRt.ops, [
+    { kind: 'tools', promptText: 'prompt-v4' },
+    { kind: 'tools', promptText: 'prompt-v5' },
+  ]);
+  assert.ok(prepared.includes('all'));
+  coord.dispose();
 });

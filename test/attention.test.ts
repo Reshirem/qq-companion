@@ -7,7 +7,7 @@ import { loadConfig } from '../src/config.ts';
 import { LifeStore } from '../src/life/store.ts';
 import type { IncomingQQEvent } from '../src/qq/channel.ts';
 import type { EvalTrigger } from '../src/runtime/eval-store.ts';
-import { AttentionScheduler, formatMetadataWakePrompt, type RuntimeLike } from '../src/scheduler/attention.ts';
+import { AttentionScheduler, classifyProactiveTargetTrust, formatMetadataWakePrompt, type RuntimeLike } from '../src/scheduler/attention.ts';
 import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -795,13 +795,15 @@ test('AttentionScheduler tracks owner authorization per turn and routes dev-done
     assert.equal(runtime.prompts.length, 5);
     assert.equal(runtime.prompts[4].trigger, 'delegate');
     assert.ok(runtime.prompts[4].text.includes('控制台需求'));
+    assert.equal(observedTrust[4], 'trusted:trusted');
 
-    // Waking up delivers held QQ delegate completion
+    // Waking up delivers held QQ delegate completion (external group MUST drop to external!)
     sched.setSleeping(false);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(runtime.prompts.length, 6);
     assert.equal(runtime.prompts[5].trigger, 'delegate');
     assert.ok(runtime.prompts[5].text.includes('group:60001'));
+    assert.equal(observedTrust[5], 'external:external');
 
     // Idle rollover compact fires when real context.tokens reaches autoCompactTokens (with cooldown)
     cfg.brain.autoCompactTokens = 80_000;
@@ -820,6 +822,120 @@ test('AttentionScheduler tracks owner authorization per turn and routes dev-done
     fakeTokens = 95_000;
     await sched.flushProactive();
     assert.equal(compactCalls.length, 1);
+  } finally {
+    sched.stop();
+    lifeStore.close();
+  }
+});
+
+test('Proactive wakes (delegate, self-thought, self-intent) grant trusted ONLY to webui and private:<ownerQQ> and stamp accurate sourceScope', async () => {
+  // 1. Pure classifier checks
+  assert.equal(classifyProactiveTargetTrust('webui', '88888'), 'trusted');
+  assert.equal(classifyProactiveTargetTrust('', '88888', { emptyIsWebui: true }), 'trusted');
+  assert.equal(classifyProactiveTargetTrust('', '88888', { emptyIsWebui: false }), 'external');
+  assert.equal(classifyProactiveTargetTrust('private:88888', '88888'), 'trusted');
+  assert.equal(classifyProactiveTargetTrust('private:99999', '88888'), 'external');
+  assert.equal(classifyProactiveTargetTrust('group:60001', '88888'), 'external');
+  assert.equal(classifyProactiveTargetTrust('private:88888', ''), 'external');
+
+  // 2. End-to-end scheduler checks across all 3 proactive triggers
+  const cfg = loadConfig(ROOT);
+  cfg.qq.ownerQQ = '88888';
+  cfg.autonomy.proactiveAllowPrivate = true;
+  cfg.autonomy.proactiveAllowGroups = ['60001'];
+  cfg.autonomy.proactiveCooldownMin = 5;
+  cfg.autonomy.maxDailyProactivePerKey = 10;
+  cfg.autonomy.requireReplyBeforeFollowup = false;
+
+  const now = Date.parse('2026-12-17T06:00:00Z');
+  const lifeStore = new LifeStore(':memory:', { now: () => now });
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  const gate = new DecisionGate({ rootDir: ROOT, getConfig: () => cfg });
+  const observed: Array<{ trigger?: string; activeTier: string; passedTier?: string; scope: string }> = [];
+
+  const sched = new AttentionScheduler({
+    getConfig: () => cfg,
+    channel,
+    decisionGate: gate,
+    runtime,
+    lifeStore,
+    now: () => now,
+  });
+
+  runtime.sendPrompt = async (text, options) => {
+    observed.push({
+      trigger: options?.trigger,
+      activeTier: sched.getActiveTrustTier(),
+      passedTier: options?.trustTier,
+      scope: sched.getActiveSourceScope(),
+    });
+    runtime.prompts.push({ text, trigger: options?.trigger });
+    return { stopReason: 'end_turn' };
+  };
+
+  try {
+    const baseTask = {
+      prompt: 'p',
+      engine: 'agy' as const,
+      model: 'gemini-4-neon-xhigh',
+      cwd: 'C:\\proj',
+      conversationId: 'c1',
+      status: 'completed' as const,
+      summary: '已完成',
+      errorText: '',
+      startedAt: now,
+      finishedAt: now + 1000,
+    };
+
+    // Delegate completions: owner DM -> trusted; third-party DM -> external; group -> external
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 1, title: '号主私聊回报', notifyTargetKey: 'private:88888' });
+    await new Promise((r) => setTimeout(r, 15));
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 2, title: '陌生人私聊回报', notifyTargetKey: 'private:20002' });
+    await new Promise((r) => setTimeout(r, 15));
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 3, title: '群聊回报', notifyTargetKey: 'group:60001' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.deepEqual(observed.slice(0, 3), [
+      { trigger: 'delegate', activeTier: 'trusted', passedTier: 'trusted', scope: 'private:88888' },
+      { trigger: 'delegate', activeTier: 'external', passedTier: 'external', scope: 'private:20002' },
+      { trigger: 'delegate', activeTier: 'external', passedTier: 'external', scope: 'group:60001' },
+    ]);
+
+    // Self-intents: group target MUST downgrade even if allowAgy=true; owner DM with allowAgy=true -> trusted; allowAgy=false -> external; webui + allowAgy=true -> trusted
+    lifeStore.createIntent({ kind: 'reminder', title: '群日报', targetKey: 'group:60001', allowAgy: true, inMinutes: 0 });
+    lifeStore.createIntent({ kind: 'reminder', title: '号主提醒', targetKey: 'private:88888', allowAgy: true, inMinutes: 0 });
+    lifeStore.createIntent({ kind: 'reminder', title: '降权号主提醒', targetKey: 'private:88888', allowAgy: false, inMinutes: 0 });
+    lifeStore.createIntent({ kind: 'reminder', title: '控制台提醒', targetKey: 'webui', allowAgy: true, inMinutes: 0 });
+
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(await sched.flushProactive(), true);
+    assert.equal(await sched.flushProactive(), true);
+
+    assert.deepEqual(observed.slice(3, 7), [
+      { trigger: 'self-intent', activeTier: 'external', passedTier: 'external', scope: 'group:60001' },
+      { trigger: 'self-intent', activeTier: 'trusted', passedTier: 'trusted', scope: 'private:88888' },
+      { trigger: 'self-intent', activeTier: 'external', passedTier: 'external', scope: 'private:88888' },
+      { trigger: 'self-intent', activeTier: 'trusted', passedTier: 'trusted', scope: 'webui' },
+    ]);
+
+    // Self-thoughts: group handoff -> external; third-party DM -> external; owner DM -> trusted
+    const groupTh = lifeStore.pushThought({ summary: '想跟群里聊聊', targetKey: 'group:60001', ttlHours: 6 });
+    const otherDmTh = lifeStore.pushThought({ summary: '想私聊群友', targetKey: 'private:20002', ttlHours: 6 });
+    const ownerTh = lifeStore.pushThought({ summary: '跟哥哥汇报', targetKey: 'private:88888', ttlHours: 6 });
+
+    assert.equal((await sched.handoffThoughtNow(groupTh.id)).ok, true);
+    assert.equal((await sched.handoffThoughtNow(otherDmTh.id)).ok, true);
+    assert.equal((await sched.handoffThoughtNow(ownerTh.id)).ok, true);
+
+    assert.deepEqual(observed.slice(7, 10), [
+      { trigger: 'self-thought', activeTier: 'external', passedTier: 'external', scope: 'group:60001' },
+      { trigger: 'self-thought', activeTier: 'external', passedTier: 'external', scope: 'private:20002' },
+      { trigger: 'self-thought', activeTier: 'trusted', passedTier: 'trusted', scope: 'private:88888' },
+    ]);
+    assert.equal(sched.getActiveTrustTier(), 'trusted');
+    assert.equal(sched.getActiveSourceScope(), 'webui');
   } finally {
     sched.stop();
     lifeStore.close();

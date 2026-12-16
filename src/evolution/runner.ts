@@ -20,6 +20,7 @@ import {
   listWorkspaceFiles,
   type LifeRoutineStateRow,
   type LifeStore,
+  type RoutineRunStatus,
   type SelfIntentRow,
 } from '../life/store.ts';
 import {
@@ -1284,6 +1285,9 @@ export class EvolutionRunner extends EventEmitter {
     this.startedAt = t0;
     this.emitStatus();
 
+    let finalStatus: RoutineRunStatus = 'error';
+    let finalSummary = '';
+    let finalError = '';
     try {
       const res = await runMemoryConsolidate({
         rootDir: this.opts.rootDir,
@@ -1298,17 +1302,34 @@ export class EvolutionRunner extends EventEmitter {
         nowMs: t0,
         isCanceled: () => this.canceling,
       });
+      finalStatus = res.status;
+      finalSummary = res.summary;
+      finalError = res.error;
       return { started: true, ok: res.status === 'ok' || res.status === 'skipped', status: res.status, summary: res.summary, error: res.error };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      finalStatus = 'error';
+      finalError = msg;
       return { started: true, ok: false, status: 'error', summary: '', error: msg };
     } finally {
+      const doneAt = this.nowFn();
       this.running = false;
       this.canceling = false;
       this.currentKind = '';
       this.currentReason = '';
       this.startedAt = 0;
-      if (!this.stopped) this.emitStatus();
+      if (!this.stopped) {
+        try {
+          this.opts.lifeStore.saveRoutineRun('memory_consolidate', {
+            lastRunAt: doneAt,
+            lastDurationMs: Math.max(0, doneAt - t0),
+            lastStatus: finalStatus,
+            lastSummary: finalSummary,
+            lastError: finalError,
+          });
+        } catch {}
+        this.emitStatus();
+      }
     }
   }
 }

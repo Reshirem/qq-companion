@@ -20,7 +20,7 @@ import { CardTemplateStore } from './qq/card-templates.ts';
 import { QQChannel } from './qq/channel.ts';
 import { MarketStickerStore } from './qq/market-stickers.ts';
 import { QQMediaService } from './qq/media-service.ts';
-import { BrainManager, type BrainMcpSnapshot } from './runtime/brain-manager.ts';
+import { BrainManager, HotReloadCoordinator, type BrainMcpSnapshot, type HotReloadTarget } from './runtime/brain-manager.ts';
 import { EvalStore } from './runtime/eval-store.ts';
 import type { McpServerEntry } from './runtime/plugin-bundle.ts';
 import { AttentionScheduler } from './scheduler/attention.ts';
@@ -157,36 +157,22 @@ const cardService = new QQCardService({
 });
 const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
 
-let pendingReloadTarget: 'all' | 'extensions' | 'prompt' | null = null;
-async function performHotReload(target: 'all' | 'extensions' | 'prompt'): Promise<void> {
-  if (target === 'all' || target === 'extensions') {
-    extensionRegistry.reload();
-  }
-  if (target === 'all') {
-    const reloadedCfg = loadConfig(ROOT);
-    config = { ...reloadedCfg, port: config.port };
-  }
-  const apply = async () => {
-    pendingReloadTarget = null;
-    const built = getPromptInfo();
-    if (target === 'extensions' || target === 'all') {
-      await runtime.reloadSystemPrompt(built, { resetSession: false });
-      await runtime.reloadTools();
-    } else {
-      await runtime.reloadSystemPrompt(built, { resetSession: false });
+const hotReloader = new HotReloadCoordinator({
+  runtime,
+  dryRun: DRY_RUN,
+  prepare: (target) => {
+    if (target === 'all' || target === 'extensions') {
+      extensionRegistry.reload();
     }
-  };
-  const st = runtime.getStatus().state;
-  if (st === 'busy' || st === 'starting') {
-    pendingReloadTarget = pendingReloadTarget === 'all' ? 'all' : target;
-    runtime.once('turn_end', () => {
-      if (pendingReloadTarget) void apply().catch(() => {});
-    });
-    return;
-  }
-  if (!DRY_RUN) {
-    await apply();
-  }
+    if (target === 'all') {
+      const reloadedCfg = loadConfig(ROOT);
+      config = { ...reloadedCfg, port: config.port };
+    }
+  },
+  getPromptInfo,
+});
+function performHotReload(target: HotReloadTarget): Promise<void> {
+  return hotReloader.request(target);
 }
 
 function waitForForegroundIdle(timeoutMs = 30_000): Promise<void> {
@@ -208,6 +194,7 @@ function shutdown(signal: string, exitCode = 0): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n[qq-companion] 收到 ${signal}，正在安全落盘关闭 (exit=${exitCode})…`);
+  hotReloader.dispose();
   evolutionRunner.stop();
   scheduler.stop();
   qqChannel.stop();

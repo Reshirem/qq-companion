@@ -341,16 +341,23 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
     return this.active.getStatus();
   }
 
-  /** Zero-restart tool/extension hot-reload: refreshes plugin bundle and seamlessly reloads current driver. */
-  async reloadTools(): Promise<BrainStatusSnapshot> {
+  /**
+   * Zero-restart tool/extension hot-reload: atomically updates system prompt (when provided),
+   * refreshes plugin/MCP bundle, and reloads the active foreground driver in a single pass.
+   */
+  async reloadTools(nextPrompt?: SystemPromptBundle): Promise<BrainStatusSnapshot> {
     if (this.active.getStatus().state === 'busy') {
       throw new Error('前台主脑正在生成中，将在回合结束后重载工具');
+    }
+    if (nextPrompt) {
+      this.promptBundle = { ...nextPrompt };
     }
     const cfg = this.opts.getConfig();
     this.active.stop();
     const rebuilt = this.instantiateForegroundDriver(cfg.brain.foreground);
     this.mountDriver(rebuilt);
     await this.active.start({ resetSession: false });
+    this.emit('status', this.active.getStatus());
     return this.active.getStatus();
   }
 
@@ -402,5 +409,144 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
   setPendingCarryover(summary: string): void {
     this.pendingCarryover = summary;
     this.active.setPendingCarryover(summary);
+  }
+}
+
+export type HotReloadTarget = 'all' | 'extensions' | 'prompt';
+
+const HOT_RELOAD_PRIORITY: Record<HotReloadTarget, number> = {
+  prompt: 1,
+  extensions: 2,
+  all: 3,
+};
+
+export function mergeHotReloadTarget(
+  prev: HotReloadTarget | null,
+  next: HotReloadTarget,
+): HotReloadTarget {
+  if (!prev) return next;
+  return HOT_RELOAD_PRIORITY[prev] >= HOT_RELOAD_PRIORITY[next] ? prev : next;
+}
+
+export interface HotReloadRuntimeLike {
+  getStatus(): { state: string };
+  reloadSystemPrompt(next: SystemPromptBundle, options?: { resetSession?: boolean }): Promise<unknown>;
+  reloadTools(nextPrompt?: SystemPromptBundle): Promise<unknown>;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+/**
+ * Coalesces concurrent/busy hot-reload requests into a single atomic reload pass,
+ * prevents duplicate `turn_end` listeners or stale-target closures, and resumes
+ * cleanly whether the foreground driver was `busy` or `starting`.
+ */
+export class HotReloadCoordinator {
+  private readonly deps: {
+    runtime: HotReloadRuntimeLike;
+    dryRun?: boolean;
+    prepare?: (target: HotReloadTarget) => void;
+    getPromptInfo: () => SystemPromptBundle;
+  };
+  private pendingTarget: HotReloadTarget | null = null;
+  private applying = false;
+  private disposed = false;
+  private deferredListenerAttached = false;
+  private readonly onTurnEndBound: (...args: unknown[]) => void;
+  private readonly onStatusBound: (...args: unknown[]) => void;
+
+  constructor(deps: {
+    runtime: HotReloadRuntimeLike;
+    dryRun?: boolean;
+    prepare?: (target: HotReloadTarget) => void;
+    getPromptInfo: () => SystemPromptBundle;
+  }) {
+    this.deps = deps;
+    this.onTurnEndBound = () => {
+      this.tryFlushDeferred();
+    };
+    this.onStatusBound = (...args: unknown[]) => {
+      const st = args[0] as { state?: string } | undefined;
+      if (st?.state === 'ready' || st?.state === 'error' || st?.state === 'stopped') {
+        this.tryFlushDeferred();
+      }
+    };
+  }
+
+  private isRuntimeBusy(): boolean {
+    const st = this.deps.runtime.getStatus().state;
+    return st === 'busy' || st === 'starting';
+  }
+
+  private attachDeferredListeners(): void {
+    if (this.deferredListenerAttached) return;
+    this.deferredListenerAttached = true;
+    this.deps.runtime.on('turn_end', this.onTurnEndBound);
+    this.deps.runtime.on('status', this.onStatusBound);
+  }
+
+  private detachDeferredListeners(): void {
+    if (!this.deferredListenerAttached) return;
+    this.deferredListenerAttached = false;
+    this.deps.runtime.off('turn_end', this.onTurnEndBound);
+    this.deps.runtime.off('status', this.onStatusBound);
+  }
+
+  private tryFlushDeferred(): void {
+    if (this.disposed || !this.pendingTarget || this.applying || this.isRuntimeBusy()) return;
+    this.detachDeferredListeners();
+    void this.drainPending().catch(() => {});
+  }
+
+  private async drainPending(): Promise<void> {
+    if (this.disposed || this.applying) return;
+    this.applying = true;
+    try {
+      while (!this.disposed && this.pendingTarget) {
+        if (this.isRuntimeBusy()) {
+          this.attachDeferredListeners();
+          return;
+        }
+        const target = this.pendingTarget;
+        this.pendingTarget = null;
+        if (this.deps.dryRun) continue;
+        const built = this.deps.getPromptInfo();
+        if (target === 'extensions' || target === 'all') {
+          await this.deps.runtime.reloadTools(built);
+        } else {
+          await this.deps.runtime.reloadSystemPrompt(built, { resetSession: false });
+        }
+      }
+    } finally {
+      this.applying = false;
+      if (!this.disposed && this.pendingTarget) {
+        if (this.isRuntimeBusy()) {
+          this.attachDeferredListeners();
+        } else {
+          void this.drainPending().catch(() => {});
+        }
+      }
+    }
+  }
+
+  async request(target: HotReloadTarget): Promise<void> {
+    if (this.disposed) return;
+    this.deps.prepare?.(target);
+    this.pendingTarget = mergeHotReloadTarget(this.pendingTarget, target);
+    if (this.deps.dryRun) {
+      this.pendingTarget = null;
+      return;
+    }
+    if (this.applying || this.isRuntimeBusy()) {
+      if (!this.applying) this.attachDeferredListeners();
+      return;
+    }
+    await this.drainPending();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.pendingTarget = null;
+    this.detachDeferredListeners();
   }
 }
