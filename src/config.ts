@@ -834,7 +834,7 @@ function readTrimmedUtf8(filePath: string): string {
   try {
     let raw = fs.readFileSync(filePath, 'utf8');
     if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-    return raw.trim();
+    return raw.replace(/\r\n?/g, '\n').trim();
   } catch {
     return '';
   }
@@ -940,7 +940,7 @@ export function buildSystemPrompt(
     const coreRoot = options.corePromptRootDir ? path.resolve(options.corePromptRootDir) : rootDir;
     let raw = fs.readFileSync(path.join(coreRoot, 'prompts', 'core.md'), 'utf8');
     if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-    core = raw.trim();
+    core = raw.replace(/\r\n?/g, '\n').trim();
   } catch {
     core = '你是下方角色卡所描述的角色，不是编程助手或客服界面。';
   }
@@ -953,7 +953,7 @@ export function buildSystemPrompt(
     : parts.base;
   const roleBytes = Buffer.byteLength(roleContent, 'utf8');
   const roleBlock = roleContent ? `【当前角色卡：${roleName}】\n\n${roleContent}` : '';
-  const extra = String(options.extraAppendix ?? '').trim();
+  const extra = String(options.extraAppendix ?? '').replace(/\r\n?/g, '\n').trim();
   return {
     prompt: [core, roleBlock, extra].filter(Boolean).join('\n\n---\n\n'),
     coreBytes,

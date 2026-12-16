@@ -96,8 +96,8 @@ export class ExtensionRegistry {
       if (!VALID_ID_RE.test(id)) {
         parseErr = parseErr || `非法扩展 ID：${id}`;
       }
-      const name = String(raw.name ?? id).trim() || id;
-      const description = String(raw.description ?? '').trim().slice(0, 300);
+      const name = String(raw.name ?? id).replace(/\r\n?/g, '\n').trim() || id;
+      const description = String(raw.description ?? '').replace(/\r\n?/g, '\n').trim().slice(0, 300);
       const enabled = raw.enabled !== false && !parseErr;
       const trust: ExtensionTrustLevel = raw.trust === 'all' ? 'all' : 'trusted';
 

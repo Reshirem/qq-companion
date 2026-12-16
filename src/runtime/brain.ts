@@ -77,8 +77,12 @@ export type {
   RuntimeConnectionState,
 };
 
+export function normalizeLineEndings(text: string): string {
+  return String(text ?? '').replace(/\r\n?/g, '\n');
+}
+
 export function computeRoleHash(systemPrompt: string): string {
-  return crypto.createHash('sha256').update(String(systemPrompt ?? ''), 'utf8').digest('hex').slice(0, 12);
+  return crypto.createHash('sha256').update(normalizeLineEndings(systemPrompt), 'utf8').digest('hex').slice(0, 12);
 }
 
 export function normalizeBrainEngine(raw: unknown, fallback: BrainEngineId = 'grok'): BrainEngineId {

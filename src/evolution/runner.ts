@@ -139,8 +139,10 @@ export class EvolutionRunner extends EventEmitter {
   private readonly verifyRepositoryFn: typeof verifyRepository;
 
   private started = false;
+  private stopped = false;
   private running = false;
   private canceling = false;
+  private deployRestartPending = false;
   private currentReason = '';
   private currentKind: EvolutionStatusSnapshot['currentKind'] = '';
   private startedAt = 0;
@@ -157,6 +159,8 @@ export class EvolutionRunner extends EventEmitter {
   private activeBrain: BrainRuntime | null = null;
   private activeAbort: AbortController | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
+  private bootTimer: NodeJS.Timeout | null = null;
+  private deployRestartTimer: NodeJS.Timeout | null = null;
 
   constructor(options: EvolutionRunnerOptions) {
     super();
@@ -270,6 +274,8 @@ export class EvolutionRunner extends EventEmitter {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.stopped = false;
+    this.deployRestartPending = false;
     ensureWorkspaceScaffold(path.join(this.opts.rootDir, 'state', 'workspace'));
     this.consumeCrashRecoveryOnBoot();
     if (this.opts.evalStore) {
@@ -280,17 +286,27 @@ export class EvolutionRunner extends EventEmitter {
     }, this.tickMs);
     this.tickTimer.unref();
     // Kick an initial quick check shortly after boot (e.g. crash recovery or due solo intent)
-    const bootTimer = setTimeout(() => {
+    this.bootTimer = setTimeout(() => {
+      this.bootTimer = null;
       void this.tick();
     }, 3_000);
-    bootTimer.unref();
+    this.bootTimer.unref();
   }
 
   stop(): void {
     this.started = false;
+    this.stopped = true;
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
+    }
+    if (this.bootTimer) {
+      clearTimeout(this.bootTimer);
+      this.bootTimer = null;
+    }
+    if (this.deployRestartTimer) {
+      clearTimeout(this.deployRestartTimer);
+      this.deployRestartTimer = null;
     }
     this.canceling = true;
     try { this.activeAbort?.abort(new Error('stopped')); } catch {}
@@ -300,7 +316,7 @@ export class EvolutionRunner extends EventEmitter {
     this.running = false;
     this.currentKind = '';
     this.currentReason = '';
-    this.emitStatus();
+    try { this.emitStatus(); } catch {}
   }
 
   async cancel(): Promise<boolean> {
@@ -413,7 +429,7 @@ export class EvolutionRunner extends EventEmitter {
   }
 
   async tick(): Promise<void> {
-    if (!this.started || this.running) return;
+    if (!this.started || this.stopped || this.running || this.deployRestartPending) return;
     const now = this.nowFn();
     const cfg = this.opts.getConfig();
 
@@ -485,6 +501,9 @@ export class EvolutionRunner extends EventEmitter {
   }> {
     if (this.running) {
       return { started: false, ok: false, summary: '', error: '后台自主引擎正在运行中' };
+    }
+    if (this.stopped || this.deployRestartPending) {
+      return { started: false, ok: false, summary: '', error: '后台自主引擎已停止或正在部署重启' };
     }
     return await this.runEvolutionTurn({ reason, kind: 'evolution', ignoreQuota });
   }
@@ -586,15 +605,17 @@ export class EvolutionRunner extends EventEmitter {
     } finally {
       const convId = brain.getStatus().sessionId || task.conversationId;
       try { brain.stop(); } catch {}
-      const doneTask = this.opts.evolutionStore.finishDelegateTask(task.id, {
-        status,
-        summary,
-        errorText,
-        conversationId: convId,
-      });
-      this.emit('delegate_done', doneTask);
-      this.emitStatus();
-      if (doneTask) this.opts.onDelegateFinished?.(doneTask);
+      if (!this.stopped) {
+        const doneTask = this.opts.evolutionStore.finishDelegateTask(task.id, {
+          status,
+          summary,
+          errorText,
+          conversationId: convId,
+        });
+        this.emit('delegate_done', doneTask);
+        this.emitStatus();
+        if (doneTask) this.opts.onDelegateFinished?.(doneTask);
+      }
     }
   }
 
@@ -686,8 +707,19 @@ export class EvolutionRunner extends EventEmitter {
     if (this.running) {
       return { started: false, ok: false, summary: '', error: '后台自主引擎正在运行中' };
     }
+    if (this.stopped || this.deployRestartPending) {
+      return { started: false, ok: false, summary: '', error: '后台自主引擎已停止或正在部署重启' };
+    }
     const cfg = this.opts.getConfig();
     const resolved = await this.resolveEffectiveBrain({ ignoreQuota: params.ignoreQuota });
+    if (this.running || this.stopped || this.deployRestartPending) {
+      return {
+        started: false,
+        ok: false,
+        summary: '',
+        error: this.running ? '后台自主引擎正在运行中' : '后台自主引擎已停止或正在部署重启',
+      };
+    }
     if (!resolved.ok) {
       this.setNextWakeAt(resolved.wakeAt, resolved.reason);
       this.emitStatus();
@@ -754,14 +786,14 @@ export class EvolutionRunner extends EventEmitter {
       } else {
         ok = true;
         summary = res.text.replace(/\s+/g, ' ').trim().slice(0, 260);
-        if (params.triggerIntent) {
+        if (params.triggerIntent && !this.stopped) {
           this.opts.lifeStore.updateIntentStatus(params.triggerIntent.id, 'done');
         }
         this.lastCrashReport = null;
       }
     } catch (err) {
       errText = err instanceof Error ? err.message : String(err);
-      if (params.triggerIntent && !this.canceling) {
+      if (params.triggerIntent && !this.canceling && !this.stopped && !this.deployRestartPending) {
         this.opts.lifeStore.updateIntentStatus(params.triggerIntent.id, 'expired');
       }
     } finally {
@@ -782,15 +814,17 @@ export class EvolutionRunner extends EventEmitter {
       this.lastSummary = summary;
       this.lastError = errText;
 
-      // Schedule next pace based on AI's evo_checkpoint directive + circuit-breakers
-      this.applyNextPace(doneAt, ok, errText);
+      if (!this.stopped && !this.deployRestartPending) {
+        // Schedule next pace based on AI's evo_checkpoint directive + circuit-breakers
+        this.applyNextPace(doneAt, ok, errText);
 
-      const afterReady = this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: doneAt });
-      const createdThoughts = afterReady.filter((t) => !beforeReadyIds.has(t.id)).length;
-      if (createdThoughts > 0) {
-        try { this.opts.onThoughtsReady?.(createdThoughts); } catch {}
+        const afterReady = this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: doneAt });
+        const createdThoughts = afterReady.filter((t) => !beforeReadyIds.has(t.id)).length;
+        if (createdThoughts > 0) {
+          try { this.opts.onThoughtsReady?.(createdThoughts); } catch {}
+        }
+        this.emitStatus();
       }
-      this.emitStatus();
     }
 
     return { started: true, ok, summary, error: errText };
@@ -999,10 +1033,10 @@ export class EvolutionRunner extends EventEmitter {
     });
     this.opts.evolutionStore.updateGoal(run.goalId, { status: 'observing' });
     const observeWaitMin = Math.max(15, Math.min(60, Number(cfg.evolution.idleIntervalMin) || 30));
-    this.setNextWakeAt(
-      now + observeWaitMin * 60_000,
-      `Run #${run.id} (${committed.commit.slice(0, 8)}) 进入观测期，等待前台样本（${observeWaitMin}m）`,
-    );
+    const observePaceReason = `Run #${run.id} (${committed.commit.slice(0, 8)}) 进入观测期，等待前台样本（${observeWaitMin}m）`;
+    this.setIdleStreak(0);
+    this.setNextWakeAt(now + observeWaitMin * 60_000, observePaceReason);
+    this.setNextPace({ pace: 'wait', waitMinutes: observeWaitMin, reason: observePaceReason });
 
     const manifest: DeployPendingManifest = {
       runId: String(run.id),
@@ -1022,7 +1056,12 @@ export class EvolutionRunner extends EventEmitter {
 
     const supervised = process.env.QQ_COMPANION_SUPERVISED === '1';
     if (supervised && this.opts.onRequestDeployRestart) {
-      setTimeout(() => this.opts.onRequestDeployRestart?.(), 150);
+      this.deployRestartPending = true;
+      if (this.deployRestartTimer) clearTimeout(this.deployRestartTimer);
+      this.deployRestartTimer = setTimeout(() => {
+        this.deployRestartTimer = null;
+        this.opts.onRequestDeployRestart?.();
+      }, 150);
       return {
         ok: true,
         status: 'restarting',
@@ -1077,7 +1116,12 @@ export class EvolutionRunner extends EventEmitter {
       fs.mkdirSync(path.dirname(pendingPath), { recursive: true });
       fs.writeFileSync(pendingPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
       if (process.env.QQ_COMPANION_SUPERVISED === '1' && this.opts.onRequestDeployRestart) {
-        setTimeout(() => this.opts.onRequestDeployRestart?.(), 150);
+        this.deployRestartPending = true;
+        if (this.deployRestartTimer) clearTimeout(this.deployRestartTimer);
+        this.deployRestartTimer = setTimeout(() => {
+          this.deployRestartTimer = null;
+          this.opts.onRequestDeployRestart?.();
+        }, 150);
         return { ok: true, message: `已安排 Supervisor 回退至 ${run.baseCommit.slice(0, 8)} 并重启（${restoredMsg}）` };
       }
       return { ok: true, message: `回滚清单已就绪（非托管模式，目标 ${run.baseCommit.slice(0, 8)}；${restoredMsg}）` };
@@ -1225,6 +1269,9 @@ export class EvolutionRunner extends EventEmitter {
     if (this.running) {
       return { started: false, ok: false, status: 'busy', summary: '', error: '后台自主引擎正在运行中' };
     }
+    if (this.stopped || this.deployRestartPending) {
+      return { started: false, ok: false, status: 'stopped', summary: '', error: '后台自主引擎已停止或正在部署重启' };
+    }
     if (!this.opts.memoryStore) {
       return { started: false, ok: false, status: 'error', summary: '', error: '记忆存储未初始化' };
     }
@@ -1261,7 +1308,7 @@ export class EvolutionRunner extends EventEmitter {
       this.currentKind = '';
       this.currentReason = '';
       this.startedAt = 0;
-      this.emitStatus();
+      if (!this.stopped) this.emitStatus();
     }
   }
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -16,7 +17,7 @@ import { EvolutionStore } from '../src/evolution/store.ts';
 import { getGitHead, removeEvolutionWorktree, runGit } from '../src/evolution/worktree.ts';
 import { ExtensionRegistry } from '../src/extensions/registry.ts';
 import { LifeStore } from '../src/life/store.ts';
-import { computeRoleHash } from '../src/runtime/brain.ts';
+import { computeRoleHash, normalizeLineEndings, type BrainRuntime, type BrainTurnResult } from '../src/runtime/brain.ts';
 import { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
@@ -612,5 +613,520 @@ test('EvolutionRunner aligns targetRoleHash with extension skill index and workt
       removeEvolutionWorktree(tmpDir, createdWorktreeDir, createdWorktreeBranch || undefined);
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('computeRoleHash, buildSystemPrompt, ExtensionRegistry, and worktree deploy normalize CRLF/CR/LF consistently under core.autocrlf=true', async () => {
+  // 1. Direct line-ending normalization contract
+  assert.equal(normalizeLineEndings('a\r\nb\rc\n'), 'a\nb\nc\n');
+  const lfSample = '第一行\n第二行\n\n---\n\n第三行';
+  const crlfSample = lfSample.replace(/\n/g, '\r\n');
+  const crSample = lfSample.replace(/\n/g, '\r');
+  assert.equal(computeRoleHash(crlfSample), computeRoleHash(lfSample));
+  assert.equal(computeRoleHash(crSample), computeRoleHash(lfSample));
+
+  // 2. Real git repo with core.autocrlf=true where main prompts/core.md stays LF while worktree checkout produces CRLF
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-crlf-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  const now = Date.parse('2026-12-16T14:00:00Z');
+
+  assert.equal(runGit(tmpDir, ['init']).ok, true);
+  assert.equal(runGit(tmpDir, ['config', 'user.name', 'test-runner']).ok, true);
+  assert.equal(runGit(tmpDir, ['config', 'user.email', 'test@local']).ok, true);
+  assert.equal(runGit(tmpDir, ['config', 'core.autocrlf', 'true']).ok, true);
+
+  fs.writeFileSync(path.join(tmpDir, '.gitignore'), 'state/\n/roles/*.md\n', 'utf8');
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'extensions', 'ping'), { recursive: true });
+
+  const coreLf = '规则一：自然聊天\n规则二：守住边界\n';
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), coreLf, 'utf8');
+  fs.writeFileSync(
+    path.join(tmpDir, 'extensions', 'ping', 'extension.json'),
+    JSON.stringify({ id: 'ping', name: 'Ping\r\n技能', description: '检测\r\n连通性', enabled: true, trust: 'all' }, null, 2) + '\r\n',
+    'utf8',
+  );
+  fs.writeFileSync(path.join(tmpDir, 'extensions', 'ping', 'SKILL.md'), '# Ping\n说明\n', 'utf8');
+  assert.equal(runGit(tmpDir, ['add', '-A']).ok, true);
+  assert.equal(runGit(tmpDir, ['commit', '-m', 'init lf core']).ok, true);
+
+  // Write LF role cards in main repo
+  const roleBaseLf = '# 小测\n性格随性\n喜欢游戏\n';
+  const roleExtLf = '扩展补充一\n扩展补充二\n';
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), roleBaseLf, 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.ext.md'), roleExtLf, 'utf8');
+
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  ensureIdentityAnchor(tmpDir, { activeRole: '小测', ownerQQ: '88888' });
+
+  const extReg = new ExtensionRegistry(tmpDir);
+  const skillIndex = extReg.buildSkillIndexPrompt();
+  assert.equal(skillIndex.includes('\r'), false, 'ExtensionRegistry skill index must normalize embedded CR/CRLF');
+
+  const mainLfBuilt = buildSystemPrompt(tmpDir, cfg, {
+    includeExtended: true,
+    extraAppendix: skillIndex,
+  });
+  const expectedMainHash = computeRoleHash(mainLfBuilt.prompt);
+  assert.equal(mainLfBuilt.prompt.includes('\r'), false);
+
+  // Overwrite role cards with CRLF and verify buildSystemPrompt yields identical prompt, byte counts, and roleHash
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), roleBaseLf.replace(/\n/g, '\r\n'), 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.ext.md'), roleExtLf.replace(/\n/g, '\r\n'), 'utf8');
+  const mainCrlfRoleBuilt = buildSystemPrompt(tmpDir, cfg, {
+    includeExtended: true,
+    extraAppendix: skillIndex.replace(/\n/g, '\r\n'),
+  });
+  assert.equal(mainCrlfRoleBuilt.prompt, mainLfBuilt.prompt);
+  assert.equal(mainCrlfRoleBuilt.coreBytes, mainLfBuilt.coreBytes);
+  assert.equal(mainCrlfRoleBuilt.roleBytes, mainLfBuilt.roleBytes);
+  assert.equal(computeRoleHash(mainCrlfRoleBuilt.prompt), expectedMainHash);
+
+  // Restore LF role cards in main repo before testing worktree CRLF checkout
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), roleBaseLf, 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.ext.md'), roleExtLf, 'utf8');
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: extReg.getSkillLinks(), trustedExtensionIds: [] }),
+    initialPrompt: {
+      systemPrompt: mainLfBuilt.prompt,
+      roleName: mainLfBuilt.roleName,
+      coreBytes: mainLfBuilt.coreBytes,
+      roleBytes: mainLfBuilt.roleBytes,
+      coreOverBudget: mainLfBuilt.coreOverBudget,
+    },
+    gitCommit: getGitHead(tmpDir, true),
+    evalStore,
+  });
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: extReg.getSkillLinks(), trustedExtensionIds: [] }),
+    getSkillIndexAppendix: () => extReg.buildSkillIndexPrompt(),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
+    now: () => now,
+  });
+
+  let wtDir = '';
+  let wtBranch = '';
+  try {
+    const goal = evoStore.createGoal({ title: '测试 worktree CRLF 哈希对齐', kind: 'bugfix', trustOrigin: 'trusted' });
+    const started = runner.beginRun({
+      goalId: goal.id,
+      mode: 'worktree',
+      acceptanceCriteria: 'worktree 检出 CRLF core.md 后 deployWorktreeRun 计算的 targetRoleHash 必须与主目录 LF 完全一致',
+    });
+    wtDir = started.worktreeDir;
+    wtBranch = started.run.worktreeBranch;
+
+    // Force worktree core.md to CRLF (matching Windows core.autocrlf=true checkout) while main stays LF
+    const wtCorePath = path.join(wtDir, 'prompts', 'core.md');
+    fs.writeFileSync(wtCorePath, coreLf.replace(/\n/g, '\r\n'), 'utf8');
+    assert.equal(fs.readFileSync(wtCorePath, 'utf8').includes('\r\n'), true);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'prompts', 'core.md'), 'utf8').includes('\r\n'), false);
+
+    // Touch an unrelated source file in worktree and deploy
+    fs.writeFileSync(path.join(wtDir, 'dummy.txt'), 'change\n', 'utf8');
+    const deployRes = await runner.deployWorktreeRun({
+      runId: started.run.id,
+      commitMessage: 'fix: unrelated code change with crlf worktree core.md',
+    });
+    assert.equal(deployRes.ok, true);
+
+    const updatedRun = evoStore.getRun(started.run.id)!;
+    assert.equal(
+      updatedRun.targetRoleHash,
+      expectedMainHash,
+      'worktree CRLF core.md must hash identically to main LF core.md',
+    );
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    if (wtDir) removeEvolutionWorktree(tmpDir, wtDir, wtBranch || undefined);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEvolutionTurn.finally races during deploy, rollback, and shutdown', async () => {
+  const prevSupervised = process.env.QQ_COMPANION_SUPERVISED;
+
+  const makeMockBrainManager = (
+    handler: (ctx: { onStop: (fn: () => void) => void }) => Promise<BrainTurnResult>,
+  ): BrainManager => {
+    const fakeBrainFactory = () => {
+      class FakeBrain extends EventEmitter {
+        readonly engine = 'native' as const;
+        private stopHooks: Array<() => void> = [];
+        async start(): Promise<void> {}
+        stop(): void {
+          for (const fn of this.stopHooks.splice(0)) fn();
+        }
+        async cancelTurn(): Promise<boolean> {
+          this.stop();
+          return true;
+        }
+        async sendPrompt(): Promise<BrainTurnResult> {
+          return await handler({
+            onStop: (fn) => this.stopHooks.push(fn),
+          });
+        }
+        async reloadSystemPrompt(): Promise<never> { throw new Error('unused'); }
+        async setModel(): Promise<never> { throw new Error('unused'); }
+        async compact(): Promise<null> { return null; }
+        getStatus() {
+          return {
+            engine: 'native' as const,
+            providerId: '',
+            gitCommit: '',
+            roleHash: '',
+            trustTier: 'trusted' as const,
+            state: 'ready' as const,
+            sessionId: 'fake-session',
+            model: 'fake-model',
+            reasoningEffort: 'low' as const,
+            roleName: '小测',
+            coreBytes: 10,
+            roleBytes: 10,
+            coreOverBudget: false,
+            availableModels: [],
+            activeTurnId: '',
+            lastError: '',
+            pid: null,
+            context: { tokens: 0, modelCalls: 0, lastTurnInputTokens: 0, lastTurnCachedTokens: 0, chatMessages: 0, source: 'none' as const, lastCompaction: null },
+          };
+        }
+        getActiveTurn() { return null; }
+        getPendingCarryover() { return ''; }
+        setPendingCarryover() {}
+      }
+      return new FakeBrain() as unknown as BrainRuntime;
+    };
+    return {
+      createEphemeralBrain: fakeBrainFactory,
+    } as unknown as BrainManager;
+  };
+
+  const makeTurnResult = (stopReason = 'end_turn', text = 'done'): BrainTurnResult => ({
+    turnId: 'fake-turn',
+    text,
+    thinking: '',
+    stopReason,
+    usage: { inputTokens: 1, cachedReadTokens: 0, outputTokens: 1, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 1 },
+    record: null,
+  });
+
+  const bootstrapRepo = (prefix: string) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    assert.equal(runGit(tmpDir, ['init']).ok, true);
+    assert.equal(runGit(tmpDir, ['config', 'user.name', 'test-runner']).ok, true);
+    assert.equal(runGit(tmpDir, ['config', 'user.email', 'test@local']).ok, true);
+    fs.writeFileSync(path.join(tmpDir, '.gitignore'), 'state/\n/roles/*.md\n', 'utf8');
+    fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心规则\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n', 'utf8');
+    assert.equal(runGit(tmpDir, ['add', '-A']).ok, true);
+    assert.equal(runGit(tmpDir, ['commit', '-m', 'init']).ok, true);
+
+    const cfg = loadConfig(tmpDir);
+    cfg.activeRole = '小测';
+    cfg.qq.ownerQQ = '88888';
+    cfg.brain.evolution = { engine: 'native', providerId: 'opencode-go', model: 'fake-model', reasoningEffort: 'low' };
+    cfg.evolution.enabled = true;
+    cfg.evolution.idleIntervalMin = 30;
+    cfg.evolution.allowCuriosityProactive = true;
+    ensureIdentityAnchor(tmpDir, { activeRole: '小测', ownerQQ: '88888' });
+    return { tmpDir, dbPath: path.join(tmpDir, 'state', 'companion.sqlite'), cfg };
+  };
+
+  try {
+    // Scenario 1: Supervised deploy where turn finishes BEFORE 150ms restart callback fires
+    {
+      process.env.QQ_COMPANION_SUPERVISED = '1';
+      const { tmpDir, dbPath, cfg } = bootstrapRepo('qqc-evo-race-sup1-');
+      const now = Date.parse('2026-12-16T15:00:00Z');
+      const evoStore = new EvolutionStore(dbPath, tmpDir);
+      const lifeStore = new LifeStore(dbPath, { now: () => now });
+      const evalStore = new EvalStore(dbPath);
+      let restartRequested = 0;
+      let wtDir = '';
+      let wtBranch = '';
+      let deployWakeAt = 0;
+      let deployReason = '';
+      let brainCalls = 0;
+
+      let runner!: EvolutionRunner;
+      const brainManager = makeMockBrainManager(async () => {
+        brainCalls += 1;
+        const g = evoStore.createGoal({ title: '测试托管提前收尾不覆写 next_wake_at', kind: 'bugfix', trustOrigin: 'trusted' });
+        const started = runner.beginRun({ goalId: g.id, mode: 'worktree', acceptanceCriteria: '验收标准足够长' });
+        wtDir = started.worktreeDir;
+        wtBranch = started.run.worktreeBranch;
+        fs.writeFileSync(path.join(wtDir, 'fix1.txt'), 'ok\n', 'utf8');
+        // Set a conflicting continue pace before deploying
+        runner.setNextPace({ pace: 'continue', reason: 'stale continue' });
+        const dep = await runner.deployWorktreeRun({ runId: started.run.id, commitMessage: 'fix: test supervised early finish' });
+        assert.equal(dep.ok, true);
+        assert.equal(dep.status, 'restarting');
+        deployWakeAt = Number(evoStore.getMeta('next_wake_at', '0'));
+        deployReason = evoStore.getMeta('last_pace_reason', '');
+        // Return immediately BEFORE the 150ms deploy restart timer triggers
+        return makeTurnResult('end_turn', 'deployed');
+      });
+
+      runner = new EvolutionRunner({
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        brainManager,
+        getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+        evolutionStore: evoStore,
+        lifeStore,
+        evalStore,
+        verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
+        onRequestDeployRestart: () => { restartRequested += 1; },
+        now: () => now,
+      });
+
+      try {
+        runner.start();
+        const res = await runner.runNow('scenario 1', true);
+        assert.equal(res.started, true);
+        assert.equal(res.ok, true);
+        assert.equal(Number(evoStore.getMeta('next_wake_at', '0')), deployWakeAt);
+        assert.equal(evoStore.getMeta('last_pace_reason', ''), deployReason);
+        assert.equal(Number(evoStore.getMeta('idle_streak', '0')), 0);
+        // Even if next_wake_at were somehow due, tick() must NOT re-enter while restart is pending
+        await runner.tick();
+        assert.equal(brainCalls, 1);
+        await new Promise((r) => setTimeout(r, 220));
+        assert.equal(restartRequested, 1);
+      } finally {
+        runner.stop();
+        evalStore.close();
+        lifeStore.close();
+        evoStore.close();
+        if (wtDir) removeEvolutionWorktree(tmpDir, wtDir, wtBranch || undefined);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // Scenario 2: Supervised deploy where shutdown() calls runner.stop() and closes SQLite BEFORE sendPrompt settles
+    {
+      process.env.QQ_COMPANION_SUPERVISED = '1';
+      const { tmpDir, dbPath, cfg } = bootstrapRepo('qqc-evo-race-sup2-');
+      const now = Date.parse('2026-12-16T15:30:00Z');
+      const evoStore = new EvolutionStore(dbPath, tmpDir);
+      const lifeStore = new LifeStore(dbPath, { now: () => now });
+      const evalStore = new EvalStore(dbPath);
+      let wtDir = '';
+      let wtBranch = '';
+      let deployWakeAt = 0;
+
+      let runner!: EvolutionRunner;
+      const brainManager = makeMockBrainManager(async ({ onStop }) => {
+        const g = evoStore.createGoal({ title: '测试 shutdown 关库后微任务 finally 安全收尾', kind: 'bugfix', trustOrigin: 'trusted' });
+        const started = runner.beginRun({ goalId: g.id, mode: 'worktree', acceptanceCriteria: '验收标准足够长' });
+        wtDir = started.worktreeDir;
+        wtBranch = started.run.worktreeBranch;
+        fs.writeFileSync(path.join(wtDir, 'fix2.txt'), 'ok\n', 'utf8');
+        const dep = await runner.deployWorktreeRun({ runId: started.run.id, commitMessage: 'fix: test shutdown race' });
+        assert.equal(dep.ok, true);
+        assert.equal(dep.status, 'restarting');
+        deployWakeAt = Number(evoStore.getMeta('next_wake_at', '0'));
+        // Stay awaiting until shutdown() calls runner.stop() -> brain.stop(), then resolve on microtask AFTER SQLite close()
+        return await new Promise<BrainTurnResult>((resolve) => {
+          onStop(() => {
+            queueMicrotask(() => resolve(makeTurnResult('canceled', '')));
+          });
+        });
+      });
+
+      runner = new EvolutionRunner({
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        brainManager,
+        getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+        evolutionStore: evoStore,
+        lifeStore,
+        evalStore,
+        verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
+        onRequestDeployRestart: () => {
+          // Mirror src/app.ts shutdown() order: stop runner then close all SQLite stores synchronously
+          runner.stop();
+          evoStore.close();
+          lifeStore.close();
+          evalStore.close();
+        },
+        now: () => now,
+      });
+
+      try {
+        runner.start();
+        const res = await runner.runNow('scenario 2', true);
+        assert.equal(res.started, true);
+        // Verify on-disk SQLite preserved deployWakeAt untouched and no closed-DB exception was thrown
+        const verifyStore = new EvolutionStore(dbPath, tmpDir);
+        try {
+          assert.equal(Number(verifyStore.getMeta('next_wake_at', '0')), deployWakeAt);
+        } finally {
+          verifyStore.close();
+        }
+      } finally {
+        try { runner.stop(); } catch {}
+        try { evalStore.close(); } catch {}
+        try { lifeStore.close(); } catch {}
+        try { evoStore.close(); } catch {}
+        if (wtDir) removeEvolutionWorktree(tmpDir, wtDir, wtBranch || undefined);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // Scenario 3: Unsupervised deploy preserves observation wait pace instead of clobbering with stale continue
+    {
+      delete process.env.QQ_COMPANION_SUPERVISED;
+      const { tmpDir, dbPath, cfg } = bootstrapRepo('qqc-evo-race-unsup-');
+      const now = Date.parse('2026-12-16T16:00:00Z');
+      const evoStore = new EvolutionStore(dbPath, tmpDir);
+      const lifeStore = new LifeStore(dbPath, { now: () => now });
+      const evalStore = new EvalStore(dbPath);
+      let wtDir = '';
+      let wtBranch = '';
+
+      let runner!: EvolutionRunner;
+      const brainManager = makeMockBrainManager(async () => {
+        const g = evoStore.createGoal({ title: '测试非托管模式部署保留观测等待', kind: 'bugfix', trustOrigin: 'trusted' });
+        const started = runner.beginRun({ goalId: g.id, mode: 'worktree', acceptanceCriteria: '验收标准足够长' });
+        wtDir = started.worktreeDir;
+        wtBranch = started.run.worktreeBranch;
+        fs.writeFileSync(path.join(wtDir, 'fix3.txt'), 'ok\n', 'utf8');
+        runner.setNextPace({ pace: 'continue', reason: 'stale continue' });
+        const dep = await runner.deployWorktreeRun({ runId: started.run.id, commitMessage: 'fix: test unsupervised wait' });
+        assert.equal(dep.ok, true);
+        assert.equal(dep.status, 'staged_unsupervised');
+        return makeTurnResult('end_turn', 'staged');
+      });
+
+      runner = new EvolutionRunner({
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        brainManager,
+        getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+        evolutionStore: evoStore,
+        lifeStore,
+        evalStore,
+        verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
+        now: () => now,
+      });
+
+      try {
+        runner.start();
+        const res = await runner.runNow('scenario 3', true);
+        assert.equal(res.ok, true);
+        const wakeAt = Number(evoStore.getMeta('next_wake_at', '0'));
+        assert.ok(wakeAt >= now + 30 * 60_000, `expected >= 30m wait, got ${wakeAt - now}ms`);
+        assert.ok(evoStore.getMeta('last_pace_reason', '').includes('进入观测期'));
+        assert.equal(Number(evoStore.getMeta('idle_streak', '0')), 0);
+      } finally {
+        runner.stop();
+        evalStore.close();
+        lifeStore.close();
+        evoStore.close();
+        if (wtDir) removeEvolutionWorktree(tmpDir, wtDir, wtBranch || undefined);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // Scenario 4: Supervised rollbackRun during active turn + shutdown closing SQLite does not throw or write failure backoff
+    {
+      process.env.QQ_COMPANION_SUPERVISED = '1';
+      const { tmpDir, dbPath, cfg } = bootstrapRepo('qqc-evo-race-rb-');
+      const now = Date.parse('2026-12-16T16:30:00Z');
+      const baseHead = getGitHead(tmpDir);
+      // Advance main HEAD by 1 commit to simulate a merged run being rolled back
+      fs.writeFileSync(path.join(tmpDir, 'merged.txt'), 'v2\n', 'utf8');
+      assert.equal(runGit(tmpDir, ['add', '-A']).ok, true);
+      assert.equal(runGit(tmpDir, ['commit', '-m', 'merged run']).ok, true);
+      const mergedHead = getGitHead(tmpDir);
+
+      const evoStore = new EvolutionStore(dbPath, tmpDir);
+      const lifeStore = new LifeStore(dbPath, { now: () => now });
+      const evalStore = new EvalStore(dbPath);
+      const g = evoStore.createGoal({ title: '测试回滚重启防护', kind: 'bugfix', trustOrigin: 'trusted' });
+      const run = evoStore.createRun({
+        goalId: g.id,
+        mode: 'worktree',
+        acceptanceCriteria: '验收标准足够长',
+        baseCommit: baseHead,
+        observationMinTurns: 5,
+      });
+      evoStore.updateRun(run.id, { appliedCommit: mergedHead, verdict: 'observing' });
+      evoStore.setMeta('next_wake_at', String(now));
+      evoStore.setMeta('last_pace_reason', 'pre-rollback');
+
+      let runner!: EvolutionRunner;
+      const brainManager = makeMockBrainManager(async ({ onStop }) => {
+        const rb = await runner.rollbackRun({ runId: run.id, reason: '观测退化触发回滚' });
+        assert.equal(rb.ok, true);
+        return await new Promise<BrainTurnResult>((resolve) => {
+          onStop(() => {
+            queueMicrotask(() => resolve(makeTurnResult('canceled', '')));
+          });
+        });
+      });
+
+      runner = new EvolutionRunner({
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        brainManager,
+        getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+        evolutionStore: evoStore,
+        lifeStore,
+        evalStore,
+        onRequestDeployRestart: () => {
+          runner.stop();
+          evoStore.close();
+          lifeStore.close();
+          evalStore.close();
+        },
+        now: () => now,
+      });
+
+      try {
+        runner.start();
+        const res = await runner.runNow('scenario 4', true);
+        assert.equal(res.started, true);
+        const verifyStore = new EvolutionStore(dbPath, tmpDir);
+        try {
+          assert.equal(Number(verifyStore.getMeta('next_wake_at', '0')), now);
+          assert.equal(verifyStore.getMeta('last_pace_reason', ''), 'pre-rollback');
+        } finally {
+          verifyStore.close();
+        }
+      } finally {
+        try { runner.stop(); } catch {}
+        try { evalStore.close(); } catch {}
+        try { lifeStore.close(); } catch {}
+        try { evoStore.close(); } catch {}
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (prevSupervised === undefined) delete process.env.QQ_COMPANION_SUPERVISED;
+    else process.env.QQ_COMPANION_SUPERVISED = prevSupervised;
   }
 });
