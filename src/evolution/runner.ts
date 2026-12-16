@@ -449,7 +449,7 @@ export class EvolutionRunner extends EventEmitter {
     // 3b. Friction threshold trigger (repeated tool errors / turn failures)
     if (cfg.evolution.autoTriggerOnErrors > 0 && this.opts.evalStore) {
       const lastErrCursor = this.ensureErrorCursorBaseline();
-      const errCount = this.opts.evalStore.countRecentErrorsSince(lastErrCursor);
+      const errCount = this.opts.evalStore.countRecentErrorsSince(lastErrCursor, { excludeBackgroundToolOnly: true });
       if (errCount >= cfg.evolution.autoTriggerOnErrors) {
         this.opts.evolutionStore.setMeta('last_error_cursor_id', String(this.opts.evalStore.getMaxTurnId()));
         void this.runEvolutionTurn({
@@ -998,6 +998,11 @@ export class EvolutionRunner extends EventEmitter {
       verdictEvidence: `候选提交 ${committed.commit.slice(0, 8)} 通过预检（${verify.summary}），移交 Supervisor 热替换`,
     });
     this.opts.evolutionStore.updateGoal(run.goalId, { status: 'observing' });
+    const observeWaitMin = Math.max(15, Math.min(60, Number(cfg.evolution.idleIntervalMin) || 30));
+    this.setNextWakeAt(
+      now + observeWaitMin * 60_000,
+      `Run #${run.id} (${committed.commit.slice(0, 8)}) 进入观测期，等待前台样本（${observeWaitMin}m）`,
+    );
 
     const manifest: DeployPendingManifest = {
       runId: String(run.id),

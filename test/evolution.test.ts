@@ -294,6 +294,28 @@ test('EvolutionRunner anchors initial error cursor baseline to skip legacy error
     await runner.tick();
     assert.equal(quotaChecks, 0);
 
+    // 1b. Background evolution/delegate turns with normal end_turn + exploratory tool_failed must NOT trip autoTriggerOnErrors
+    for (let i = 1; i <= 3; i++) {
+      evalStore.recordTurn({
+        turnId: `bg-explore-${i}`,
+        sessionId: 's-bg',
+        trigger: i === 2 ? 'delegate' : 'evolution',
+        model: 'gemini-4-neon-xhigh',
+        reasoningEffort: 'high',
+        roleName: '小测',
+        promptPreview: `bg explore ${i}`,
+        assistantText: 'explored and recovered',
+        thinkingText: '',
+        toolCalls: [{ id: `bg-t-${i}`, name: 'read_file', status: 'failed', error: 'ENOENT' }],
+        stopReason: 'end_turn',
+        errorText: '',
+        durationMs: 800,
+        usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 5, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 200 },
+      });
+    }
+    await runner.tick();
+    assert.equal(quotaChecks, 0);
+
     // 2. Adding 3 fresh errors AFTER boot must trigger auto-investigation and advance the cursor.
     for (let i = 5; i <= 7; i++) recordFailedTurn(i);
     const freshMaxId = evalStore.getMaxTurnId();
@@ -540,12 +562,21 @@ test('EvolutionRunner aligns targetRoleHash with extension skill index and workt
     );
     fs.writeFileSync(path.join(wtStarted.worktreeDir, 'extensions', 'clock', 'SKILL.md'), '# Clock\n报时技能', 'utf8');
 
+    // Simulate stale past next_wake_at before deploy (which exits with code 42 before finally/applyNextPace runs)
+    evoStore.setMeta('next_wake_at', String(now - 60_000));
     const deployRes = await runner.deployWorktreeRun({
       runId: wtStarted.run.id,
       commitMessage: 'feat: update core prompt and add clock skill',
     });
     assert.equal(deployRes.ok, true);
     assert.ok(deployRes.commit && deployRes.commit.length === 40);
+
+    // deployWorktreeRun must persist a future observation next_wake_at so the restarted process does not immediately idle-wake 3s after boot
+    const postDeployWake = Number(evoStore.getMeta('next_wake_at', '0'));
+    assert.ok(postDeployWake >= now + 15 * 60_000, `expected future next_wake_at, got ${postDeployWake}`);
+    await runner.tick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reviewTriggerAttempts, 1, 'boot tick right after deploy must not trigger an empty wake');
 
     const wtRun = evoStore.getRun(wtStarted.run.id)!;
     const postMergeSkillAppendix = new ExtensionRegistry(wtStarted.worktreeDir).buildSkillIndexPrompt();

@@ -307,3 +307,57 @@ test('EvalStore matches gitCommit prefixes bidirectionally and blocks LIKE wildc
 
   store.close();
 });
+
+test('EvalStore.countRecentErrorsSince can exclude normal-completion background exploratory tool failures while keeping foreground and error_stop failures', () => {
+  const store = new EvalStore(':memory:');
+  const usage = {
+    inputTokens: 100,
+    cachedReadTokens: 0,
+    outputTokens: 20,
+    reasoningTokens: 0,
+    costUsdTicks: 0,
+    apiDurationMs: 100,
+  };
+  const add = (
+    turnId: string,
+    trigger: 'qq-p1' | 'qq-p3' | 'webui' | 'evolution' | 'delegate' | 'solo-life',
+    opts: { stopReason?: string; errorText?: string; toolFailed?: boolean } = {},
+  ) =>
+    store.recordTurn({
+      turnId,
+      sessionId: 's-err-filter',
+      trigger,
+      model: 'gemini-4-neon-xhigh',
+      reasoningEffort: 'high',
+      roleName: '小热狗',
+      promptPreview: turnId,
+      assistantText: opts.stopReason === 'error' ? '' : 'ok',
+      thinkingText: '',
+      toolCalls: opts.toolFailed
+        ? [{ id: 'tc-1', name: 'read_file', status: 'failed', error: 'file not found' }]
+        : [],
+      stopReason: opts.stopReason ?? 'end_turn',
+      errorText: opts.errorText ?? '',
+      durationMs: 500,
+      usage,
+    });
+
+  // Background exploratory tool_failed with normal end_turn
+  add('bg-evo-tool', 'evolution', { toolFailed: true });
+  add('bg-del-tool', 'delegate', { toolFailed: true });
+  add('bg-solo-tool', 'solo-life', { toolFailed: true });
+  assert.equal(store.countRecentErrorsSince(0), 3);
+  assert.equal(store.countRecentErrorsSince(0, { excludeBackgroundToolOnly: true }), 0);
+
+  // Background hard error_stop MUST still count
+  add('bg-evo-crash', 'evolution', { stopReason: 'error', errorText: 'cli crashed', toolFailed: true });
+  assert.equal(store.countRecentErrorsSince(0, { excludeBackgroundToolOnly: true }), 1);
+
+  // Foreground tool_failed (even with normal end_turn) and error_stop MUST both count
+  add('fg-qq-tool', 'qq-p3', { toolFailed: true });
+  add('fg-webui-err', 'webui', { stopReason: 'error', errorText: 'timeout' });
+  assert.equal(store.countRecentErrorsSince(0), 6);
+  assert.equal(store.countRecentErrorsSince(0, { excludeBackgroundToolOnly: true }), 3);
+
+  store.close();
+});

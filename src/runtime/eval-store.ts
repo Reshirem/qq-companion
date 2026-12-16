@@ -537,13 +537,17 @@ export class EvalStore {
   }
 
   /** Count recent error/tool-failed turns since afterId (used for friction-driven self-repair). */
-  countRecentErrorsSince(afterId: number): number {
+  countRecentErrorsSince(afterId: number, options?: { excludeBackgroundToolOnly?: boolean }): number {
+    const excludeBgToolOnly = options?.excludeBackgroundToolOnly === true;
+    const condition = excludeBgToolOnly
+      ? `(flags_json LIKE '%"error_stop"%' OR (flags_json LIKE '%"tool_failed"%' AND trigger NOT IN ('evolution', 'delegate', 'solo-life')))`
+      : `(flags_json LIKE '%"error_stop"%' OR flags_json LIKE '%"tool_failed"%')`;
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM eval_turns
          WHERE id > ?
            AND trigger NOT IN ('decision-gate', 'compact', 'smoke')
-           AND (flags_json LIKE '%"error_stop"%' OR flags_json LIKE '%"tool_failed"%')`,
+           AND ${condition}`,
       )
       .get(Math.max(0, Math.floor(afterId))) as { cnt?: number };
     return Number(row?.cnt ?? 0);

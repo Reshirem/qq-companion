@@ -17,6 +17,7 @@ import {
   describeAge,
   extractSegmentsSummary,
   isPokeToSelf,
+  serializeModelData,
   type QQSegment,
   type RawQQMessage,
 } from '../src/qq/model-view.ts';
@@ -52,7 +53,7 @@ class FakeTransport extends EventEmitter implements QQTransportLike {
   close(): void {}
   async getGroupList() { return [{ group_id: '88888', group_name: '测试群' }]; }
   async getFriendList() { return [{ user_id: '20002', nickname: '号主' }]; }
-  async getHistory(_params?: { count: number }) { return this.historyRows; }
+  async getHistory(_params?: { count: number; anchorId?: string; reverseOrder?: boolean }) { return this.historyRows; }
   getHistoryRange?: QQTransportLike['getHistoryRange'];
   getGroupMemberList?: QQTransportLike['getGroupMemberList'];
   async catchup() { return { events: [], next: null }; }
@@ -787,6 +788,263 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
     transport.getHistoryRange = async () => [{ message_id: '70099', user_id: '20002', time: 1750000200, message: [sampleCardSeg] }];
     await channel.readScopeMessagesSince('group:88888', { afterUnixSec: 1750000150 }, 10);
     assert.equal(observedCalls, 3);
+
+    channel.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('QQChannel.getHistory supports partial anchored read-ack without unread snowballing and preserves older-anchor contract across restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-partial-ack-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
+    };
+    let clock = 1_760_000_000_000;
+    const reminderDbPath = path.join(tmpDir, 'reminders.sqlite');
+    const transport = new FakeTransport();
+
+    const makeChannel = (tr: FakeTransport) =>
+      new QQChannel({
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        getSecrets: () => [],
+        transport: tr,
+        openReminders: () => openNativeReminders(reminderDbPath),
+        now: () => clock,
+      });
+
+    const channel = makeChannel(transport);
+    await channel.start();
+    transport.emit('open');
+
+    // 3 messages arrive (m3 is a direct @self wake); during thinking, m4 (normal) and m5 (@self) arrive
+    const emitMsg = (tr: FakeTransport, id: string, sec: number, text: string, atSelf = false) => {
+      tr.emit('group', {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: id,
+        time: sec,
+        message: [
+          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text } },
+        ],
+      });
+    };
+    emitMsg(transport, '80001', 1760000010, '第一句');
+    emitMsg(transport, '80002', 1760000020, '第二句');
+    emitMsg(transport, '80003', 1760000030, '喊你呢', true);
+    emitMsg(transport, '80004', 1760000040, '思考期新来一句');
+    emitMsg(transport, '80005', 1760000050, '又喊你一句', true);
+    assert.equal(channel.getUnreadCount('group:88888'), 5);
+
+    // Anchored read at m3 while latest is m5 must partially ack m1..m3 (leaving unreadCount=2, newerUnreadCount=2)
+    transport.historyRows = [
+      { message_id: '80003', user_id: '20002', time: 1760000030, message: [{ type: 'text', data: { text: '喊你呢' } }] },
+      { message_id: '80002', user_id: '20002', time: 1760000020, message: [{ type: 'text', data: { text: '第二句' } }] },
+      { message_id: '80001', user_id: '20002', time: 1760000010, message: [{ type: 'text', data: { text: '第一句' } }] },
+    ];
+    const partial = (await channel.getHistory({ key: 'group:88888', messageId: 'id:80003', count: 10 })) as {
+      count: number;
+      newerUnreadCount?: number;
+      previousHandledAgo?: string;
+    };
+    assert.equal(partial.count, 3);
+    assert.equal(partial.newerUnreadCount, 2);
+    assert.equal(channel.getUnreadCount('group:88888'), 2);
+    const convAfterPartial = channel.listConversations({ onlyUnread: true }) as {
+      conversations: Array<{ unreadCount: number; reminderCount: number }>;
+    };
+    assert.equal(convAfterPartial.conversations[0].unreadCount, 2);
+    assert.equal(convAfterPartial.conversations[0].reminderCount, 1);
+
+    // Subsequent latest read within 15m reuses seenInContextIds populated by partial ack and trims m1/m2
+    clock += 15_000;
+    transport.historyRows = [
+      { message_id: '80005', user_id: '20002', time: 1760000050, message: [{ type: 'text', data: { text: '又喊你一句' } }] },
+      { message_id: '80004', user_id: '20002', time: 1760000040, message: [{ type: 'text', data: { text: '思考期新来一句' } }] },
+      { message_id: '80003', user_id: '20002', time: 1760000030, message: [{ type: 'text', data: { text: '喊你呢' } }] },
+      { message_id: '80002', user_id: '20002', time: 1760000020, message: [{ type: 'text', data: { text: '第二句' } }] },
+      { message_id: '80001', user_id: '20002', time: 1760000010, message: [{ type: 'text', data: { text: '第一句' } }] },
+    ];
+    const catchup = (await channel.getHistory({ key: 'group:88888' })) as {
+      omittedSeen?: number;
+      previousHandledAgo?: string;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(catchup.previousHandledAgo, '15s');
+    assert.equal(catchup.omittedSeen, 2);
+    assert.deepEqual(
+      catchup.messages.map((m) => m.messageId),
+      ['id:80005', 'id:80004', 'id:80003'],
+    );
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // Restart with the same persisted reminders DB (fresh transport): new message arrives, reading an older anchor must NOT clear it
+    channel.stop();
+    const transport2 = new FakeTransport();
+    const restarted = makeChannel(transport2);
+    await restarted.start();
+    transport2.emit('open');
+    emitMsg(transport2, '80006', 1760000060, '重启后新消息');
+    assert.equal(restarted.getUnreadCount('group:88888'), 1);
+
+    transport2.historyRows = [
+      { message_id: '80002', user_id: '20002', time: 1760000020, message: [{ type: 'text', data: { text: '第二句' } }] },
+      { message_id: '80001', user_id: '20002', time: 1760000010, message: [{ type: 'text', data: { text: '第一句' } }] },
+    ];
+    await restarted.getHistory({ key: 'group:88888', messageId: 'id:80002', count: 2 });
+    assert.equal(restarted.getUnreadCount('group:88888'), 1);
+    restarted.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagination hints, pendingDirectReminders, and auto allowTrimSeen >= 20', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-budget-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
+    };
+    let clock = 1_760_100_000_000;
+    const requestedCounts: number[] = [];
+    const allRowsDesc: RawQQMessage[] = [];
+    const transport = new FakeTransport();
+    transport.getHistory = async (params?: { count: number; anchorId?: string; reverseOrder?: boolean }) => {
+      const count = params?.count ?? 40;
+      requestedCounts.push(count);
+      if (params?.anchorId) {
+        const idx = allRowsDesc.findIndex((r) => String(r.message_id) === params.anchorId);
+        return idx >= 0 ? allRowsDesc.slice(idx, idx + count) : [];
+      }
+      return allRowsDesc.slice(0, count);
+    };
+
+    const channel = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport,
+      openReminders: () => openNativeReminders(':memory:'),
+      now: () => clock,
+    });
+    await channel.start();
+    transport.emit('open');
+
+    // Emit 55 unread messages with long bodies (~900 bytes each), with message #5 being a direct @self mention
+    const longFiller = '这是一段活跃群聊里的超长测试内容用来验证单页字节预算不会触发截断落盘。'.repeat(12);
+    for (let i = 1; i <= 55; i++) {
+      const id = String(90000 + i);
+      const isDirect = i === 5;
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: id,
+        time: 1760100000 + i,
+        message: [
+          ...(isDirect ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text: `msg-${i} ${longFiller}` } },
+        ],
+      };
+      transport.emit('group', raw);
+      allRowsDesc.unshift(raw);
+    }
+
+    // Suggested read count is capped at 40 (no longer 500)
+    const convs = channel.listConversations({ onlyUnread: true }) as {
+      conversations: Array<{ unreadCount: number; suggestedReadCount: number }>;
+    };
+    assert.equal(convs.conversations[0].unreadCount, 55);
+    assert.equal(convs.conversations[0].suggestedReadCount, 40);
+
+    // Auto read enforces count=40, trims under 14KB UTF-8 budget, and surfaces structured pagination + pendingDirectReminders
+    const page1 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      truncatedByBudget?: boolean;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      pendingDirectReminders?: Array<{ messageId: string; seq: number; reason: string }>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[0], 40);
+    assert.ok(page1.count >= 1 && page1.count < 40);
+    assert.ok(Buffer.byteLength(serializeModelData(page1, clock), 'utf8') <= 14_000);
+    assert.equal(page1.truncatedByBudget, true);
+    assert.equal(page1.hasMoreUnread, true);
+    assert.equal(page1.olderUnreadCount, 55 - page1.count);
+    assert.equal(page1.nextAnchorMessageId, `id:${90055 - page1.count}`);
+    assert.equal(page1.pendingDirectReminders?.length, 1);
+    assert.equal(page1.pendingDirectReminders?.[0].messageId, 'id:90005');
+    assert.equal(page1.pendingDirectReminders?.[0].reason, 'atMention');
+    // Latest watermark cleared bulk idle unread, keeping only the 1 unshown direct reminder (not snowballing 55)
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    // Following up on pendingDirectReminders[0].messageId reads and clears that buried direct reminder cleanly
+    const buried = (await channel.getHistory({ key: 'group:88888', messageId: 'id:90005', count: 3 })) as {
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(buried.messages[0].messageId, 'id:90005');
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // Auto mode keeps allowTrimSeen active even when auto count >= 20 (e.g. 20 new short messages => count=24)
+    allRowsDesc.length = 0;
+    clock += 20_000;
+    const baseShortRows: RawQQMessage[] = [];
+    for (let i = 1; i <= 6; i++) {
+      const r: RawQQMessage = {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: String(91000 + i),
+        time: 1760101000 + i,
+        message: [{ type: 'text', data: { text: `old-${i}` } }],
+      };
+      baseShortRows.unshift(r);
+    }
+    allRowsDesc.push(...baseShortRows);
+    await channel.getHistory({ key: 'group:88888' }); // marks 91001..91006 as seen
+
+    clock += 30_000;
+    for (let i = 1; i <= 20; i++) {
+      const r: RawQQMessage = {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: String(92000 + i),
+        time: 1760102000 + i,
+        message: [{ type: 'text', data: { text: `new-${i}` } }],
+      };
+      transport.emit('group', r);
+      allRowsDesc.unshift(r);
+    }
+    const autoTrimmed = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      omittedSeen?: number;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 24);
+    assert.equal(autoTrimmed.omittedSeen, 3);
+    assert.equal(autoTrimmed.count, 21); // 20 unseen + 1 overlap context anchor
+
+    // Single oversized message still returns at least 1 message (never empty)
+    allRowsDesc.unshift({
+      self_id: '10001',
+      group_id: '88888',
+      user_id: '20002',
+      message_id: '93001',
+      time: 1760103000,
+      message: [{ type: 'text', data: { text: '超'.repeat(1000) } }],
+    });
+    const singleFloor = (await channel.getHistory({ key: 'group:88888' })) as { count: number };
+    assert.ok(singleFloor.count >= 1);
 
     channel.stop();
   } finally {

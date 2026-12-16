@@ -12,6 +12,7 @@ import {
   formatRawMessageForModel,
   isPokeToSelf,
   normalizeEpochMs,
+  serializeModelData,
   type ModelMessageView,
   type QQSegment,
   type RawQQMessage,
@@ -117,6 +118,7 @@ interface ConvState {
   name: string;
   unreadCount: number;
   lastUnreadSeq: number;
+  lastReadSeq: number;
   unread: ReminderRecord[];
   readReferences: Array<{ messageId: string; seq?: number }>;
   recentMessages: ModelMessageView[];
@@ -151,6 +153,9 @@ const PEOPLE_RECENT_WINDOW_MS = 30 * 60_000;
 const MEMBER_NAMES_TTL_MS = 15 * 60_000;
 const MAX_CACHED_GROUPS = 50;
 const MAX_SEEN_IN_CONTEXT_IDS = 120;
+const MAX_READ_REFERENCES = 500;
+const AUTO_HISTORY_MAX_COUNT = 40;
+const AUTO_HISTORY_MAX_BYTES = 14_000;
 
 function cleanDisplayName(raw: unknown, userId: string): string {
   const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
@@ -172,14 +177,16 @@ function cleanBoundedText(raw: unknown, maxLen: number): string {
 
 function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHistoryReadAt'>, now: number): number {
   const recent = conv.lastHistoryReadAt > 0 && now - conv.lastHistoryReadAt <= HISTORY_RECENT_WINDOW_MS;
-  if (recent) return Math.min(500, Math.max(8, conv.unreadCount + 4));
-  return Math.min(500, Math.max(12, conv.unreadCount + 5));
+  if (recent) return Math.min(AUTO_HISTORY_MAX_COUNT, Math.max(8, conv.unreadCount + 4));
+  return Math.min(AUTO_HISTORY_MAX_COUNT, Math.max(12, conv.unreadCount + 5));
 }
 
 function convMeta(conv: ConvState): Record<string, unknown> {
   return {
     name: conv.name,
     unreadCount: conv.unreadCount,
+    lastUnreadSeq: conv.lastUnreadSeq,
+    lastReadSeq: conv.lastReadSeq,
     lastMessageAt: conv.lastMessageAt,
     lastAiReplyAt: conv.lastAiReplyAt,
     previousHandledAt: conv.previousHandledAt,
@@ -322,13 +329,24 @@ export class QQChannel extends EventEmitter {
       for (const [key, data] of Object.entries(loaded.conversations)) {
         const parsed = KEY_RE.exec(key);
         if (!parsed) continue;
+        const loadedUnreadCount = Math.max(0, Number(data.unreadCount) || data.unread.length);
+        const loadedLastUnreadSeq = Math.max(
+          Number(data.lastUnreadSeq) || 0,
+          ...data.unread.map((u) => Number(u.seq) || 0),
+        );
+        const rawLastReadSeq = Number(data.lastReadSeq);
+        const loadedLastReadSeq =
+          Number.isFinite(rawLastReadSeq) && rawLastReadSeq >= 0
+            ? Math.min(loadedLastUnreadSeq, Math.floor(rawLastReadSeq))
+            : Math.max(0, loadedLastUnreadSeq - loadedUnreadCount);
         this.conversations.set(key, {
           key,
           kind: parsed[1] as QQChatKind,
           peerId: parsed[2],
           name: typeof data.name === 'string' ? data.name : '',
-          unreadCount: Math.max(0, Number(data.unreadCount) || data.unread.length),
-          lastUnreadSeq: Number(data.lastUnreadSeq) || 0,
+          unreadCount: loadedUnreadCount,
+          lastUnreadSeq: loadedLastUnreadSeq,
+          lastReadSeq: loadedLastReadSeq,
           unread: data.unread,
           readReferences: [],
           recentMessages: [],
@@ -737,6 +755,7 @@ export class QQChannel extends EventEmitter {
         name: '',
         unreadCount: 0,
         lastUnreadSeq: 0,
+        lastReadSeq: 0,
         unread: [],
         readReferences: [],
         recentMessages: [],
@@ -797,7 +816,7 @@ export class QQChannel extends EventEmitter {
     conv.recentMessages.push(view);
     if (conv.recentMessages.length > 30) conv.recentMessages.shift();
     conv.readReferences.push({ messageId: msgId, seq });
-    if (conv.readReferences.length > 200) conv.readReferences.shift();
+    if (conv.readReferences.length > MAX_READ_REFERENCES) conv.readReferences.shift();
 
     if (directWakeReason) {
       const rec: ReminderRecord = { messageId: msgId, seq, reason: directWakeReason, time, userId, stage: 0 };
@@ -924,11 +943,15 @@ export class QQChannel extends EventEmitter {
     }
 
     const explicitCount = Number(params.count);
+    const isAutoCount = !(Number.isFinite(explicitCount) && explicitCount > 0);
     const count = Math.min(
       500,
-      Math.max(1, Number.isFinite(explicitCount) && explicitCount > 0 ? Math.round(explicitCount) : computeSuggestedReadCount(conv, now)),
+      Math.max(1, isAutoCount ? computeSuggestedReadCount(conv, now) : Math.round(explicitCount)),
     );
     const ackedBefore = conv.lastUnreadSeq;
+    const unreadBeforeFetch = conv.unreadCount;
+    const prevReadSeq = conv.lastReadSeq;
+    const previousHandledAt = conv.previousHandledAt;
     const rawRows = await this.transport.getHistory({
       kind,
       peerId,
@@ -940,30 +963,32 @@ export class QQChannel extends EventEmitter {
     const cfg = this.getConfig();
     const selfId = this.transport.account;
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
-    const seqByMsgId = new Map<string, number>();
-    for (const r of conv.unread) seqByMsgId.set(r.messageId, r.seq);
+    const knownSeqById = new Map<string, number>();
+    for (const r of conv.readReferences) {
+      if (r.messageId && r.seq != null && r.seq > 0) knownSeqById.set(r.messageId, r.seq);
+    }
+    for (const r of conv.unread) knownSeqById.set(r.messageId, r.seq);
 
-    const returnedIds = new Set<string>();
     const formattedEntries = rawRows.map((row, idx) => {
       this.observeCardSegments?.(row.message);
       const mid = String(row.message_id ?? '');
-      if (mid) returnedIds.add(mid);
+      const knownSeq = mid ? knownSeqById.get(mid) : undefined;
       if (mid && !conv.readReferences.some((r) => r.messageId === mid)) {
-        conv.readReferences.push({ messageId: mid, seq: seqByMsgId.get(mid) });
-        if (conv.readReferences.length > 200) conv.readReferences.shift();
+        conv.readReferences.push({ messageId: mid, seq: knownSeq });
+        if (conv.readReferences.length > MAX_READ_REFERENCES) conv.readReferences.shift();
       }
-      const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: seqByMsgId.get(mid) });
+      const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: knownSeq });
       this.applySenderNames(kind, peerId, msg, peerNames);
       return { idx, rawId: mid, msg };
     });
 
-    let messages = formattedEntries.map((e) => e.msg);
+    let candidateEntries = formattedEntries;
     let omittedSeen = 0;
     const allowTrimSeen =
       !anchorId &&
       params.reverseOrder !== false &&
       params.includeSeen !== true &&
-      count < 20 &&
+      (isAutoCount || count < 20) &&
       historyFresh &&
       conv.seenInContextIds.length > 0 &&
       formattedEntries.length > 2;
@@ -982,53 +1007,9 @@ export class QQChannel extends EventEmitter {
       }
       if (keptChrono.length < formattedEntries.length) {
         const keptIdx = new Set(keptChrono.map((e) => e.idx));
-        messages = formattedEntries.filter((e) => keptIdx.has(e.idx)).map((e) => e.msg);
-        omittedSeen = formattedEntries.length - messages.length;
+        candidateEntries = formattedEntries.filter((e) => keptIdx.has(e.idx));
+        omittedSeen = formattedEntries.length - candidateEntries.length;
       }
-    }
-
-    const previousHandledAt = conv.previousHandledAt;
-    const latestTrackedId = conv.lastIncomingMessageId || conv.unread[conv.unread.length - 1]?.messageId || '';
-    const coversLatest =
-      !anchorId ||
-      (params.reverseOrder !== false &&
-        Boolean(latestTrackedId) &&
-        (anchorId === latestTrackedId || returnedIds.has(latestTrackedId)));
-    if (coversLatest) {
-      const acked = conv.unread.filter((r) => r.seq <= ackedBefore || returnedIds.has(r.messageId));
-      const remaining = conv.unread.filter((r) => r.seq > ackedBefore && !returnedIds.has(r.messageId));
-      const arrivedDuringFetch = Math.max(0, conv.lastUnreadSeq - ackedBefore);
-      conv.unread = remaining;
-      conv.unreadCount = arrivedDuringFetch > 0 ? Math.max(remaining.length, arrivedDuringFetch) : 0;
-      conv.previousHandledAt = now;
-      conv.lastHistoryReadAt = now;
-      for (const mid of returnedIds) {
-        const pos = conv.seenInContextIds.indexOf(mid);
-        if (pos >= 0) conv.seenInContextIds.splice(pos, 1);
-        conv.seenInContextIds.push(mid);
-      }
-      if (conv.seenInContextIds.length > MAX_SEEN_IN_CONTEXT_IDS) {
-        conv.seenInContextIds.splice(0, conv.seenInContextIds.length - MAX_SEEN_IN_CONTEXT_IDS);
-      }
-      this.reminders?.acknowledge(key, convMeta(conv), acked.map((r) => r.seq));
-    }
-
-    const rawPeople = this.resolvePeople?.({
-      scopeKey: key,
-      messages,
-      selfUserId: selfId,
-    });
-    let people = rawPeople;
-    if (rawPeople && !anchorId && params.includeSeen !== true) {
-      const filtered: typeof rawPeople = {};
-      for (const [uid, prof] of Object.entries(rawPeople)) {
-        const digest = JSON.stringify(prof);
-        const prev = conv.announcedPeopleDigests.get(uid);
-        if (prev && prev.digest === digest && now - prev.at <= PEOPLE_RECENT_WINDOW_MS) continue;
-        filtered[uid] = prof;
-        conv.announcedPeopleDigests.set(uid, { digest, at: now });
-      }
-      people = filtered;
     }
 
     let memoryHint = '';
@@ -1044,17 +1025,217 @@ export class QQChannel extends EventEmitter {
       }
     }
 
-    return {
-      key,
-      name: conv.name || peerId,
-      count: messages.length,
-      ...(omittedSeen > 0 ? { omittedSeen } : {}),
-      ...(previousHandledAt ? { previousHandledAgo: describeAge(previousHandledAt, now) } : {}),
-      ...(conv.lastAiReplyAt ? { lastAiReplyAgo: describeAge(conv.lastAiReplyAt, now) } : {}),
-      ...(memoryHint ? { memoryHint } : {}),
-      ...(people && Object.keys(people).length ? { people } : {}),
-      messages,
+    const latestTrackedId = conv.lastIncomingMessageId || conv.unread[conv.unread.length - 1]?.messageId || '';
+    const resolvePeopleReadonly = (msgs: ModelMessageView[]) => {
+      const rawPeople = this.resolvePeople?.({
+        scopeKey: key,
+        messages: msgs,
+        selfUserId: selfId,
+      });
+      if (!rawPeople) return { people: undefined as Record<string, Record<string, unknown>> | undefined, digestsToCommit: [] as Array<[string, string]> };
+      if (!anchorId && params.includeSeen !== true) {
+        const filtered: Record<string, Record<string, unknown>> = {};
+        const digestsToCommit: Array<[string, string]> = [];
+        for (const [uid, prof] of Object.entries(rawPeople)) {
+          const digest = JSON.stringify(prof);
+          const prev = conv.announcedPeopleDigests.get(uid);
+          if (prev && prev.digest === digest && now - prev.at <= PEOPLE_RECENT_WINDOW_MS) continue;
+          filtered[uid] = prof;
+          digestsToCommit.push([uid, digest]);
+        }
+        return { people: filtered, digestsToCommit };
+      }
+      return { people: rawPeople, digestsToCommit: [] as Array<[string, string]> };
     };
+
+    const evaluateSelection = (kept: typeof formattedEntries) => {
+      const omittedByBudget = Math.max(0, candidateEntries.length - kept.length);
+      const deliveredIds = new Set<string>();
+      let maxCoveredSeq = 0;
+      let minShownSeq = 0;
+      let minShownUnreadSeq = 0;
+      let oldestShownTime = 0;
+      for (const e of kept) {
+        if (e.rawId) deliveredIds.add(e.rawId);
+        const s = e.rawId ? (knownSeqById.get(e.rawId) ?? 0) : 0;
+        if (s > 0) {
+          if (s > maxCoveredSeq) maxCoveredSeq = s;
+          if (minShownSeq === 0 || s < minShownSeq) minShownSeq = s;
+          if (s > prevReadSeq && (minShownUnreadSeq === 0 || s < minShownUnreadSeq)) minShownUnreadSeq = s;
+        }
+        const t = Number(e.msg.time) || 0;
+        if (t > 0 && (oldestShownTime === 0 || t < oldestShownTime)) oldestShownTime = t;
+      }
+      if (anchorId && params.reverseOrder !== false && deliveredIds.size > 0) {
+        const anchorSeq = knownSeqById.get(anchorId) ?? 0;
+        if (anchorSeq > maxCoveredSeq) maxCoveredSeq = anchorSeq;
+      }
+
+      const coversLatest =
+        !anchorId ||
+        (params.reverseOrder !== false &&
+          deliveredIds.size > 0 &&
+          Boolean(latestTrackedId) &&
+          (anchorId === latestTrackedId || deliveredIds.has(latestTrackedId)));
+
+      const isTruncatedPage =
+        params.reverseOrder !== false &&
+        (omittedByBudget > 0 || (isAutoCount && unreadBeforeFetch > count && rawRows.length >= count));
+      let olderUnreadCount = 0;
+      if (isTruncatedPage && unreadBeforeFetch > 0) {
+        if (minShownUnreadSeq > 0) {
+          olderUnreadCount = Math.max(0, minShownUnreadSeq - prevReadSeq - 1);
+        } else {
+          const shownIncoming = kept.filter((e) => !e.msg.isSelf).length;
+          olderUnreadCount = Math.max(0, unreadBeforeFetch - shownIncoming);
+        }
+      }
+
+      const effectiveUpperSeq = coversLatest ? ackedBefore : maxCoveredSeq;
+      const unshownDirectReminders =
+        isTruncatedPage && effectiveUpperSeq > 0
+          ? conv.unread.filter((r) => {
+              if (r.seq > effectiveUpperSeq || deliveredIds.has(r.messageId)) return false;
+              if (minShownSeq > 0) return r.seq < minShownSeq;
+              return oldestShownTime > 0 && r.time < oldestShownTime;
+            })
+          : [];
+
+      let nextAnchorMessageId = '';
+      if (olderUnreadCount > 0 || omittedByBudget > 0) {
+        if (omittedByBudget > 0 && candidateEntries[kept.length]?.msg.messageId) {
+          nextAnchorMessageId = candidateEntries[kept.length].msg.messageId;
+        } else if (kept.length > 0 && kept[kept.length - 1].msg.messageId) {
+          nextAnchorMessageId = kept[kept.length - 1].msg.messageId;
+        }
+      }
+
+      const newerUnreadCount =
+        !coversLatest && maxCoveredSeq > prevReadSeq ? Math.max(0, conv.lastUnreadSeq - maxCoveredSeq) : 0;
+
+      const msgs = kept.map((e) => e.msg);
+      const { people, digestsToCommit } = resolvePeopleReadonly(msgs);
+      const pendingDirectReminders = unshownDirectReminders.slice(-10).map((r) => ({
+        messageId: `id:${r.messageId}`,
+        seq: r.seq,
+        reason: r.reason,
+        userId: r.userId,
+        ...(r.time ? { ago: describeAge(r.time, now) } : {}),
+      }));
+
+      const payload: Record<string, unknown> = {
+        key,
+        name: conv.name || peerId,
+        count: msgs.length,
+        ...(omittedSeen > 0 ? { omittedSeen } : {}),
+        ...(omittedByBudget > 0 ? { truncatedByBudget: true } : {}),
+        ...(olderUnreadCount > 0 ? { hasMoreUnread: true, olderUnreadCount } : {}),
+        ...(nextAnchorMessageId ? { nextAnchorMessageId } : {}),
+        ...(newerUnreadCount > 0 ? { newerUnreadCount } : {}),
+        ...(pendingDirectReminders.length ? { pendingDirectReminders } : {}),
+        ...(previousHandledAt ? { previousHandledAgo: describeAge(previousHandledAt, now) } : {}),
+        ...(conv.lastAiReplyAt ? { lastAiReplyAgo: describeAge(conv.lastAiReplyAt, now) } : {}),
+        ...(memoryHint ? { memoryHint } : {}),
+        ...(people && Object.keys(people).length ? { people } : {}),
+        messages: msgs,
+      };
+      return {
+        payload,
+        digestsToCommit,
+        deliveredIds,
+        maxCoveredSeq,
+        minShownSeq,
+        coversLatest,
+        unshownDirectReminders,
+      };
+    };
+
+    let keptEntries = candidateEntries;
+    if (isAutoCount && keptEntries.length > 1) {
+      const fastBudget = AUTO_HISTORY_MAX_BYTES - 512;
+      let accBytes = 0;
+      let take = 0;
+      for (const e of keptEntries) {
+        const itemBytes = Buffer.byteLength(serializeModelData(e.msg, now), 'utf8') + 1;
+        if (take > 0 && accBytes + itemBytes > fastBudget) break;
+        accBytes += itemBytes;
+        take += 1;
+      }
+      keptEntries = keptEntries.slice(0, Math.max(1, take));
+    }
+
+    let selected = evaluateSelection(keptEntries);
+    while (
+      isAutoCount &&
+      keptEntries.length > 1 &&
+      Buffer.byteLength(serializeModelData(selected.payload, now), 'utf8') > AUTO_HISTORY_MAX_BYTES
+    ) {
+      keptEntries = keptEntries.slice(0, keptEntries.length - 1);
+      selected = evaluateSelection(keptEntries);
+    }
+
+    for (const [uid, digest] of selected.digestsToCommit) {
+      conv.announcedPeopleDigests.set(uid, { digest, at: now });
+    }
+
+    const recordSeen = (ids: ReadonlySet<string>): void => {
+      for (const mid of ids) {
+        const pos = conv.seenInContextIds.indexOf(mid);
+        if (pos >= 0) conv.seenInContextIds.splice(pos, 1);
+        conv.seenInContextIds.push(mid);
+      }
+      if (conv.seenInContextIds.length > MAX_SEEN_IN_CONTEXT_IDS) {
+        conv.seenInContextIds.splice(0, conv.seenInContextIds.length - MAX_SEEN_IN_CONTEXT_IDS);
+      }
+    };
+
+    const unshownDirectSeqs = new Set(selected.unshownDirectReminders.map((r) => r.seq));
+    if (selected.coversLatest) {
+      const acked = conv.unread.filter(
+        (r) => (r.seq <= ackedBefore && !unshownDirectSeqs.has(r.seq)) || selected.deliveredIds.has(r.messageId),
+      );
+      const ackedSeqs = new Set(acked.map((r) => r.seq));
+      const remaining = conv.unread.filter((r) => !ackedSeqs.has(r.seq));
+      conv.unread = remaining;
+      conv.lastReadSeq = Math.max(conv.lastReadSeq, ackedBefore);
+      const arrivedDuringFetch = Math.min(500, Math.max(0, conv.lastUnreadSeq - conv.lastReadSeq));
+      conv.unreadCount = Math.max(remaining.length, arrivedDuringFetch);
+      conv.previousHandledAt = now;
+      conv.lastHistoryReadAt = now;
+      recordSeen(selected.deliveredIds);
+      this.reminders?.acknowledge(key, convMeta(conv), acked.map((r) => r.seq));
+    } else if (selected.maxCoveredSeq > prevReadSeq) {
+      const acked = conv.unread.filter((r) => {
+        if (selected.deliveredIds.has(r.messageId)) return true;
+        if (unshownDirectSeqs.has(r.seq)) return false;
+        if (params.reverseOrder === false) {
+          return selected.minShownSeq > 0 && r.seq >= selected.minShownSeq && r.seq <= selected.maxCoveredSeq;
+        }
+        return r.seq <= selected.maxCoveredSeq;
+      });
+      const ackedSeqs = new Set(acked.map((r) => r.seq));
+      const remaining = conv.unread.filter((r) => !ackedSeqs.has(r.seq));
+      conv.unread = remaining;
+      conv.lastReadSeq = selected.maxCoveredSeq;
+      const remainingByWatermark = Math.min(500, Math.max(0, conv.lastUnreadSeq - conv.lastReadSeq));
+      conv.unreadCount = Math.max(remaining.length, remainingByWatermark);
+      conv.previousHandledAt = now;
+      conv.lastHistoryReadAt = now;
+      recordSeen(selected.deliveredIds);
+      this.reminders?.acknowledge(key, convMeta(conv), acked.map((r) => r.seq));
+    } else {
+      const directlyRead = conv.unread.filter((r) => selected.deliveredIds.has(r.messageId));
+      if (directlyRead.length > 0) {
+        const ackedSeqs = new Set(directlyRead.map((r) => r.seq));
+        const remaining = conv.unread.filter((r) => !ackedSeqs.has(r.seq));
+        conv.unread = remaining;
+        const remainingByWatermark = Math.min(500, Math.max(0, conv.lastUnreadSeq - conv.lastReadSeq));
+        conv.unreadCount = Math.max(remaining.length, remainingByWatermark);
+        this.reminders?.acknowledge(key, convMeta(conv), directlyRead.map((r) => r.seq));
+      }
+    }
+
+    return selected.payload;
   }
 
   /**

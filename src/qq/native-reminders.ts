@@ -90,7 +90,8 @@ export function openNativeReminders(file: string): NativeRemindersStore {
         try {
           const meta = JSON.parse(r.value) as Record<string, unknown>;
           const prev = conversations[source] ?? { lastUnreadSeq: 0, unread: [] };
-          conversations[source] = { ...prev, ...meta, unread: prev.unread };
+          const mergedLastUnreadSeq = Math.max(prev.lastUnreadSeq, Number(meta.lastUnreadSeq) || 0);
+          conversations[source] = { ...prev, ...meta, lastUnreadSeq: mergedLastUnreadSeq, unread: prev.unread };
         } catch {}
       }
       for (const r of db.prepare('SELECT * FROM reminders WHERE stage < 3 ORDER BY source, seq').all() as Array<
