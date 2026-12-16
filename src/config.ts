@@ -924,7 +924,7 @@ export function readRoleCard(
 export function buildSystemPrompt(
   rootDir: string,
   cfg: CompanionConfig,
-  options: { includeExtended?: boolean; extraAppendix?: string } = {},
+  options: { includeExtended?: boolean; extraAppendix?: string; corePromptRootDir?: string } = {},
 ): {
   prompt: string;
   coreBytes: number;
@@ -937,7 +937,8 @@ export function buildSystemPrompt(
 } {
   let core = '';
   try {
-    let raw = fs.readFileSync(path.join(rootDir, 'prompts', 'core.md'), 'utf8');
+    const coreRoot = options.corePromptRootDir ? path.resolve(options.corePromptRootDir) : rootDir;
+    let raw = fs.readFileSync(path.join(coreRoot, 'prompts', 'core.md'), 'utf8');
     if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
     core = raw.trim();
   } catch {

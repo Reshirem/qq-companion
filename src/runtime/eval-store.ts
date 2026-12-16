@@ -125,6 +125,32 @@ export interface EvalModelSummary {
 }
 
 const VALID_REVIEW_TAGS = new Set<ReviewTag>(['', 'ok', 'refusal', 'ooc', 'typo', 'drift']);
+const HEX_SHA_RE = /^[a-f0-9]{4,40}$/;
+
+/**
+ * Bidirectional git SHA prefix filter: supports 7-char stored hashes queried by 7/8/40-char SHAs
+ * as well as 40-char stored hashes queried by short prefixes, without SQL LIKE wildcard injection.
+ */
+function appendGitCommitFilter(
+  where: string[],
+  params: Array<string | number>,
+  rawCommit?: string,
+): void {
+  const q = String(rawCommit ?? '').trim().toLowerCase();
+  if (!q) return;
+  if (HEX_SHA_RE.test(q)) {
+    where.push(
+      `git_commit != '' AND (
+        (LENGTH(git_commit) >= ? AND SUBSTR(LOWER(git_commit), 1, ?) = ?)
+        OR (LENGTH(git_commit) >= 4 AND LENGTH(git_commit) < ? AND SUBSTR(?, 1, LENGTH(git_commit)) = LOWER(git_commit))
+      )`,
+    );
+    params.push(q.length, q.length, q, q.length, q);
+    return;
+  }
+  where.push("git_commit != '' AND LENGTH(git_commit) >= ? AND SUBSTR(LOWER(git_commit), 1, ?) = ?");
+  params.push(q.length, q.length, q);
+}
 
 const REFUSAL_PATTERNS: readonly RegExp[] = [
   /我(?:无法|不能|不便|不可以)(?:协助|生成|提供|满足|参与|编写|描写|输出|继续)/,
@@ -410,8 +436,7 @@ export class EvalStore {
       params.push(filter.brainEngine);
     }
     if (filter.gitCommit) {
-      where.push('git_commit LIKE ?');
-      params.push(`${filter.gitCommit.trim()}%`);
+      appendGitCommitFilter(where, params, filter.gitCommit);
     }
     if (filter.roleHash) {
       where.push('role_hash = ?');
@@ -499,8 +524,7 @@ export class EvalStore {
     const where = ["id > ?", "trigger IN ('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought')"];
     const params: Array<string | number> = [Math.max(0, Math.floor(afterId))];
     if (filter?.gitCommit) {
-      where.push('git_commit LIKE ?');
-      params.push(`${filter.gitCommit.trim()}%`);
+      appendGitCommitFilter(where, params, filter.gitCommit);
     }
     if (filter?.roleHash) {
       where.push('role_hash = ?');

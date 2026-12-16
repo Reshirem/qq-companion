@@ -243,3 +243,67 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
 
   store.close();
 });
+
+test('EvalStore matches gitCommit prefixes bidirectionally and blocks LIKE wildcard injection', () => {
+  const store = new EvalStore(':memory:');
+  const baseUsage = {
+    inputTokens: 100,
+    cachedReadTokens: 0,
+    outputTokens: 20,
+    reasoningTokens: 0,
+    costUsdTicks: 0,
+    apiDurationMs: 100,
+  };
+  const record = (turnId: string, trigger: 'qq-p1' | 'qq-p2' | 'qq-p3' | 'webui' | 'evolution', gitCommit: string) =>
+    store.recordTurn({
+      turnId,
+      sessionId: 's-sha',
+      trigger,
+      gitCommit,
+      roleHash: '73a0e18762c3',
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+      roleName: '小热狗',
+      promptPreview: turnId,
+      assistantText: 'ok',
+      thinkingText: '',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      errorText: '',
+      durationMs: 200,
+      usage: baseUsage,
+    });
+
+  record('t-short-fg', 'qq-p1', '8c82557');
+  record('t-short-evo', 'evolution', '8c82557');
+  record('t-full-fg', 'webui', '52d9b130fcd0a9a1b9fd7ea836f35f5ec7caf4f9');
+  record('t-empty-fg', 'qq-p2', '');
+  record('t-tiny-fg', 'qq-p3', '8');
+
+  // 7-char stored hash matches shorter, equal, 8-char, 40-char, and uppercase SHA queries
+  for (const q of ['8c82', '8c82557', '8c82557f', '8c82557f42a385adc58c783eeebeca924cb8553a', '8C82557F']) {
+    assert.equal(store.listTurns({ gitCommit: q }).total, 2, `listTurns should match 7-char stored SHA for ${q}`);
+    assert.equal(
+      store.countForegroundTurnsSince(0, { gitCommit: q, roleHash: '73a0e18762c3' }),
+      1,
+      `countForegroundTurnsSince should count only foreground turn for ${q}`,
+    );
+  }
+
+  // 40-char stored hash matches 7-char, 8-char, and 40-char SHA queries
+  for (const q of ['52d9b13', '52d9b130', '52d9b130fcd0a9a1b9fd7ea836f35f5ec7caf4f9']) {
+    assert.equal(store.listTurns({ gitCommit: q }).total, 1, `listTurns should match 40-char stored SHA for ${q}`);
+    assert.equal(store.countForegroundTurnsSince(0, { gitCommit: q }), 1);
+  }
+
+  // Distinct SHAs, wildcard characters, and malformed suffixes must never match
+  for (const bad of ['8c82558', '8c82558f', '%', '8c8255_', '8c82557%', '8c82557xyz']) {
+    assert.equal(store.listTurns({ gitCommit: bad }).total, 0, `listTurns must reject ${bad}`);
+    assert.equal(store.countForegroundTurnsSince(0, { gitCommit: bad }), 0, `countForegroundTurnsSince must reject ${bad}`);
+  }
+
+  // Whitespace-only commit filter is ignored
+  assert.equal(store.listTurns({ gitCommit: '   ' }).total, 5);
+
+  store.close();
+});

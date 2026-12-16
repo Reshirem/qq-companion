@@ -455,7 +455,10 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         const activeRole = String(body.activeRole ?? '').trim();
         const resetSession = body.resetSession === true;
         const nextCfg: CompanionConfig = { ...cfg, activeRole };
-        const built = buildSystemPrompt(deps.rootDir, nextCfg, { includeExtended: true });
+        const built = buildSystemPrompt(deps.rootDir, nextCfg, {
+          includeExtended: true,
+          extraAppendix: deps.extensionRegistry.buildSkillIndexPrompt(),
+        });
         const status = await deps.runtime.reloadSystemPrompt(
           {
             systemPrompt: built.prompt,
@@ -478,7 +481,10 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       }
 
       if (req.method === 'POST' && pathname === '/api/runtime/session/reset') {
-        const built = buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true });
+        const built = buildSystemPrompt(deps.rootDir, cfg, {
+          includeExtended: true,
+          extraAppendix: deps.extensionRegistry.buildSkillIndexPrompt(),
+        });
         const status = await deps.runtime.reloadSystemPrompt(
           {
             systemPrompt: built.prompt,

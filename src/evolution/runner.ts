@@ -32,6 +32,7 @@ import type { BrainManager, BrainMcpSnapshot } from '../runtime/brain-manager.ts
 import { fetchAgyUsage, type AgyUsageSnapshot } from '../runtime/drivers/agy-brain.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import { callRoutineChatCompletion } from '../runtime/llm-providers.ts';
+import { ExtensionRegistry } from '../extensions/registry.ts';
 import type { MemoryStore } from '../memory/store.ts';
 import {
   CRASH_RECOVERY_REL,
@@ -96,6 +97,7 @@ export interface EvolutionRunnerOptions {
   getSecrets?: () => readonly string[];
   brainManager: BrainManager;
   getMcpSnapshot: (actor: 'foreground' | 'evolution') => BrainMcpSnapshot;
+  getSkillIndexAppendix?: () => string;
   evolutionStore: EvolutionStore;
   lifeStore: LifeStore;
   memoryStore?: MemoryStore;
@@ -108,6 +110,7 @@ export interface EvolutionRunnerOptions {
   waitForForegroundIdle?: (timeoutMs?: number) => Promise<void>;
   onRequestDeployRestart?: () => void;
   fetchUsageImpl?: typeof fetchAgyUsage;
+  verifyRepositoryImpl?: typeof verifyRepository;
   now?: () => number;
   tickMs?: number;
 }
@@ -133,6 +136,7 @@ export class EvolutionRunner extends EventEmitter {
   private readonly nowFn: () => number;
   private readonly tickMs: number;
   private readonly fetchUsageFn: typeof fetchAgyUsage;
+  private readonly verifyRepositoryFn: typeof verifyRepository;
 
   private started = false;
   private running = false;
@@ -160,6 +164,17 @@ export class EvolutionRunner extends EventEmitter {
     this.nowFn = options.now ?? (() => Date.now());
     this.tickMs = Math.max(200, options.tickMs ?? 30_000);
     this.fetchUsageFn = options.fetchUsageImpl ?? fetchAgyUsage;
+    this.verifyRepositoryFn = options.verifyRepositoryImpl ?? verifyRepository;
+  }
+
+  private resolveSkillIndexAppendix(overrideRootDir?: string): string {
+    if (overrideRootDir) {
+      return new ExtensionRegistry(overrideRootDir).buildSkillIndexPrompt();
+    }
+    if (this.opts.getSkillIndexAppendix) {
+      return this.opts.getSkillIndexAppendix();
+    }
+    return new ExtensionRegistry(this.opts.rootDir).buildSkillIndexPrompt();
   }
 
   private getPaused(): boolean {
@@ -386,7 +401,7 @@ export class EvolutionRunner extends EventEmitter {
     for (const run of observing) {
       const observedTurns = this.opts.evalStore
         ? this.opts.evalStore.countForegroundTurnsSince(run.startTurnId, {
-            gitCommit: run.appliedCommit ? run.appliedCommit.slice(0, 8) : undefined,
+            gitCommit: run.appliedCommit || undefined,
             roleHash: run.targetRoleHash || undefined,
           })
         : 0;
@@ -522,7 +537,10 @@ export class EvolutionRunner extends EventEmitter {
 
   private async executeDelegateTask(task: DelegateTaskRow, profile: BrainProfileConfig): Promise<void> {
     const cfg = this.opts.getConfig();
-    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, { includeExtended: false });
+    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
+      includeExtended: false,
+      extraAppendix: this.resolveSkillIndexAppendix(),
+    });
     const mcp = this.opts.getMcpSnapshot('evolution');
     const brain = this.opts.brainManager.createEphemeralBrain({
       profile,
@@ -615,7 +633,7 @@ export class EvolutionRunner extends EventEmitter {
       for (const r of observingRuns) {
         const turnsSince = this.opts.evalStore
           ? this.opts.evalStore.countForegroundTurnsSince(r.startTurnId, {
-              gitCommit: r.appliedCommit ? r.appliedCommit.slice(0, 8) : undefined,
+              gitCommit: r.appliedCommit || undefined,
               roleHash: r.targetRoleHash || undefined,
             })
           : 0;
@@ -688,7 +706,10 @@ export class EvolutionRunner extends EventEmitter {
     const beforeReadyIds = new Set(
       this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: t0 }).map((t) => t.id),
     );
-    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, { includeExtended: false });
+    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
+      includeExtended: false,
+      extraAppendix: this.resolveSkillIndexAppendix(),
+    });
     const mcp = this.opts.getMcpSnapshot('evolution');
     const brain = this.opts.brainManager.createEphemeralBrain({
       profile: resolved.profile,
@@ -870,7 +891,7 @@ export class EvolutionRunner extends EventEmitter {
     } else if (input.targetDir) {
       targetDir = path.resolve(this.opts.rootDir, input.targetDir);
     }
-    return await verifyRepository({
+    return await this.verifyRepositoryFn({
       targetDir,
       baseCommit,
       runDryBoot: input.runDryBoot !== false,
@@ -889,7 +910,10 @@ export class EvolutionRunner extends EventEmitter {
       if (run.snapshotDir) restoreNonGitSnapshot({ rootDir: this.opts.rootDir, snapshotDir: run.snapshotDir });
       throw new Error(check.reason);
     }
-    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, { includeExtended: true });
+    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
+      includeExtended: true,
+      extraAppendix: this.resolveSkillIndexAppendix(),
+    });
     const now = this.nowFn();
     const updated = this.opts.evolutionStore.updateRun(run.id, {
       appliedCommit: getGitHead(this.opts.rootDir),
@@ -914,7 +938,7 @@ export class EvolutionRunner extends EventEmitter {
     }
 
     // 1. Mandatory full offline verification inside isolated worktree
-    const verify = await verifyRepository({
+    const verify = await this.verifyRepositoryFn({
       targetDir: run.worktreeDir,
       baseCommit: run.baseCommit,
       runDryBoot: true,
@@ -958,7 +982,12 @@ export class EvolutionRunner extends EventEmitter {
     await this.opts.waitForForegroundIdle?.(30_000);
 
     const cfg = this.opts.getConfig();
-    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, { includeExtended: true });
+    const worktreeTouchedExtensions = committed.filesChanged.some((f) => f.startsWith('extensions/'));
+    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
+      includeExtended: true,
+      corePromptRootDir: run.worktreeDir,
+      extraAppendix: this.resolveSkillIndexAppendix(worktreeTouchedExtensions ? run.worktreeDir : undefined),
+    });
     const now = this.nowFn();
     this.opts.evolutionStore.updateRun(run.id, {
       appliedCommit: committed.commit,

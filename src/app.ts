@@ -243,6 +243,7 @@ const evolutionRunner = new EvolutionRunner({
   getSecrets,
   brainManager: runtime,
   getMcpSnapshot,
+  getSkillIndexAppendix: () => extensionRegistry.buildSkillIndexPrompt(),
   evolutionStore,
   lifeStore,
   memoryStore,

@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { loadConfig } from '../src/config.ts';
+import { buildSystemPrompt, loadConfig } from '../src/config.ts';
 import {
   createNonGitSnapshot,
   ensureIdentityAnchor,
@@ -13,8 +13,10 @@ import {
 } from '../src/evolution/identity-anchor.ts';
 import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
+import { getGitHead, removeEvolutionWorktree, runGit } from '../src/evolution/worktree.ts';
 import { ExtensionRegistry } from '../src/extensions/registry.ts';
 import { LifeStore } from '../src/life/store.ts';
+import { computeRoleHash } from '../src/runtime/brain.ts';
 import { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
@@ -355,6 +357,229 @@ test('EvolutionRunner anchors initial error cursor baseline to skip legacy error
     evalStore.close();
     lifeStore.close();
     evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EvolutionRunner aligns targetRoleHash with extension skill index and worktree core.md/extensions, and counts 7-char eval commits against 40-char appliedCommit', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-obs-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let now = Date.parse('2026-12-16T10:00:00Z');
+
+  // Bootstrap a real temporary git repo with tracked prompts/core.md + extensions/ and gitignored roles/*.md + state/
+  assert.equal(runGit(tmpDir, ['init']).ok, true);
+  assert.equal(runGit(tmpDir, ['config', 'user.name', 'test-runner']).ok, true);
+  assert.equal(runGit(tmpDir, ['config', 'user.email', 'test@local']).ok, true);
+  fs.writeFileSync(path.join(tmpDir, '.gitignore'), 'state/\n/roles/*.md\n', 'utf8');
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'extensions', 'ping'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '初始核心指令 v1', 'utf8');
+  fs.writeFileSync(
+    path.join(tmpDir, 'extensions', 'ping', 'extension.json'),
+    JSON.stringify({ id: 'ping', name: 'Ping 技能', description: '基础连通检测', enabled: true, trust: 'all' }, null, 2),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(tmpDir, 'extensions', 'ping', 'SKILL.md'), '# Ping\n测试技能文档', 'utf8');
+  assert.equal(runGit(tmpDir, ['add', '-A']).ok, true);
+  assert.equal(runGit(tmpDir, ['commit', '-m', 'init']).ok, true);
+
+  // Non-Git role cards live only in main rootDir (excluded from worktree checkout by .gitignore)
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n基础人设', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.ext.md'), '扩展人设补充', 'utf8');
+
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' };
+  cfg.evolution.enabled = true;
+  cfg.evolution.allowCuriosityProactive = false;
+  cfg.evolution.autoTriggerOnErrors = 0;
+  ensureIdentityAnchor(tmpDir, { activeRole: '小测', ownerQQ: '88888' });
+
+  const extensionRegistry = new ExtensionRegistry(tmpDir);
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const shortHead = getGitHead(tmpDir, true);
+  assert.ok(shortHead.length >= 7);
+
+  const fgBuilt = buildSystemPrompt(tmpDir, cfg, {
+    includeExtended: true,
+    extraAppendix: extensionRegistry.buildSkillIndexPrompt(),
+  });
+  const fgBuiltWithoutSkills = buildSystemPrompt(tmpDir, cfg, { includeExtended: true });
+  const expectedFgRoleHash = computeRoleHash(fgBuilt.prompt);
+  assert.notEqual(expectedFgRoleHash, computeRoleHash(fgBuiltWithoutSkills.prompt));
+
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: extensionRegistry.getSkillLinks(), trustedExtensionIds: [] }),
+    initialPrompt: {
+      systemPrompt: fgBuilt.prompt,
+      roleName: fgBuilt.roleName,
+      coreBytes: fgBuilt.coreBytes,
+      roleBytes: fgBuilt.roleBytes,
+      coreOverBudget: fgBuilt.coreOverBudget,
+    },
+    gitCommit: shortHead,
+    evalStore,
+  });
+
+  let reviewTriggerAttempts = 0;
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: extensionRegistry.getSkillLinks(), trustedExtensionIds: [] }),
+    getSkillIndexAppendix: () => extensionRegistry.buildSkillIndexPrompt(),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
+    fetchUsageImpl: async () => {
+      reviewTriggerAttempts += 1;
+      return {
+        ok: true,
+        fetchedAt: now,
+        cached: false,
+        model: 'gemini-4-neon-xhigh',
+        targetGroupId: 'gemini',
+        thresholds: { min5hPct: 25, minWeeklyPct: 15 },
+        groups: [],
+        targetGroup: {
+          groupId: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [],
+          pct5h: 10,
+          reset5h: new Date(now + 3600_000).toISOString(),
+          reset5hLabel: '19:00',
+          pctWeekly: 50,
+          resetWeekly: '',
+          resetWeeklyLabel: '',
+          below5h: true,
+          belowWeekly: false,
+          belowThreshold: true,
+          warningText: 'mock quota pause',
+        },
+      };
+    },
+    now: () => now,
+    tickMs: 60_000,
+  });
+
+  const recordFgTurn = (turnId: string, gitCommit: string, roleHash: string) =>
+    evalStore.recordTurn({
+      turnId,
+      sessionId: 's-fg',
+      trigger: 'qq-p1',
+      gitCommit,
+      roleHash,
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+      roleName: '小测',
+      promptPreview: turnId,
+      assistantText: 'ok',
+      thinkingText: '',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      errorText: '',
+      durationMs: 300,
+      usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 5, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 200 },
+    });
+
+  let createdWorktreeDir = '';
+  let createdWorktreeBranch = '';
+  try {
+    // 1. Hot-reload observing run includes extension skill index in targetRoleHash and counts 7-char eval_turns against 40-char appliedCommit
+    const gHot = evoStore.createGoal({ title: '测试技能索引与观测计数对齐', kind: 'bugfix', trustOrigin: 'trusted' });
+    const hotStarted = runner.beginRun({
+      goalId: gHot.id,
+      mode: 'hot_reload',
+      acceptanceCriteria: '2 次前台回合后自动触发观测期满复盘',
+      observationMinTurns: 2,
+    });
+    const hotObs = await runner.markHotReloadObserving(hotStarted.run.id);
+    assert.equal(hotObs.targetRoleHash, expectedFgRoleHash);
+    assert.equal(hotObs.appliedCommit.length, 40);
+
+    runner.start();
+    evoStore.setMeta('next_wake_at', String(now));
+    recordFgTurn('fg-1', shortHead, expectedFgRoleHash);
+    await runner.tick();
+    assert.equal(reviewTriggerAttempts, 0);
+
+    // Reaching observationMinTurns=2 with 7-char gitCommit must trigger due-review turn
+    recordFgTurn('fg-2', shortHead, expectedFgRoleHash);
+    evoStore.setMeta('next_wake_at', String(now));
+    await runner.tick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reviewTriggerAttempts, 1);
+
+    await runner.reviewRun({ runId: hotObs.id, decision: 'kept', evidence: '完成 hot_reload 观测计数验证' });
+
+    // 2. Worktree deploy computes targetRoleHash using worktree prompts/core.md + worktree extensions/ + main non-Git roles/
+    const gWt = evoStore.createGoal({ title: '测试 worktree 合并前 targetRoleHash 计算', kind: 'refactor', trustOrigin: 'trusted' });
+    const wtStarted = runner.beginRun({
+      goalId: gWt.id,
+      mode: 'worktree',
+      acceptanceCriteria: 'worktree 修改 core.md 与 extensions 后 targetRoleHash 精确匹配合并后前台 prompt',
+      observationMinTurns: 2,
+    });
+    createdWorktreeDir = wtStarted.worktreeDir;
+    createdWorktreeBranch = wtStarted.run.worktreeBranch;
+
+    fs.writeFileSync(path.join(wtStarted.worktreeDir, 'prompts', 'core.md'), '新版核心指令 v2', 'utf8');
+    fs.mkdirSync(path.join(wtStarted.worktreeDir, 'extensions', 'clock'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wtStarted.worktreeDir, 'extensions', 'clock', 'extension.json'),
+      JSON.stringify({ id: 'clock', name: 'Clock 技能', description: '时钟工具', enabled: true, trust: 'all' }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(wtStarted.worktreeDir, 'extensions', 'clock', 'SKILL.md'), '# Clock\n报时技能', 'utf8');
+
+    const deployRes = await runner.deployWorktreeRun({
+      runId: wtStarted.run.id,
+      commitMessage: 'feat: update core prompt and add clock skill',
+    });
+    assert.equal(deployRes.ok, true);
+    assert.ok(deployRes.commit && deployRes.commit.length === 40);
+
+    const wtRun = evoStore.getRun(wtStarted.run.id)!;
+    const postMergeSkillAppendix = new ExtensionRegistry(wtStarted.worktreeDir).buildSkillIndexPrompt();
+    const expectedPostMergePrompt = buildSystemPrompt(tmpDir, cfg, {
+      includeExtended: true,
+      corePromptRootDir: wtStarted.worktreeDir,
+      extraAppendix: postMergeSkillAppendix,
+    });
+    assert.ok(expectedPostMergePrompt.prompt.includes('新版核心指令 v2'));
+    assert.ok(expectedPostMergePrompt.prompt.includes('扩展人设补充'));
+    assert.ok(expectedPostMergePrompt.prompt.includes('clock'));
+    assert.equal(wtRun.targetRoleHash, computeRoleHash(expectedPostMergePrompt.prompt));
+    assert.notEqual(wtRun.targetRoleHash, expectedFgRoleHash);
+
+    // Foreground turns stamped with 7-char short SHA of the new commit + post-merge roleHash match wtRun
+    const newShortSha = wtRun.appliedCommit.slice(0, 7);
+    recordFgTurn('fg-wt-1', newShortSha, wtRun.targetRoleHash);
+    recordFgTurn('fg-wt-2', newShortSha, wtRun.targetRoleHash);
+    assert.equal(
+      evalStore.countForegroundTurnsSince(wtRun.startTurnId, {
+        gitCommit: wtRun.appliedCommit,
+        roleHash: wtRun.targetRoleHash,
+      }),
+      2,
+    );
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    if (createdWorktreeDir) {
+      removeEvolutionWorktree(tmpDir, createdWorktreeDir, createdWorktreeBranch || undefined);
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
