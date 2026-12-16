@@ -11,11 +11,12 @@ export type EvalTrigger =
   | 'qq-p3'
   | 'decision-gate'
   | 'solo-life'
+  | 'evolution'
+  | 'delegate'
+  | 'crash-recovery'
   | 'memory-consolidate'
-  | 'prompt-optimize'
   | 'self-intent'
   | 'self-thought'
-  | 'dev-done'
   | 'idle'
   | 'smoke';
 export type ReviewTag = '' | 'ok' | 'refusal' | 'ooc' | 'typo' | 'drift';
@@ -49,6 +50,10 @@ export interface EvalTurnInput {
   createdAt?: string;
   sessionId: string;
   trigger: EvalTrigger;
+  brainEngine?: string;
+  trustTier?: string;
+  gitCommit?: string;
+  roleHash?: string;
   model: string;
   reasoningEffort: string;
   roleName: string;
@@ -68,6 +73,10 @@ export interface EvalTurnRow {
   createdAt: string;
   sessionId: string;
   trigger: EvalTrigger;
+  brainEngine: string;
+  trustTier: string;
+  gitCommit: string;
+  roleHash: string;
   model: string;
   reasoningEffort: string;
   roleName: string;
@@ -75,6 +84,8 @@ export interface EvalTurnRow {
   assistantText: string;
   thinkingText: string;
   toolCalls: RecordedToolCall[];
+  toolCallCount: number;
+  toolFailCount: number;
   stopReason: string;
   errorText: string;
   durationMs: number;
@@ -89,8 +100,13 @@ export interface EvalListFilter {
   model?: string;
   effort?: string;
   trigger?: string;
+  brainEngine?: string;
+  gitCommit?: string;
+  roleHash?: string;
   flag?: string;
   reviewTag?: string;
+  afterId?: number;
+  excludeTriggers?: readonly string[];
   q?: string;
   limit?: number;
   offset?: number;
@@ -166,20 +182,33 @@ function parseJsonArray<T>(raw: unknown): T[] {
   }
 }
 
+function isToolCallFailed(t: RecordedToolCall): boolean {
+  return Boolean(t.error) || t.status === 'failed' || t.status === 'error';
+}
+
 function mapRow(row: Record<string, unknown>): EvalTurnRow {
+  const toolCalls = parseJsonArray<RecordedToolCall>(row.tool_calls_json);
+  const storedCount = Number(row.tool_call_count ?? 0);
+  const storedFailCount = Number(row.tool_fail_count ?? 0);
   return {
     id: Number(row.id),
     turnId: String(row.turn_id ?? ''),
     createdAt: String(row.created_at ?? ''),
     sessionId: String(row.session_id ?? ''),
     trigger: String(row.trigger ?? 'webui') as EvalTrigger,
+    brainEngine: String(row.brain_engine ?? 'grok'),
+    trustTier: String(row.trust_tier ?? 'trusted'),
+    gitCommit: String(row.git_commit ?? ''),
+    roleHash: String(row.role_hash ?? ''),
     model: String(row.model ?? ''),
     reasoningEffort: String(row.reasoning_effort ?? ''),
     roleName: String(row.role_name ?? ''),
     promptPreview: String(row.prompt_preview ?? ''),
     assistantText: String(row.assistant_text ?? ''),
     thinkingText: String(row.thinking_text ?? ''),
-    toolCalls: parseJsonArray<RecordedToolCall>(row.tool_calls_json),
+    toolCalls,
+    toolCallCount: storedCount > 0 ? storedCount : toolCalls.length,
+    toolFailCount: storedFailCount > 0 ? storedFailCount : toolCalls.filter(isToolCallFailed).length,
     stopReason: String(row.stop_reason ?? ''),
     errorText: String(row.error_text ?? ''),
     durationMs: Number(row.duration_ms ?? 0),
@@ -209,6 +238,7 @@ export class EvalStore {
     this.getSecrets = getSecrets;
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS eval_turns (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         turn_id TEXT UNIQUE NOT NULL,
@@ -238,10 +268,23 @@ export class EvalStore {
       CREATE INDEX IF NOT EXISTS idx_eval_turns_created ON eval_turns(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_eval_turns_model ON eval_turns(model);
     `);
-    const cols = this.db.prepare('PRAGMA table_info(eval_turns)').all() as Array<{ name?: string }>;
-    if (!cols.some((c) => c.name === 'review_updated_at')) {
-      this.db.exec('ALTER TABLE eval_turns ADD COLUMN review_updated_at INTEGER NOT NULL DEFAULT 0');
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(eval_turns)').all() as Array<{ name?: string }>)
+        .map((c) => String(c.name ?? '')),
+    );
+    const migrations: Array<[string, string]> = [
+      ['review_updated_at', 'ALTER TABLE eval_turns ADD COLUMN review_updated_at INTEGER NOT NULL DEFAULT 0'],
+      ['brain_engine', "ALTER TABLE eval_turns ADD COLUMN brain_engine TEXT NOT NULL DEFAULT 'grok'"],
+      ['trust_tier', "ALTER TABLE eval_turns ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'trusted'"],
+      ['git_commit', "ALTER TABLE eval_turns ADD COLUMN git_commit TEXT NOT NULL DEFAULT ''"],
+      ['role_hash', "ALTER TABLE eval_turns ADD COLUMN role_hash TEXT NOT NULL DEFAULT ''"],
+      ['tool_call_count', 'ALTER TABLE eval_turns ADD COLUMN tool_call_count INTEGER NOT NULL DEFAULT 0'],
+      ['tool_fail_count', 'ALTER TABLE eval_turns ADD COLUMN tool_fail_count INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [col, ddl] of migrations) {
+      if (!cols.has(col)) this.db.exec(ddl);
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_eval_turns_commit ON eval_turns(git_commit)');
   }
 
   recordTurn(input: EvalTurnInput): EvalTurnRow {
@@ -251,34 +294,65 @@ export class EvalStore {
     const assistantText = redactText(input.assistantText, secrets).slice(0, 32000);
     const thinkingText = redactText(input.thinkingText, secrets).slice(0, 16000);
     const errorText = redactText(input.errorText, secrets).slice(0, 2000);
-    const toolCalls = input.toolCalls.slice(0, 40).map((t) => ({
-      ...t,
-      inputPreview: t.inputPreview ? redactText(t.inputPreview, secrets).slice(0, 1200) : undefined,
-      error: t.error ? redactText(t.error, secrets).slice(0, 400) : undefined,
-    }));
+    const rawToolCalls = Array.isArray(input.toolCalls) ? input.toolCalls : [];
+    const toolCallCount = rawToolCalls.length;
+    const toolFailCount = rawToolCalls.filter(isToolCallFailed).length;
+
+    // Compute flags on the COMPLETE un-truncated toolCalls array so 41st+ tool failures are never dropped.
     const flags = detectTurnFlags({
       trigger: input.trigger,
       assistantText,
       stopReason: input.stopReason,
       errorText,
-      toolCalls,
+      toolCalls: rawToolCalls,
       durationMs: input.durationMs,
+    });
+
+    // Preserve up to 500 tool calls; always retain full previews for failed calls and first 60 calls.
+    const MAX_STORED_TOOLS = 500;
+    let selectedCalls = rawToolCalls;
+    if (rawToolCalls.length > MAX_STORED_TOOLS) {
+      const failedSet = new Set<number>();
+      rawToolCalls.forEach((t, idx) => {
+        if (isToolCallFailed(t)) failedSet.add(idx);
+      });
+      const kept: RecordedToolCall[] = [];
+      for (let i = 0; i < rawToolCalls.length && kept.length < MAX_STORED_TOOLS; i++) {
+        if (failedSet.has(i) || i < 200 || i >= rawToolCalls.length - 250) {
+          kept.push(rawToolCalls[i]);
+        }
+      }
+      selectedCalls = kept;
+    }
+    const toolCalls = selectedCalls.map((t, idx) => {
+      const failed = isToolCallFailed(t);
+      const previewLimit = failed || idx < 60 ? 1200 : 240;
+      return {
+        ...t,
+        inputPreview: t.inputPreview ? redactText(t.inputPreview, secrets).slice(0, previewLimit) : undefined,
+        error: t.error ? redactText(t.error, secrets).slice(0, 400) : undefined,
+      };
     });
 
     const stmt = this.db.prepare(`
       INSERT INTO eval_turns (
-        turn_id, created_at, session_id, trigger, model, reasoning_effort, role_name,
-        prompt_preview, assistant_text, thinking_text, tool_calls_json,
+        turn_id, created_at, session_id, trigger, brain_engine, trust_tier, git_commit, role_hash,
+        model, reasoning_effort, role_name,
+        prompt_preview, assistant_text, thinking_text, tool_calls_json, tool_call_count, tool_fail_count,
         stop_reason, error_text, duration_ms,
         input_tokens, cached_read_tokens, output_tokens, reasoning_tokens,
         cost_usd_ticks, api_duration_ms, flags_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
       input.turnId,
       createdAt,
       input.sessionId,
       input.trigger,
+      String(input.brainEngine ?? 'grok').trim() || 'grok',
+      String(input.trustTier ?? 'trusted').trim() || 'trusted',
+      String(input.gitCommit ?? '').trim().slice(0, 40),
+      String(input.roleHash ?? '').trim().slice(0, 32),
       input.model,
       input.reasoningEffort,
       input.roleName,
@@ -286,6 +360,8 @@ export class EvalStore {
       assistantText,
       thinkingText,
       JSON.stringify(toolCalls),
+      toolCallCount,
+      toolFailCount,
       input.stopReason,
       errorText,
       Math.max(0, Math.round(input.durationMs)),
@@ -328,6 +404,29 @@ export class EvalStore {
     if (filter.trigger) {
       where.push('trigger = ?');
       params.push(filter.trigger);
+    }
+    if (filter.brainEngine) {
+      where.push('brain_engine = ?');
+      params.push(filter.brainEngine);
+    }
+    if (filter.gitCommit) {
+      where.push('git_commit LIKE ?');
+      params.push(`${filter.gitCommit.trim()}%`);
+    }
+    if (filter.roleHash) {
+      where.push('role_hash = ?');
+      params.push(filter.roleHash.trim());
+    }
+    if (typeof filter.afterId === 'number' && filter.afterId > 0) {
+      where.push('id > ?');
+      params.push(Math.floor(filter.afterId));
+    }
+    if (filter.excludeTriggers?.length) {
+      const clean = filter.excludeTriggers.map((t) => String(t).trim()).filter(Boolean);
+      if (clean.length) {
+        where.push(`trigger NOT IN (${clean.map(() => '?').join(', ')})`);
+        params.push(...clean);
+      }
     }
     if (filter.flag) {
       where.push('flags_json LIKE ?');
@@ -378,14 +477,14 @@ export class EvalStore {
     return Number(row?.m ?? 0);
   }
 
-  /** Completed WebUI direct chats and regular solo-life turns for consolidating self.md without duplicating text. */
+  /** Completed WebUI direct chats and autonomous/solo turns for consolidating self.md without duplicating text. */
   listSelfTurnsSince(afterId: number, limit = 60): EvalTurnRow[] {
     const safeLimit = Math.min(200, Math.max(1, Math.round(limit)));
     const rows = this.db
       .prepare(
         `SELECT * FROM eval_turns
          WHERE id > ?
-           AND trigger IN ('webui', 'solo-life')
+           AND trigger IN ('webui', 'solo-life', 'evolution', 'delegate')
            AND LOWER(stop_reason) NOT IN ('error', 'canceled', 'cancelled')
            AND error_text = ''
          ORDER BY id ASC
@@ -395,44 +494,35 @@ export class EvalStore {
     return rows.map(mapRow);
   }
 
-  /** Foreground turns newer than afterId plus retroactively reviewed older turns (excludes decision-gate). */
-  listTurnsForOptimization(options: { afterId: number; sinceReviewUpdatedAt?: number; limit?: number }): {
-    newTurns: EvalTurnRow[];
-    newlyReviewed: EvalTurnRow[];
-  } {
-    const afterId = Math.max(0, Math.floor(options.afterId));
-    const sinceReview = Math.max(0, Math.floor(options.sinceReviewUpdatedAt ?? 0));
-    const safeLimit = Math.min(200, Math.max(1, Math.round(options.limit ?? 120)));
-    const eligible = "('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought', 'dev-done')";
-    const newRows = this.db
-      .prepare(`SELECT * FROM eval_turns WHERE id > ? AND trigger IN ${eligible} ORDER BY id DESC LIMIT ?`)
-      .all(afterId, safeLimit) as Array<Record<string, unknown>>;
-    const reviewedRows =
-      sinceReview > 0
-        ? (this.db
-            .prepare(
-              `SELECT * FROM eval_turns
-               WHERE review_updated_at > ?
-                 AND (review_tag != '' OR review_note != '')
-                 AND trigger IN ${eligible}
-               ORDER BY review_updated_at DESC
-               LIMIT 40`,
-            )
-            .all(sinceReview) as Array<Record<string, unknown>>)
-        : (this.db
-            .prepare(
-              `SELECT * FROM eval_turns
-               WHERE id > ?
-                 AND (review_tag != '' OR review_note != '')
-                 AND trigger IN ${eligible}
-               ORDER BY id DESC
-               LIMIT 40`,
-            )
-            .all(afterId) as Array<Record<string, unknown>>);
-    return {
-      newTurns: newRows.map(mapRow).reverse(),
-      newlyReviewed: reviewedRows.map(mapRow),
-    };
+  /** Count foreground conversation turns since afterId (excluding decision-gate/compact/background). */
+  countForegroundTurnsSince(afterId: number, filter?: { gitCommit?: string; roleHash?: string }): number {
+    const where = ["id > ?", "trigger IN ('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought')"];
+    const params: Array<string | number> = [Math.max(0, Math.floor(afterId))];
+    if (filter?.gitCommit) {
+      where.push('git_commit LIKE ?');
+      params.push(`${filter.gitCommit.trim()}%`);
+    }
+    if (filter?.roleHash) {
+      where.push('role_hash = ?');
+      params.push(filter.roleHash.trim());
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM eval_turns WHERE ${where.join(' AND ')}`)
+      .get(...params) as { cnt?: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  /** Count recent error/tool-failed turns since afterId (used for friction-driven self-repair). */
+  countRecentErrorsSince(afterId: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM eval_turns
+         WHERE id > ?
+           AND trigger NOT IN ('decision-gate', 'compact', 'smoke')
+           AND (flags_json LIKE '%"error_stop"%' OR flags_json LIKE '%"tool_failed"%')`,
+      )
+      .get(Math.max(0, Math.floor(afterId))) as { cnt?: number };
+    return Number(row?.cnt ?? 0);
   }
 
   getStats(): { totalTurns: number; byModel: EvalModelSummary[] } {

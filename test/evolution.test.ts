@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadConfig } from '../src/config.ts';
+import {
+  createNonGitSnapshot,
+  ensureIdentityAnchor,
+  restoreNonGitSnapshot,
+  validateIdentityInvariant,
+} from '../src/evolution/identity-anchor.ts';
+import { EvolutionRunner } from '../src/evolution/runner.ts';
+import { EvolutionStore } from '../src/evolution/store.ts';
+import { LifeStore } from '../src/life/store.ts';
+import { BrainManager } from '../src/runtime/brain-manager.ts';
+import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
+import { EvalStore } from '../src/runtime/eval-store.ts';
+
+test('IdentityAnchor enforces immutable role/owner invariants and snapshots restore non-Git assets atomically', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-anchor-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'roles', '主角色.md'), '# 原始性格\n喜欢打游戏', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '原始核心', 'utf8');
+
+    const anchor = ensureIdentityAnchor(tmpDir, { activeRole: '主角色', ownerQQ: '88888' });
+    assert.equal(anchor.lockedRoleName, '主角色');
+    assert.equal(anchor.ownerQQ, '88888');
+    assert.equal(validateIdentityInvariant(tmpDir, { activeRole: '主角色', ownerQQ: '88888' }).ok, true);
+    assert.equal(validateIdentityInvariant(tmpDir, { activeRole: '猫娘', ownerQQ: '88888' }).ok, false);
+    assert.equal(validateIdentityInvariant(tmpDir, { activeRole: '主角色', ownerQQ: '99999' }).ok, false);
+
+    const snap = createNonGitSnapshot({ rootDir: tmpDir, runId: 'snap1', rolesDir: './roles', activeRole: '主角色' });
+    fs.writeFileSync(path.join(tmpDir, 'roles', '主角色.md'), '# 改坏后的性格', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '改坏后的核心', 'utf8');
+    restoreNonGitSnapshot({ rootDir: tmpDir, snapshotDir: snap.snapshotDir });
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'roles', '主角色.md'), 'utf8'), '# 原始性格\n喜欢打游戏');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'prompts', 'core.md'), 'utf8'), '原始核心');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EvolutionStore freezes acceptanceCriteria, renders EVOLUTION.md, and EvolutionRunner applies quota circuit-breaker, fallback, and graceful observation extension', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-run-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let now = Date.parse('2026-12-16T04:00:00Z');
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'claude-opus-5-5-high', reasoningEffort: 'high' };
+  cfg.evolution.enabled = true;
+  cfg.evolution.reserve5hPct = 25;
+  cfg.evolution.reserveWeeklyPct = 20;
+
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n初始人设', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
+  ensureIdentityAnchor(tmpDir, { activeRole: '小测', ownerQQ: '88888' });
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
+    gitCommit: 'abc1234',
+    evalStore,
+  });
+
+  const lowQuotaSnap: AgyUsageSnapshot = {
+    ok: true,
+    fetchedAt: now,
+    cached: false,
+    model: 'claude-opus-5-5-high',
+    targetGroupId: '3p',
+    thresholds: { min5hPct: 25, minWeeklyPct: 20 },
+    groups: [],
+    targetGroup: {
+      groupId: '3p',
+      name: 'Claude / GPT',
+      description: '',
+      buckets: [],
+      pct5h: 12,
+      reset5h: new Date(now + 2 * 3600_000).toISOString(),
+      reset5hLabel: '14:00',
+      pctWeekly: 55,
+      resetWeekly: '',
+      resetWeeklyLabel: '',
+      below5h: true,
+      belowWeekly: false,
+      belowThreshold: true,
+      warningText: 'Claude / GPT 5h 剩余 12% < 预留线 25%',
+    },
+  };
+
+  let hotReloads = 0;
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    onHotReload: async () => { hotReloads += 1; },
+    fetchUsageImpl: async () => lowQuotaSnap,
+    now: () => now,
+  });
+
+  try {
+    // 1. Goal persistence & EVOLUTION.md rendering
+    const g1 = evoStore.createGoal({
+      title: '给角色新增桌面监控器官',
+      kind: 'capability',
+      trustOrigin: 'trusted',
+      hypothesis: '群友常问我在干嘛，加个只读窗口探针',
+      nextStep: '在 extensions/ 创建 SKILL.md',
+    });
+    assert.ok(fs.existsSync(path.join(tmpDir, 'state', 'EVOLUTION.md')));
+    assert.ok(fs.readFileSync(path.join(tmpDir, 'state', 'EVOLUTION.md'), 'utf8').includes('给角色新增桌面监控器官'));
+
+    // 2. Quota circuit-breaker: below 25% with no fallback -> gracefully pauses until resetTime!
+    const blocked = await runner.resolveEffectiveBrain({ ignoreQuota: false });
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) {
+      assert.ok(blocked.reason.includes('12%'));
+      assert.ok(blocked.wakeAt > now + 3600_000);
+    }
+
+    // 3. Configure fallback brain -> automatically fails over to grok when agy quota is low!
+    cfg.brain.fallback = { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'medium' };
+    const failover = await runner.resolveEffectiveBrain({ ignoreQuota: false });
+    assert.equal(failover.ok, true);
+    if (failover.ok) {
+      assert.equal(failover.profile.engine, 'grok');
+    }
+
+    // 4. Begin hot_reload run (freezes acceptanceCriteria + snapshots role card), enter observing, extend window, then revert cleanly!
+    const started = runner.beginRun({
+      goalId: g1.id,
+      mode: 'hot_reload',
+      acceptanceCriteria: '至少 5 个相关回合无报错且复用成功',
+      observationMinTurns: 5,
+    });
+    assert.equal(started.run.acceptanceCriteria, '至少 5 个相关回合无报错且复用成功');
+
+    // Mutate role card during trial
+    fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n试用期新性格', 'utf8');
+    const observing = await runner.markHotReloadObserving(started.run.id);
+    assert.equal(observing.verdict, 'observing');
+
+    // Graceful observation extension (not mechanical revert when scenes are insufficient!)
+    const extRes = await runner.reviewRun({
+      runId: started.run.id,
+      decision: 'extend_window',
+      evidence: '过去 24h 仅触发 2 次相关场景且无负面反馈，顺延观察',
+      extendHours: 24,
+    });
+    assert.equal(extRes.run.verdict, 'observing');
+    assert.equal(extRes.run.extendedCount, 1);
+
+    // Explicit revert restores pre-trial non-Git role card snapshot & triggers hot-reload!
+    const revRes = await runner.reviewRun({
+      runId: started.run.id,
+      decision: 'revert',
+      evidence: '观测期发现语气生硬，撤回试用改动',
+    });
+    assert.equal(revRes.run.verdict, 'reverted');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'roles', '小测.md'), 'utf8'), '# 小测\n初始人设');
+    assert.equal(hotReloads, 1);
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

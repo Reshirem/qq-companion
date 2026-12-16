@@ -1,0 +1,88 @@
+import crypto from 'node:crypto';
+import type { EventEmitter } from 'node:events';
+import type { ReasoningEffort } from '../config.ts';
+import type { EvalTrigger, EvalTurnRow, TurnUsage } from './eval-store.ts';
+import type {
+  AcpStatusSnapshot,
+  ActiveTurnSnapshot,
+  AvailableModelOption,
+  ContextUsageSnapshot,
+  RuntimeConnectionState,
+} from './grok-acp.ts';
+
+export type BrainEngineId = 'grok' | 'agy' | 'native';
+export type TrustTier = 'trusted' | 'external';
+
+export interface BrainProfileConfig {
+  engine: BrainEngineId;
+  providerId: string;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+}
+
+export interface SystemPromptBundle {
+  systemPrompt: string;
+  roleName: string;
+  coreBytes: number;
+  roleBytes: number;
+  coreOverBudget: boolean;
+}
+
+export interface BrainTurnOptions {
+  trigger?: EvalTrigger;
+  trustTier?: TrustTier;
+  timeoutMs?: number;
+}
+
+export interface BrainTurnResult {
+  turnId: string;
+  text: string;
+  thinking: string;
+  stopReason: string;
+  usage: TurnUsage;
+  record: EvalTurnRow | null;
+}
+
+export interface BrainStatusSnapshot extends AcpStatusSnapshot {
+  engine: BrainEngineId;
+  providerId: string;
+  gitCommit: string;
+  roleHash: string;
+  trustTier: TrustTier;
+}
+
+export interface BrainRuntime extends EventEmitter {
+  readonly engine: BrainEngineId;
+  start(options?: { resetSession?: boolean }): Promise<void>;
+  stop(): void;
+  cancelTurn(): Promise<boolean>;
+  sendPrompt(text: string, options?: BrainTurnOptions): Promise<BrainTurnResult>;
+  reloadSystemPrompt(next: SystemPromptBundle, options?: { resetSession?: boolean }): Promise<BrainStatusSnapshot>;
+  setModel(
+    model: string,
+    reasoningEffort: ReasoningEffort,
+    options?: { forceRestart?: boolean; providerId?: string },
+  ): Promise<BrainStatusSnapshot>;
+  compact(guidance: string): Promise<EvalTurnRow | null>;
+  getStatus(): BrainStatusSnapshot;
+  getActiveTurn(): ActiveTurnSnapshot | null;
+  getPendingCarryover(): string;
+  setPendingCarryover(summary: string): void;
+}
+
+export type {
+  ActiveTurnSnapshot,
+  AvailableModelOption,
+  ContextUsageSnapshot,
+  RuntimeConnectionState,
+};
+
+export function computeRoleHash(systemPrompt: string): string {
+  return crypto.createHash('sha256').update(String(systemPrompt ?? ''), 'utf8').digest('hex').slice(0, 12);
+}
+
+export function normalizeBrainEngine(raw: unknown, fallback: BrainEngineId = 'grok'): BrainEngineId {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'grok' || s === 'agy' || s === 'native') return s;
+  return fallback;
+}

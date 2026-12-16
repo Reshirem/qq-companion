@@ -223,6 +223,18 @@ export async function handleQQRoutes(
       });
       return true;
     }
+    if (req.method === 'POST' && pathname === '/api/qq/history-readonly') {
+      const body = await ctx.readJsonBody(req);
+      const data = await ctx.qqChannel.inspectHistoryReadonly({
+        key: String(body.key ?? ''),
+        afterUnixSec: body.afterUnixSec !== undefined ? Number(body.afterUnixSec) : undefined,
+        anchorMessageId: body.anchorMessageId !== undefined ? String(body.anchorMessageId) : undefined,
+        count: body.count !== undefined ? Number(body.count) : undefined,
+        reverseOrder: body.reverseOrder === undefined ? undefined : Boolean(body.reverseOrder),
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
     if (req.method === 'POST' && pathname === '/api/qq/reconnect') {
       await ctx.qqChannel.syncLifecycle(true);
       ctx.sendJson(res, 200, { ok: true, qq: ctx.qqChannel.getStatus() });
@@ -435,19 +447,16 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 400, { error: '至少保留一个供应商配置' });
       return true;
     }
-    if (cfg.grok.providerId === id) {
-      ctx.sendJson(res, 400, { error: `供应商「${id}」正被主会话使用，请先在对话页切回其他渠道后再删除` });
+    if (cfg.brain.foreground.providerId === id || cfg.brain.evolution.providerId === id || cfg.grok.providerId === id) {
+      ctx.sendJson(res, 400, { error: `供应商「${id}」正被主脑或演进大脑使用，请先切换后再删除` });
       return true;
     }
     if (cfg.decisionGate.providerId === id) {
       ctx.sendJson(res, 400, { error: `供应商「${id}」正被决策守门员使用，请先切换守门员供应商后再删除` });
       return true;
     }
-    if (
-      cfg.autonomy.routines.memory_consolidate.providerId === id ||
-      cfg.autonomy.routines.prompt_optimize.providerId === id
-    ) {
-      ctx.sendJson(res, 400, { error: `供应商「${id}」正被后台定时任务使用，请先切换任务渠道后再删除` });
+    if (cfg.autonomy.routines.memory_consolidate.providerId === id) {
+      ctx.sendJson(res, 400, { error: `供应商「${id}」正被夜间记忆整理任务使用，请先切换任务渠道后再删除` });
       return true;
     }
     const nextList = cfg.llmProviders.providers.filter((p) => p.id !== id);

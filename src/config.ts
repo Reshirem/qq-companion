@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { BrainEngineId, BrainProfileConfig } from './runtime/brain.ts';
+
 /**
  * Upstream reasoning-effort vocabulary (OpenAI-compatible providers / OpenCode Go
  * `capabilities.reasoning.effort`, also Grok CLI canonical levels). A given model's
@@ -11,12 +13,33 @@ import path from 'node:path';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type LlmProviderPreset = 'opencode-go' | 'opencode-console' | 'custom';
 
+export interface BrainConfig {
+  grokCli: string;
+  agyCli: string;
+  foreground: BrainProfileConfig;
+  evolution: BrainProfileConfig;
+  fallback: BrainProfileConfig | null;
+  compactPrompt: string;
+  autoCompactTokens: number;
+}
+
+export interface EvolutionConfig {
+  enabled: boolean;
+  reserve5hPct: number;
+  reserveWeeklyPct: number;
+  idleIntervalMin: number;
+  maxContinuousSteps: number;
+  observationTurns: number;
+  autoTriggerOnErrors: number;
+  allowCuriosityProactive: boolean;
+  timeoutMs: number;
+}
+
 export interface GrokConfig {
   cli: string;
   providerId: string;
   model: string;
   reasoningEffort: ReasoningEffort;
-  readOnlyGuard: boolean;
   compactPrompt: string;
   autoCompactTokens: number;
 }
@@ -125,7 +148,7 @@ export interface WebSearchConfig {
   timeoutMs: number;
 }
 
-export type LifeRoutineId = 'memory_consolidate' | 'prompt_optimize';
+export type LifeRoutineId = 'memory_consolidate';
 
 export interface LifeRoutineScheduleConfig {
   enabled: boolean;
@@ -142,17 +165,9 @@ export interface MemoryConsolidateRoutineConfig extends LifeRoutineScheduleConfi
 
 export interface AutonomyRoutinesConfig {
   memory_consolidate: MemoryConsolidateRoutineConfig;
-  prompt_optimize: LifeRoutineScheduleConfig;
 }
 
 export interface AutonomyConfig {
-  enabled: boolean;
-  minIntervalMin: number;
-  maxIntervalMin: number;
-  model: string;
-  reasoningEffort: ReasoningEffort | '';
-  readOnlyGuard: boolean;
-  timeoutMs: number;
   proactiveAllowPrivate: boolean;
   proactiveAllowGroups: string[];
   proactiveCooldownMin: number;
@@ -162,33 +177,19 @@ export interface AutonomyConfig {
   routines: AutonomyRoutinesConfig;
 }
 
-export type AgyPermissionMode = 'auto' | 'accept-edits' | 'plan' | 'bypass';
-
-export interface DevConfig {
-  enabled: boolean;
-  cli: string;
-  model: string;
-  permissionMode: AgyPermissionMode;
-  sandbox: boolean;
-  defaultProjectsDir: string;
-  maxConcurrent: number;
-  timeoutMin: number;
-  min5hPct: number;
-  minWeeklyPct: number;
-  usageCacheSec: number;
-}
-
 export interface CompanionConfig {
   port: number;
   consoleToken: string;
   rolesDir: string;
   activeRole: string;
+  brain: BrainConfig;
+  evolution: EvolutionConfig;
+  /** Derived convenience alias reflecting foreground Grok parameters (kept in sync with brain.foreground). */
   grok: GrokConfig;
   eval: { enabled: boolean };
   qq: QQConfig;
   scheduler: SchedulerConfig;
   autonomy: AutonomyConfig;
-  dev: DevConfig;
   llmProviders: { providers: LlmProviderConfig[] };
   decisionGate: DecisionGateConfig;
   memory: MemoryConfig;
@@ -197,6 +198,7 @@ export interface CompanionConfig {
 
 export interface RuntimeState {
   sessionId: string;
+  sessions: { grok: string; agy: string; native: string };
   sleeping: boolean;
   pendingCarryover: string;
   updatedAt: string;
@@ -224,14 +226,11 @@ export const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const EXT_ROLE_RE = /\.ext\.md$/i;
 const VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
-const VALID_AGY_MODES = new Set<AgyPermissionMode>(['auto', 'accept-edits', 'plan', 'bypass']);
+const VALID_ENGINES = new Set<BrainEngineId>(['grok', 'agy', 'native']);
 
-export function normalizeAgyPermissionMode(
-  val: unknown,
-  fallback: AgyPermissionMode = 'auto',
-): AgyPermissionMode {
-  const s = String(val ?? '').trim().toLowerCase() as AgyPermissionMode;
-  return VALID_AGY_MODES.has(s) ? s : fallback;
+export function normalizeBrainEngineId(val: unknown, fallback: BrainEngineId = 'grok'): BrainEngineId {
+  const s = String(val ?? '').trim().toLowerCase() as BrainEngineId;
+  return VALID_ENGINES.has(s) ? s : fallback;
 }
 
 const DEFAULT_PROVIDERS: LlmProviderConfig[] = [
@@ -283,12 +282,41 @@ const DEFAULT_CONFIG: CompanionConfig = {
   consoleToken: '',
   rolesDir: './roles',
   activeRole: '',
+  brain: {
+    grokCli: 'grok',
+    agyCli: 'agy',
+    foreground: {
+      engine: 'grok',
+      providerId: '',
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+    },
+    evolution: {
+      engine: 'agy',
+      providerId: '',
+      model: 'claude-opus-5-5-high',
+      reasoningEffort: 'high',
+    },
+    fallback: null,
+    compactPrompt: DEFAULT_COMPACT_PROMPT,
+    autoCompactTokens: 90_000,
+  },
+  evolution: {
+    enabled: false,
+    reserve5hPct: 25,
+    reserveWeeklyPct: 20,
+    idleIntervalMin: 60,
+    maxContinuousSteps: 5,
+    observationTurns: 10,
+    autoTriggerOnErrors: 3,
+    allowCuriosityProactive: true,
+    timeoutMs: 900_000,
+  },
   grok: {
     cli: 'grok',
     providerId: '',
     model: 'grok-4.7',
     reasoningEffort: 'low',
-    readOnlyGuard: true,
     compactPrompt: DEFAULT_COMPACT_PROMPT,
     autoCompactTokens: 90_000,
   },
@@ -357,13 +385,6 @@ const DEFAULT_CONFIG: CompanionConfig = {
     timeoutMs: 25_000,
   },
   autonomy: {
-    enabled: false,
-    minIntervalMin: 180,
-    maxIntervalMin: 360,
-    model: '',
-    reasoningEffort: '',
-    readOnlyGuard: true,
-    timeoutMs: 300_000,
     proactiveAllowPrivate: true,
     proactiveAllowGroups: [],
     proactiveCooldownMin: 180,
@@ -380,27 +401,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
         useGroupWhitelist: false,
         groups: [],
       },
-      prompt_optimize: {
-        enabled: false,
-        time: '05:00',
-        providerId: '',
-        model: '',
-        reasoningEffort: '',
-      },
     },
-  },
-  dev: {
-    enabled: false,
-    cli: 'agy',
-    model: 'gemini-4-neon-xhigh',
-    permissionMode: 'auto',
-    sandbox: false,
-    defaultProjectsDir: 'state/grok-workspace/projects',
-    maxConcurrent: 1,
-    timeoutMin: 20,
-    min5hPct: 20,
-    minWeeklyPct: 15,
-    usageCacheSec: 60,
   },
 };
 
@@ -542,9 +543,21 @@ function normalizeOptionalHttpUrl(val: unknown): string {
   }
 }
 
+function normalizeBrainProfile(raw: unknown, fallback: BrainProfileConfig): BrainProfileConfig {
+  const o = asObj(raw);
+  return {
+    engine: normalizeBrainEngineId(o.engine, fallback.engine),
+    providerId: o.providerId !== undefined ? str(o.providerId).toLowerCase().slice(0, 64) : fallback.providerId,
+    model: str(o.model, fallback.model).slice(0, 120),
+    reasoningEffort: normalizeEffort(o.reasoningEffort, fallback.reasoningEffort),
+  };
+}
+
 export function loadConfig(rootDir: string): CompanionConfig {
   const raw = readJsonFile(path.join(rootDir, 'config.json')) ?? {};
   const rawGrok = asObj(raw.grok);
+  const rawBrain = asObj(raw.brain);
+  const rawEvo = asObj(raw.evolution);
   const rawEval = asObj(raw.eval);
   const rawQQ = asObj(raw.qq);
   const rawAllow = asObj(rawQQ.allow);
@@ -557,30 +570,70 @@ export function loadConfig(rootDir: string): CompanionConfig {
   const rawMem = asObj(raw.memory);
   const rawWeb = asObj(raw.webSearch);
   const rawAuto = asObj(raw.autonomy);
-  const rawDev = asObj(raw.dev);
-  const autoMinMin = clampInt(rawAuto.minIntervalMin, DEFAULT_CONFIG.autonomy.minIntervalMin, 15, 1_440);
   const port = Number(raw.port);
   const sleepTime = HHMM_RE.test(str(rawSleep.sleepTime)) ? str(rawSleep.sleepTime) : '';
   const wakeTime = HHMM_RE.test(str(rawSleep.wakeTime)) ? str(rawSleep.wakeTime) : '';
   const hotDebounceMs = clampInt(rawSched.hotDebounceMs, DEFAULT_CONFIG.scheduler.hotDebounceMs, 1_000, 60_000);
   const ownerRaw = String(rawQQ.ownerQQ ?? '').trim();
 
+  const legacyGrokFallback: BrainProfileConfig = {
+    engine: 'grok',
+    providerId: str(rawGrok.providerId).toLowerCase().slice(0, 64),
+    model: str(rawGrok.model, DEFAULT_CONFIG.brain.foreground.model),
+    reasoningEffort: normalizeEffort(rawGrok.reasoningEffort, DEFAULT_CONFIG.brain.foreground.reasoningEffort),
+  };
+  const foreground = rawBrain.foreground
+    ? normalizeBrainProfile(rawBrain.foreground, legacyGrokFallback)
+    : legacyGrokFallback;
+  const evolutionBrain = normalizeBrainProfile(rawBrain.evolution, DEFAULT_CONFIG.brain.evolution);
+  const fallbackBrain = rawBrain.fallback && typeof rawBrain.fallback === 'object'
+    ? normalizeBrainProfile(rawBrain.fallback, { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'medium' })
+    : null;
+  const grokCli = str(rawBrain.grokCli ?? rawGrok.cli, DEFAULT_CONFIG.brain.grokCli);
+  const agyCli = str(rawBrain.agyCli, DEFAULT_CONFIG.brain.agyCli);
+  const compactPrompt = (() => {
+    const saved = str(rawBrain.compactPrompt ?? rawGrok.compactPrompt, DEFAULT_CONFIG.brain.compactPrompt);
+    return saved === LEGACY_DEFAULT_COMPACT_PROMPT ? DEFAULT_COMPACT_PROMPT : saved;
+  })();
+  const autoCompactTokens = clampInt(
+    rawBrain.autoCompactTokens ?? rawGrok.autoCompactTokens,
+    DEFAULT_CONFIG.brain.autoCompactTokens,
+    0,
+    500_000,
+  );
+
   return {
     port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_CONFIG.port,
     consoleToken: str(raw.consoleToken),
     rolesDir: str(raw.rolesDir, DEFAULT_CONFIG.rolesDir),
     activeRole: str(raw.activeRole),
+    brain: {
+      grokCli,
+      agyCli,
+      foreground,
+      evolution: evolutionBrain,
+      fallback: fallbackBrain,
+      compactPrompt,
+      autoCompactTokens,
+    },
+    evolution: {
+      enabled: rawEvo.enabled === true,
+      reserve5hPct: clampInt(rawEvo.reserve5hPct, DEFAULT_CONFIG.evolution.reserve5hPct, 0, 95),
+      reserveWeeklyPct: clampInt(rawEvo.reserveWeeklyPct, DEFAULT_CONFIG.evolution.reserveWeeklyPct, 0, 95),
+      idleIntervalMin: clampInt(rawEvo.idleIntervalMin, DEFAULT_CONFIG.evolution.idleIntervalMin, 5, 1_440),
+      maxContinuousSteps: clampInt(rawEvo.maxContinuousSteps, DEFAULT_CONFIG.evolution.maxContinuousSteps, 1, 20),
+      observationTurns: clampInt(rawEvo.observationTurns, DEFAULT_CONFIG.evolution.observationTurns, 1, 100),
+      autoTriggerOnErrors: clampInt(rawEvo.autoTriggerOnErrors, DEFAULT_CONFIG.evolution.autoTriggerOnErrors, 0, 50),
+      allowCuriosityProactive: rawEvo.allowCuriosityProactive !== false,
+      timeoutMs: clampInt(rawEvo.timeoutMs, DEFAULT_CONFIG.evolution.timeoutMs, 60_000, 3_600_000),
+    },
     grok: {
-      cli: str(rawGrok.cli, DEFAULT_CONFIG.grok.cli),
-      providerId: str(rawGrok.providerId).toLowerCase().slice(0, 64),
-      model: str(rawGrok.model, DEFAULT_CONFIG.grok.model),
-      reasoningEffort: normalizeEffort(rawGrok.reasoningEffort, DEFAULT_CONFIG.grok.reasoningEffort),
-      readOnlyGuard: rawGrok.readOnlyGuard !== false,
-      compactPrompt: (() => {
-        const saved = str(rawGrok.compactPrompt, DEFAULT_CONFIG.grok.compactPrompt);
-        return saved === LEGACY_DEFAULT_COMPACT_PROMPT ? DEFAULT_COMPACT_PROMPT : saved;
-      })(),
-      autoCompactTokens: clampInt(rawGrok.autoCompactTokens, DEFAULT_CONFIG.grok.autoCompactTokens, 0, 500_000),
+      cli: grokCli,
+      providerId: foreground.engine === 'grok' ? foreground.providerId : str(rawGrok.providerId).toLowerCase().slice(0, 64),
+      model: foreground.engine === 'grok' ? foreground.model : str(rawGrok.model, DEFAULT_CONFIG.grok.model),
+      reasoningEffort: foreground.engine === 'grok' ? foreground.reasoningEffort : normalizeEffort(rawGrok.reasoningEffort, DEFAULT_CONFIG.grok.reasoningEffort),
+      compactPrompt,
+      autoCompactTokens,
     },
     eval: { enabled: rawEval.enabled !== false },
     qq: {
@@ -624,13 +677,6 @@ export function loadConfig(rootDir: string): CompanionConfig {
       },
     },
     autonomy: {
-      enabled: rawAuto.enabled === true,
-      minIntervalMin: autoMinMin,
-      maxIntervalMin: clampInt(rawAuto.maxIntervalMin, Math.max(autoMinMin, DEFAULT_CONFIG.autonomy.maxIntervalMin), autoMinMin, 1_440),
-      model: str(rawAuto.model),
-      reasoningEffort: normalizeOptionalEffort(rawAuto.reasoningEffort),
-      readOnlyGuard: rawAuto.readOnlyGuard !== false,
-      timeoutMs: clampInt(rawAuto.timeoutMs, DEFAULT_CONFIG.autonomy.timeoutMs, 30_000, 900_000),
       proactiveAllowPrivate: rawAuto.proactiveAllowPrivate !== false,
       proactiveAllowGroups: groupIdList(rawAuto.proactiveAllowGroups),
       proactiveCooldownMin: clampInt(rawAuto.proactiveCooldownMin, DEFAULT_CONFIG.autonomy.proactiveCooldownMin, 5, 1_440),
@@ -646,25 +692,8 @@ export function loadConfig(rootDir: string): CompanionConfig {
             useGroupWhitelist: rawMemCons.useGroupWhitelist === true,
             groups: groupIdList(rawMemCons.groups),
           },
-          prompt_optimize: normalizeRoutineSchedule(
-            rawRoutines.prompt_optimize,
-            DEFAULT_CONFIG.autonomy.routines.prompt_optimize,
-          ),
         };
       })(),
-    },
-    dev: {
-      enabled: rawDev.enabled === true,
-      cli: str(rawDev.cli, DEFAULT_CONFIG.dev.cli),
-      model: str(rawDev.model, DEFAULT_CONFIG.dev.model),
-      permissionMode: normalizeAgyPermissionMode(rawDev.permissionMode, DEFAULT_CONFIG.dev.permissionMode),
-      sandbox: rawDev.sandbox === true,
-      defaultProjectsDir: str(rawDev.defaultProjectsDir, DEFAULT_CONFIG.dev.defaultProjectsDir),
-      maxConcurrent: clampInt(rawDev.maxConcurrent, DEFAULT_CONFIG.dev.maxConcurrent, 1, 4),
-      timeoutMin: clampInt(rawDev.timeoutMin, DEFAULT_CONFIG.dev.timeoutMin, 0, 180),
-      min5hPct: clampInt(rawDev.min5hPct, DEFAULT_CONFIG.dev.min5hPct, 0, 100),
-      minWeeklyPct: clampInt(rawDev.minWeeklyPct, DEFAULT_CONFIG.dev.minWeeklyPct, 0, 100),
-      usageCacheSec: clampInt(rawDev.usageCacheSec, DEFAULT_CONFIG.dev.usageCacheSec, 5, 600),
     },
     llmProviders: { providers: normalizeProviders(rawLlm.providers) },
     decisionGate: {
@@ -757,18 +786,35 @@ export function ensureConsoleToken(rootDir: string, cfg: CompanionConfig): strin
 
 export function loadRuntimeState(rootDir: string): RuntimeState {
   const raw = readJsonFile(path.join(rootDir, 'state', 'runtime.json'));
+  const rawSessions = asObj(raw?.sessions);
+  const legacySessionId = typeof raw?.sessionId === 'string' ? raw.sessionId.trim() : '';
+  const grokSid = typeof rawSessions.grok === 'string' ? rawSessions.grok.trim() : legacySessionId;
   return {
-    sessionId: typeof raw?.sessionId === 'string' ? raw.sessionId.trim() : '',
+    sessionId: grokSid,
+    sessions: {
+      grok: grokSid,
+      agy: typeof rawSessions.agy === 'string' ? rawSessions.agy.trim() : '',
+      native: typeof rawSessions.native === 'string' ? rawSessions.native.trim() : '',
+    },
     sleeping: raw?.sleeping === true,
     pendingCarryover: typeof raw?.pendingCarryover === 'string' ? raw.pendingCarryover.trim() : '',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
   };
 }
 
-export function saveRuntimeState(rootDir: string, patch: Partial<RuntimeState>): RuntimeState {
+export function saveRuntimeState(
+  rootDir: string,
+  patch: Partial<Omit<RuntimeState, 'sessions'>> & { sessions?: Partial<RuntimeState['sessions']> },
+): RuntimeState {
   const prev = loadRuntimeState(rootDir);
+  const sessions = {
+    grok: patch.sessions?.grok !== undefined ? patch.sessions.grok : (patch.sessionId !== undefined ? patch.sessionId : prev.sessions.grok),
+    agy: patch.sessions?.agy !== undefined ? patch.sessions.agy : prev.sessions.agy,
+    native: patch.sessions?.native !== undefined ? patch.sessions.native : prev.sessions.native,
+  };
   const next: RuntimeState = {
-    sessionId: patch.sessionId !== undefined ? patch.sessionId : prev.sessionId,
+    sessionId: sessions.grok,
+    sessions,
     sleeping: patch.sleeping !== undefined ? patch.sleeping : prev.sleeping,
     pendingCarryover: patch.pendingCarryover !== undefined ? patch.pendingCarryover : prev.pendingCarryover,
     updatedAt: patch.updatedAt || new Date().toISOString(),
@@ -878,7 +924,7 @@ export function readRoleCard(
 export function buildSystemPrompt(
   rootDir: string,
   cfg: CompanionConfig,
-  options: { includeExtended?: boolean } = {},
+  options: { includeExtended?: boolean; extraAppendix?: string } = {},
 ): {
   prompt: string;
   coreBytes: number;
@@ -906,8 +952,9 @@ export function buildSystemPrompt(
     : parts.base;
   const roleBytes = Buffer.byteLength(roleContent, 'utf8');
   const roleBlock = roleContent ? `【当前角色卡：${roleName}】\n\n${roleContent}` : '';
+  const extra = String(options.extraAppendix ?? '').trim();
   return {
-    prompt: [core, roleBlock].filter(Boolean).join('\n\n---\n\n'),
+    prompt: [core, roleBlock, extra].filter(Boolean).join('\n\n---\n\n'),
     coreBytes,
     roleBytes,
     baseRoleBytes: parts.baseBytes,

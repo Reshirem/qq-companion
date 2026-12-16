@@ -172,6 +172,10 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
     turnId: 't-gate',
     sessionId: 'gate',
     trigger: 'decision-gate',
+    brainEngine: 'native',
+    trustTier: 'external',
+    gitCommit: 'abc1234',
+    roleHash: 'deadbeef1234',
     model: 'muse-ember-1.1',
     reasoningEffort: 'minimal',
     roleName: '小热狗',
@@ -191,8 +195,51 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
       apiDurationMs: 100,
     },
   });
-  const optTurns = store.listTurnsForOptimization({ afterId: 0, sinceReviewUpdatedAt: 0 });
-  assert.deepEqual(optTurns.newTurns.map((t) => t.turnId), ['t-1', 't-2']);
+
+  // Regression: 65 tool calls with failures at #41 and #58 must NOT be silently truncated or miss tool_failed!
+  const manyTools = Array.from({ length: 65 }, (_, idx) => ({
+    id: `tc-${idx + 1}`,
+    name: idx === 40 || idx === 57 ? 'shell_pwsh' : 'file_read',
+    status: idx === 40 || idx === 57 ? 'failed' : 'done',
+    inputPreview: `step-${idx + 1}-payload`,
+    ...(idx === 40 || idx === 57 ? { error: `boom at call #${idx + 1}` } : {}),
+  }));
+  const rLong = store.recordTurn({
+    turnId: 't-long-65',
+    sessionId: 'evo-1',
+    trigger: 'evolution',
+    brainEngine: 'agy',
+    trustTier: 'trusted',
+    gitCommit: 'fe012345',
+    roleHash: '112233445566',
+    model: 'claude-opus-5-5-high',
+    reasoningEffort: 'high',
+    roleName: '小热狗',
+    promptPreview: 'long self-repair turn',
+    assistantText: 'completed long run',
+    thinkingText: '',
+    toolCalls: manyTools,
+    stopReason: 'end_turn',
+    errorText: '',
+    durationMs: 2500,
+    usage: {
+      inputTokens: 5000,
+      cachedReadTokens: 0,
+      outputTokens: 300,
+      reasoningTokens: 0,
+      costUsdTicks: 0,
+      apiDurationMs: 2000,
+    },
+  });
+  assert.equal(rLong.toolCallCount, 65);
+  assert.equal(rLong.toolFailCount, 2);
+  assert.equal(rLong.toolCalls.length, 65);
+  assert.ok(rLong.flags.includes('tool_failed'));
+  assert.equal(rLong.brainEngine, 'agy');
+  assert.equal(rLong.gitCommit, 'fe012345');
+  assert.equal(rLong.roleHash, '112233445566');
+  assert.equal(store.listTurns({ gitCommit: 'fe01', flag: 'tool_failed' }).total, 1);
+  assert.equal(store.countRecentErrorsSince(0), 1);
 
   store.close();
 });

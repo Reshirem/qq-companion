@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { startStdioMcpServer } from '../mcp/stdio-server.ts';
 import { serializeModelData } from './model-view.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -552,56 +552,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
   throw new Error(`未知 QQ 工具：${name}`);
 }
 
-function sendFrame(payload: Record<string, unknown>): void {
-  process.stdout.write(JSON.stringify(payload) + '\n');
-}
-
-async function handleRequest(msg: Record<string, unknown>): Promise<void> {
-  const id = msg.id;
-  const method = String(msg.method ?? '');
-  const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
-  if (id === undefined || id === null) return;
-
-  if (method === 'initialize') {
-    sendFrame({
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2024-11-05',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'qq', version: '0.2.0' },
-      },
-    });
-    return;
-  }
-  if (method === 'ping') { sendFrame({ jsonrpc: '2.0', id, result: {} }); return; }
-  if (method === 'tools/list') {
-    sendFrame({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
-    return;
-  }
-  if (method === 'tools/call') {
-    const toolName = String(params.name ?? '');
-    const toolArgs = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
-    try {
-      const result = await executeTool(toolName, toolArgs);
-      sendFrame({ jsonrpc: '2.0', id, result });
-    } catch (err) {
-      sendFrame({
-        jsonrpc: '2.0',
-        id,
-        result: { content: [{ type: 'text', text: `调用失败：${err instanceof Error ? err.message : String(err)}` }], isError: true },
-      });
-    }
-    return;
-  }
-  sendFrame({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
-}
-
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    void handleRequest(JSON.parse(trimmed) as Record<string, unknown>);
-  } catch {}
+startStdioMcpServer({
+  name: 'qq',
+  version: '0.2.0',
+  tools: TOOLS,
+  executeTool,
+  errorPrefix: '调用失败：',
 });

@@ -22,13 +22,17 @@ export function checkKnownSecretLeak(text: string, secrets: readonly string[]): 
   return { ok: true, reason: '' };
 }
 
-export function checkQQOutboundText(text: string, secrets: readonly string[] = []): OutboundCheckResult {
+export function checkQQOutboundText(
+  text: string,
+  secrets: readonly string[] = [],
+  options: { allowMarkdown?: boolean } = {},
+): OutboundCheckResult {
   const secretCheck = checkKnownSecretLeak(text, secrets);
   if (!secretCheck.ok) return secretCheck;
   if (text.includes('\uFFFD')) {
     return { ok: false, reason: '文本包含乱码替换字符 (U+FFFD)，请重新组织文字发送' };
   }
-  if (MD_FENCE_RE.test(text) || MD_LINK_RE.test(text) || MD_BOLD_RE.test(text)) {
+  if (!options.allowMarkdown && (MD_FENCE_RE.test(text) || MD_LINK_RE.test(text) || MD_BOLD_RE.test(text))) {
     return { ok: false, reason: 'QQ 消息请使用纯文本，不要带 Markdown 粗体、代码块或 [文字](链接) 语法' };
   }
   return { ok: true, reason: '' };

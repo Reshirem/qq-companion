@@ -1,20 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import {
-  buildSystemPrompt,
   HHMM_RE,
   normalizeOptionalEffort,
   saveConfig,
   type AutonomyConfig,
-  type AutonomyRoutinesConfig,
   type CompanionConfig,
-  type LifeRoutineId,
   type LifeRoutineScheduleConfig,
   type MemoryConsolidateRoutineConfig,
 } from '../config.ts';
+import type { EvolutionRunner } from '../evolution/runner.ts';
 import { isRoutineDueToday, resolveConsolidateQQScopes } from '../life/memory-consolidate.ts';
-import { rollbackPromptChange } from '../life/prompt-optimizer.ts';
-import type { SoloLifeRunner } from '../life/solo-runner.ts';
 import {
   formatLocalDateKey,
   listWorkspaceFiles,
@@ -22,32 +18,23 @@ import {
   type IntentStatus,
   type LifeActor,
   type LifeStore,
-  type PromptChangeRow,
 } from '../life/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
-import type { GrokAcpRuntime } from '../runtime/grok-acp.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
 export interface LifeRouteContext {
   rootDir: string;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
-  runtime?: GrokAcpRuntime;
   evalStore?: EvalStore;
   lifeStore?: LifeStore;
-  soloRunner?: SoloLifeRunner;
+  evolutionRunner?: EvolutionRunner;
   qqChannel?: QQChannel;
   scheduler?: AttentionScheduler;
   onLifeChange?: () => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
-}
-
-/** Never expose local disk backup paths in WebUI API payloads. */
-function serializeSafePromptChange(row: PromptChangeRow): Omit<PromptChangeRow, 'backupPath'> {
-  const { backupPath: _omit, ...rest } = row;
-  return rest;
 }
 
 function parseRoutineSchedule(
@@ -114,15 +101,27 @@ function listKnownGroups(qqChannel?: QQChannel): Array<{ id: string; key: string
 export function buildLifeStatusSnapshot(deps: {
   getConfig: () => CompanionConfig;
   lifeStore?: LifeStore;
-  soloRunner?: SoloLifeRunner;
+  evolutionRunner?: EvolutionRunner;
   qqChannel?: QQChannel;
 }): Record<string, unknown> | null {
   if (!deps.lifeStore) return null;
   const cfg = deps.getConfig();
+  const memCfg = cfg.autonomy.routines.memory_consolidate;
   return {
-    solo: deps.soloRunner?.getStatus() ?? null,
-    activeSoloTurn: deps.soloRunner?.getActiveTurn?.() ?? null,
-    routines: deps.soloRunner?.getRoutinesStatus() ?? [],
+    memoryRoutine: {
+      id: 'memory_consolidate',
+      label: '夜间爬楼与记忆整理',
+      enabled: memCfg.enabled,
+      time: memCfg.time,
+      providerId: memCfg.providerId,
+      model: memCfg.model,
+      reasoningEffort: memCfg.reasoningEffort,
+      useGroupWhitelist: memCfg.useGroupWhitelist,
+      groups: memCfg.groups,
+      state: deps.lifeStore.getRoutineState('memory_consolidate'),
+      trackedScopeCount: deps.lifeStore.listMemoryScopeCursors().length,
+    },
+    running: Boolean(deps.evolutionRunner?.getStatus().running),
     state: deps.lifeStore.getState(),
     counts: deps.lifeStore.getCounts(),
     ownerQQ: cfg.qq.ownerQQ || '',
@@ -142,11 +141,11 @@ export async function handleLifeRoutes(
   if (!pathname.startsWith('/api/life')) return false;
 
   if (!ctx.lifeStore) {
-    ctx.sendJson(res, 503, { error: '自主生活账本未初始化' });
+    ctx.sendJson(res, 503, { error: '生活账本未初始化' });
     return true;
   }
 
-  const workspaceDir = path.join(ctx.rootDir, 'state', 'grok-workspace');
+  const workspaceDir = path.join(ctx.rootDir, 'state', 'workspace');
 
   if (req.method === 'GET' && pathname === '/api/life/status') {
     ctx.sendJson(
@@ -155,7 +154,7 @@ export async function handleLifeRoutes(
       buildLifeStatusSnapshot({
         getConfig: ctx.getConfig,
         lifeStore: ctx.lifeStore,
-        soloRunner: ctx.soloRunner,
+        evolutionRunner: ctx.evolutionRunner,
         qqChannel: ctx.qqChannel,
       }),
     );
@@ -167,8 +166,6 @@ export async function handleLifeRoutes(
     const cfg = ctx.getConfig();
     const prev = cfg.autonomy;
 
-    const minIntervalMin = clampInt(body.minIntervalMin, prev.minIntervalMin, 15, 1_440);
-    const maxIntervalMin = clampInt(body.maxIntervalMin, Math.max(minIntervalMin, prev.maxIntervalMin), minIntervalMin, 1_440);
     let proactiveAllowGroups = prev.proactiveAllowGroups;
     if (body.proactiveAllowGroups !== undefined) {
       try {
@@ -179,25 +176,19 @@ export async function handleLifeRoutes(
       }
     }
 
-    let nextRoutines: AutonomyRoutinesConfig = prev.routines;
+    let nextMem: MemoryConsolidateRoutineConfig = prev.routines.memory_consolidate;
     if (body.routines && typeof body.routines === 'object') {
       const rObj = body.routines as Record<string, unknown>;
       const validProviderIds = new Set(cfg.llmProviders.providers.map((p) => p.id));
       try {
-        const prevMem = prev.routines.memory_consolidate;
         const rawMem = rObj.memory_consolidate && typeof rObj.memory_consolidate === 'object'
           ? (rObj.memory_consolidate as Record<string, unknown>)
           : undefined;
-        const baseMem = parseRoutineSchedule(rawMem, prevMem, validProviderIds, '记忆整理任务');
-        const nextMem: MemoryConsolidateRoutineConfig = {
+        const baseMem = parseRoutineSchedule(rawMem, nextMem, validProviderIds, '记忆整理任务');
+        nextMem = {
           ...baseMem,
-          useGroupWhitelist: typeof rawMem?.useGroupWhitelist === 'boolean' ? rawMem.useGroupWhitelist : prevMem.useGroupWhitelist,
-          groups: rawMem?.groups !== undefined ? normalizeGroupIds(rawMem.groups) : prevMem.groups,
-        };
-        const nextOpt = parseRoutineSchedule(rObj.prompt_optimize, prev.routines.prompt_optimize, validProviderIds, '提示词自优化任务');
-        nextRoutines = {
-          memory_consolidate: nextMem,
-          prompt_optimize: nextOpt,
+          useGroupWhitelist: typeof rawMem?.useGroupWhitelist === 'boolean' ? rawMem.useGroupWhitelist : nextMem.useGroupWhitelist,
+          groups: rawMem?.groups !== undefined ? normalizeGroupIds(rawMem.groups) : nextMem.groups,
         };
       } catch (err) {
         ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
@@ -206,35 +197,22 @@ export async function handleLifeRoutes(
     }
 
     const nextAutonomy: AutonomyConfig = {
-      enabled: typeof body.enabled === 'boolean' ? body.enabled : prev.enabled,
-      minIntervalMin,
-      maxIntervalMin,
-      model: body.model !== undefined ? String(body.model ?? '').trim().slice(0, 120) : prev.model,
-      reasoningEffort: body.reasoningEffort !== undefined ? normalizeOptionalEffort(body.reasoningEffort) : prev.reasoningEffort,
-      readOnlyGuard: typeof body.readOnlyGuard === 'boolean' ? body.readOnlyGuard : prev.readOnlyGuard,
-      timeoutMs: clampInt(body.timeoutMs, prev.timeoutMs, 30_000, 900_000),
       proactiveAllowPrivate: typeof body.proactiveAllowPrivate === 'boolean' ? body.proactiveAllowPrivate : prev.proactiveAllowPrivate,
       proactiveAllowGroups,
       proactiveCooldownMin: clampInt(body.proactiveCooldownMin, prev.proactiveCooldownMin, 5, 1_440),
       maxDailyProactivePerKey: clampInt(body.maxDailyProactivePerKey, prev.maxDailyProactivePerKey, 1, 20),
       requireReplyBeforeFollowup: typeof body.requireReplyBeforeFollowup === 'boolean' ? body.requireReplyBeforeFollowup : prev.requireReplyBeforeFollowup,
       defaultThoughtTtlHours: clampInt(body.defaultThoughtTtlHours, prev.defaultThoughtTtlHours, 1, 168),
-      routines: nextRoutines,
+      routines: { memory_consolidate: nextMem },
     };
 
     const nowMs = Date.now();
-    const todayKey = formatLocalDateKey(nowMs);
-    for (const id of ['memory_consolidate', 'prompt_optimize'] as const) {
-      const prevR = prev.routines[id];
-      const nextR = nextRoutines[id];
-      if (nextR.enabled && isRoutineDueToday(nextR, '', nowMs) && (!prevR.enabled || nextR.time !== prevR.time)) {
-        ctx.lifeStore.markRoutineAutoDate(id, todayKey);
-      }
+    const prevMem = prev.routines.memory_consolidate;
+    if (nextMem.enabled && isRoutineDueToday(nextMem, '', nowMs) && (!prevMem.enabled || nextMem.time !== prevMem.time)) {
+      ctx.lifeStore.markRoutineAutoDate('memory_consolidate', formatLocalDateKey(nowMs));
     }
 
     const nextCfg: CompanionConfig = { ...cfg, autonomy: nextAutonomy };
-    const prevMem = prev.routines.memory_consolidate;
-    const nextMem = nextRoutines.memory_consolidate;
     const addedGroup = nextMem.groups.some((g) => !prevMem.groups.includes(g));
     if (
       (!prevMem.enabled && nextMem.enabled) ||
@@ -249,13 +227,9 @@ export async function handleLifeRoutes(
         ctx.lifeStore.seedRoutineCursorIfZero('memory_consolidate', ctx.evalStore.getMaxTurnId(), nowMs);
       }
     }
-    if (!prev.routines.prompt_optimize.enabled && nextRoutines.prompt_optimize.enabled && ctx.evalStore) {
-      ctx.lifeStore.seedRoutineCursorIfZero('prompt_optimize', ctx.evalStore.getMaxTurnId(), nowMs);
-    }
 
     saveConfig(ctx.rootDir, nextCfg);
     ctx.setConfig(nextCfg);
-    ctx.soloRunner?.reschedule();
     ctx.onLifeChange?.();
     ctx.sendJson(res, 200, {
       ok: true,
@@ -263,7 +237,7 @@ export async function handleLifeRoutes(
       life: buildLifeStatusSnapshot({
         getConfig: ctx.getConfig,
         lifeStore: ctx.lifeStore,
-        soloRunner: ctx.soloRunner,
+        evolutionRunner: ctx.evolutionRunner,
         qqChannel: ctx.qqChannel,
       }),
     });
@@ -300,13 +274,7 @@ export async function handleLifeRoutes(
   if (req.method === 'POST' && pathname === '/api/life/intents') {
     const body = await ctx.readJsonBody(req);
     const createdBy: LifeActor = typeof body.createdBy === 'string' ? (body.createdBy as LifeActor) : 'webui';
-    // Server-stamped agy privilege: never trust caller-supplied allowAgy for model actors.
-    const allowAgy =
-      createdBy === 'foreground'
-        ? (ctx.scheduler ? ctx.scheduler.isCurrentTurnOwnerAuthorized() : true)
-        : createdBy === 'solo'
-          ? (ctx.soloRunner ? ctx.soloRunner.isCurrentRunAgyAllowed() : true)
-          : true;
+    const allowAgy = createdBy === 'foreground' ? (ctx.scheduler ? ctx.scheduler.isCurrentTurnOwnerAuthorized() : true) : true;
     try {
       const item = ctx.lifeStore.createIntent({
         kind: typeof body.kind === 'string' ? body.kind : 'reminder',
@@ -320,7 +288,7 @@ export async function handleLifeRoutes(
       });
       ctx.onLifeChange?.();
       if (item.dueAt <= Date.now()) {
-        if (item.kind === 'solo') ctx.soloRunner?.checkDueSoloIntent();
+        if (item.kind === 'solo') void ctx.evolutionRunner?.tick();
         else ctx.scheduler?.notifyProactiveReady();
       }
       ctx.sendJson(res, 200, { ok: true, item });
@@ -423,15 +391,6 @@ export async function handleLifeRoutes(
       ctx.sendJson(res, 400, { error: '无效的念头 id' });
       return true;
     }
-    const existing = ctx.lifeStore.getThought(id);
-    if (!existing) {
-      ctx.sendJson(res, 404, { error: `未找到念头 #${id}` });
-      return true;
-    }
-    if (existing.status !== 'ready') {
-      ctx.sendJson(res, 409, { error: `念头 #${id} 当前状态为 ${existing.status}` });
-      return true;
-    }
     const result = await ctx.scheduler.handoffThoughtNow(id);
     if (!result.ok) {
       ctx.sendJson(res, 409, { error: result.error || '交接失败' });
@@ -441,102 +400,17 @@ export async function handleLifeRoutes(
     return true;
   }
 
-  if (req.method === 'POST' && pathname === '/api/life/solo/run') {
-    if (!ctx.soloRunner) {
-      ctx.sendJson(res, 503, { error: '后台独处运行器未初始化' });
-      return true;
-    }
-    if (ctx.soloRunner.getStatus().running) {
-      ctx.sendJson(res, 409, { error: '后台独处探索正在运行中' });
-      return true;
-    }
-    const body = await ctx.readJsonBody(req);
-    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '控制台手动触发';
-    void ctx.soloRunner.runNow(reason);
-    ctx.sendJson(res, 202, { ok: true, started: true, solo: ctx.soloRunner.getStatus() });
-    return true;
-  }
-
-  if (req.method === 'POST' && pathname === '/api/life/solo/cancel') {
-    if (!ctx.soloRunner) {
-      ctx.sendJson(res, 503, { error: '后台独处运行器未初始化' });
-      return true;
-    }
-    const canceled = await ctx.soloRunner.cancel();
-    ctx.sendJson(res, 200, { ok: true, canceled, solo: ctx.soloRunner.getStatus() });
-    return true;
-  }
-
   if (req.method === 'POST' && pathname === '/api/life/routines/run') {
-    if (!ctx.soloRunner) {
-      ctx.sendJson(res, 503, { error: '后台任务运行器未初始化' });
+    if (!ctx.evolutionRunner) {
+      ctx.sendJson(res, 503, { error: '后台自主引擎未初始化' });
       return true;
     }
-    const body = await ctx.readJsonBody(req);
-    const id = String(body.id ?? '').trim() as LifeRoutineId;
-    if (id !== 'memory_consolidate' && id !== 'prompt_optimize') {
-      ctx.sendJson(res, 400, { error: '无效的定时任务 id' });
+    if (ctx.evolutionRunner.getStatus().running) {
+      ctx.sendJson(res, 409, { error: '后台引擎正在运行中，请稍后再试' });
       return true;
     }
-    if (ctx.soloRunner.getStatus().running) {
-      ctx.sendJson(res, 409, { error: '后台任务正在运行中，请稍后再试' });
-      return true;
-    }
-    void ctx.soloRunner.runRoutineNow(id);
-    ctx.sendJson(res, 202, {
-      ok: true,
-      started: true,
-      solo: ctx.soloRunner.getStatus(),
-      routines: ctx.soloRunner.getRoutinesStatus(),
-    });
-    return true;
-  }
-
-  if (req.method === 'GET' && pathname === '/api/life/prompt-changes') {
-    const status = url.searchParams.get('status') || 'all';
-    const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 30;
-    const items = ctx.lifeStore.listPromptChanges({ status, limit }).map(serializeSafePromptChange);
-    ctx.sendJson(res, 200, { items });
-    return true;
-  }
-
-  if (req.method === 'POST' && pathname === '/api/life/prompt-changes/rollback') {
-    const body = await ctx.readJsonBody(req);
-    const id = Number(body.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      ctx.sendJson(res, 400, { error: '无效的变更记录 id' });
-      return true;
-    }
-    const result = await rollbackPromptChange(id, {
-      rootDir: ctx.rootDir,
-      getConfig: ctx.getConfig,
-      setConfig: ctx.setConfig,
-      lifeStore: ctx.lifeStore,
-      isRuntimeBusy: () => ctx.runtime?.getStatus().state === 'busy',
-      reloadRuntime: async () => {
-        if (!ctx.runtime) return;
-        const built = buildSystemPrompt(ctx.rootDir, ctx.getConfig(), { includeExtended: true });
-        await ctx.runtime.reloadSystemPrompt(
-          {
-            systemPrompt: built.prompt,
-            roleName: built.roleName,
-            coreBytes: built.coreBytes,
-            roleBytes: built.roleBytes,
-            coreOverBudget: built.coreOverBudget,
-          },
-          { resetSession: false },
-        );
-      },
-    });
-    if (!result.ok) {
-      ctx.sendJson(res, result.statusCode, { error: result.error || '回滚失败' });
-      return true;
-    }
-    ctx.onLifeChange?.();
-    ctx.sendJson(res, 200, {
-      ok: true,
-      item: result.item ? serializeSafePromptChange(result.item) : null,
-    });
+    void ctx.evolutionRunner.runMemoryConsolidateNow('manual');
+    ctx.sendJson(res, 202, { ok: true, started: true });
     return true;
   }
 

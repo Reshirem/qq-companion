@@ -1,19 +1,12 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createCompanionApiClient, startStdioMcpServer, type McpToolDef } from '../mcp/stdio-server.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.QQ_COMPANION_ROOT
   ? path.resolve(process.env.QQ_COMPANION_ROOT)
   : path.resolve(__dirname, '..', '..');
-const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
-
-interface McpToolDef {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
+const callCompanionApi = createCompanionApiClient(ROOT);
 
 const TOOLS: readonly McpToolDef[] = [
   {
@@ -81,119 +74,39 @@ const TOOLS: readonly McpToolDef[] = [
   },
 ];
 
-function readConfigRaw(): Record<string, unknown> {
-  try {
-    let raw = fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8');
-    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function getApiBase(): string {
-  const envPort = Number(process.env.QQ_COMPANION_PORT);
-  const cfgPort = Number(readConfigRaw().port);
-  const port = Number.isInteger(envPort) && envPort > 0 ? envPort : (Number.isInteger(cfgPort) && cfgPort > 0 ? cfgPort : 3200);
-  return `http://127.0.0.1:${port}`;
-}
-
-function getConsoleToken(): string {
-  const configured = String(readConfigRaw().consoleToken ?? '').trim();
-  if (TOKEN_RE.test(configured)) return configured;
-  try {
-    const token = fs.readFileSync(path.join(ROOT, 'state', 'console-token'), 'utf8').trim();
-    if (TOKEN_RE.test(token)) return token;
-  } catch {}
-  return '';
-}
-
-async function callApi(apiPath: string, init: RequestInit = {}): Promise<unknown> {
-  const token = getConsoleToken();
-  const res = await fetch(`${getApiBase()}${apiPath}`, {
-    ...init,
-    headers: {
-      ...(init.body ? { 'content-type': 'application/json' } : {}),
-      ...(token ? { 'x-console-token': token } : {}),
-    },
-    signal: AbortSignal.timeout(20_000),
+async function callApi(apiPath: string, opts: { method?: string; body?: unknown } = {}): Promise<unknown> {
+  const body = await callCompanionApi<Record<string, unknown>>(apiPath, {
+    method: opts.method,
+    body: opts.body,
+    timeoutMs: 20_000,
   });
-  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok || body.ok === false) {
-    throw new Error(typeof body.error === 'string' && body.error ? body.error : `HTTP ${res.status}`);
+  if (body.ok === false) {
+    throw new Error(typeof body.error === 'string' && body.error ? body.error : '操作失败');
   }
   return Object.hasOwn(body, 'result') ? body.result : body;
 }
 
-async function executeTool(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
+async function executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (name === 'memory_index') {
     const qs = args.scope ? `?scope=${encodeURIComponent(String(args.scope))}` : '';
-    const result = await callApi(`/api/memory/index${qs}`);
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    return await callApi(`/api/memory/index${qs}`);
   }
   if (name === 'memory_read') {
-    const result = await callApi('/api/memory/read', { method: 'POST', body: JSON.stringify(args) });
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    return await callApi('/api/memory/read', { method: 'POST', body: args });
   }
   if (name === 'memory_search') {
-    const result = await callApi('/api/memory/search', { method: 'POST', body: JSON.stringify(args) });
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    return await callApi('/api/memory/search', { method: 'POST', body: args });
   }
   if (name === 'memory_note') {
-    const result = await callApi('/api/memory/note', { method: 'POST', body: JSON.stringify(args) });
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    return await callApi('/api/memory/note', { method: 'POST', body: args });
   }
   throw new Error(`未知记忆工具：${name}`);
 }
 
-function sendFrame(payload: Record<string, unknown>): void {
-  process.stdout.write(JSON.stringify(payload) + '\n');
-}
-
-async function handleRequest(msg: Record<string, unknown>): Promise<void> {
-  const id = msg.id;
-  const method = String(msg.method ?? '');
-  const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
-  if (id === undefined || id === null) return;
-
-  if (method === 'initialize') {
-    sendFrame({
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2024-11-05',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'memory', version: '0.2.0' },
-      },
-    });
-    return;
-  }
-  if (method === 'ping') { sendFrame({ jsonrpc: '2.0', id, result: {} }); return; }
-  if (method === 'tools/list') { sendFrame({ jsonrpc: '2.0', id, result: { tools: TOOLS } }); return; }
-  if (method === 'tools/call') {
-    const toolName = String(params.name ?? '');
-    const toolArgs = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
-    try {
-      const result = await executeTool(toolName, toolArgs);
-      sendFrame({ jsonrpc: '2.0', id, result });
-    } catch (err) {
-      sendFrame({
-        jsonrpc: '2.0',
-        id,
-        result: { content: [{ type: 'text', text: `长期记忆操作失败：${err instanceof Error ? err.message : String(err)}` }], isError: true },
-      });
-    }
-    return;
-  }
-  sendFrame({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
-}
-
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    void handleRequest(JSON.parse(trimmed) as Record<string, unknown>);
-  } catch {}
+startStdioMcpServer({
+  name: 'memory',
+  version: '0.2.0',
+  tools: TOOLS,
+  executeTool,
+  errorPrefix: '长期记忆操作失败：',
 });

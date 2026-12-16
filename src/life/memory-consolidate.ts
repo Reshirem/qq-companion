@@ -22,7 +22,7 @@ import { formatLocalClockLabel, formatLocalDateKey, type LifeStore } from './sto
 
 export type RoutineInvokeFn = (params: {
   pluginDirName: string;
-  trigger: 'memory-consolidate' | 'prompt-optimize';
+  trigger: 'memory-consolidate';
   systemPrompt: string;
   userPrompt: string;
   sessionLabel: string;

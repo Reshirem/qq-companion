@@ -4,6 +4,7 @@ import htm from 'htm';
 import { apiFetch, bootstrapTokenFromHash, openEventStream, setToken } from './api.js';
 import { ChatPanel } from './panels/chat.js';
 import { EvalPanel } from './panels/eval.js';
+import { EvolutionPanel } from './panels/evolution.js';
 import { LifePanel } from './panels/life.js';
 import { MemoryPanel } from './panels/memory.js';
 import { ProvidersPanel } from './panels/providers.js';
@@ -61,8 +62,7 @@ function App() {
   const [statusData, setStatusData] = useState(null);
   const [turns, setTurns] = useState([]);
   const [liveTurn, setLiveTurn] = useState(null);
-  const [liveSoloTurn, setLiveSoloTurn] = useState(null);
-  const [devLogEvent, setDevLogEvent] = useState(null);
+  const [liveEvoTurn, setLiveEvoTurn] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [retryingBackoff, setRetryingBackoff] = useState(false);
@@ -77,7 +77,7 @@ function App() {
       setStatusData(st);
       setTurns(ev.items || []);
       setLiveTurn((prev) => mergeActiveSnapshot(prev, st?.activeTurn || null));
-      setLiveSoloTurn((prev) => mergeActiveSnapshot(prev, st?.life?.activeSoloTurn || null));
+      setLiveEvoTurn((prev) => mergeActiveSnapshot(prev, st?.activeEvoTurn || null));
       setErrorMsg('');
     } catch (err) {
       if (err.status === 401) {
@@ -98,7 +98,10 @@ function App() {
       scheduler_status: (scheduler) => setStatusData((prev) => (prev ? { ...prev, scheduler } : { scheduler })),
       life_status: (life) => {
         setStatusData((prev) => (prev ? { ...prev, life } : { life }));
-        if (!life?.solo?.running) setLiveSoloTurn(null);
+      },
+      evo_status: (evolution) => {
+        setStatusData((prev) => (prev ? { ...prev, evolution } : { evolution }));
+        if (!evolution?.running) setLiveEvoTurn(null);
       },
       turn_start: (ev) => setLiveTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
       text_delta: (ev) => setLiveTurn((prev) => appendTurnText(prev, ev, 'text')),
@@ -109,22 +112,16 @@ function App() {
         setLiveTurn(null);
         refreshAll();
       },
-      solo_turn_start: (ev) => setLiveSoloTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
-      solo_text_delta: (ev) => setLiveSoloTurn((prev) => appendTurnText(prev, ev, 'text')),
-      solo_thought_delta: (ev) => setLiveSoloTurn((prev) => appendTurnText(prev, ev, 'thinking')),
-      solo_tool_call: (ev) => setLiveSoloTurn((prev) => upsertTurnTool(prev, ev)),
-      solo_tool_update: (ev) => setLiveSoloTurn((prev) => upsertTurnTool(prev, ev)),
-      solo_turn_end: () => {
-        setLiveSoloTurn(null);
+      evo_turn_start: (ev) => setLiveEvoTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
+      evo_text_delta: (ev) => setLiveEvoTurn((prev) => appendTurnText(prev, ev, 'text')),
+      evo_thought_delta: (ev) => setLiveEvoTurn((prev) => appendTurnText(prev, ev, 'thinking')),
+      evo_tool_call: (ev) => setLiveEvoTurn((prev) => upsertTurnTool(prev, ev)),
+      evo_tool_update: (ev) => setLiveEvoTurn((prev) => upsertTurnTool(prev, ev)),
+      evo_turn_end: () => {
+        setLiveEvoTurn(null);
         refreshAll();
       },
-      dev_status: (dev) => setStatusData((prev) => (prev ? { ...prev, dev } : { dev })),
-      dev_job_start: (job) => setDevLogEvent({ type: 'start', job, seq: Date.now() }),
-      dev_job_log: (ev) => setDevLogEvent({ type: 'log', ...ev, seq: Date.now() + Math.random() }),
-      dev_job_done: (job) => {
-        setDevLogEvent({ type: 'done', job, seq: Date.now() });
-        refreshAll();
-      },
+      delegate_done: () => refreshAll(),
     });
     return () => es.close();
   }, [tokenReady]);
@@ -183,8 +180,8 @@ function App() {
 
   const rt = statusData?.runtime;
   const gateEnabled = Boolean(statusData?.config?.decisionGate?.enabled);
-  const anyRoutineEnabled = (statusData?.life?.routines || []).some((r) => r.enabled);
-  const bgActive = Boolean(statusData?.life?.solo?.enabled || statusData?.dev?.enabled || anyRoutineEnabled);
+  const evoSt = statusData?.evolution;
+  const memRoutineOn = Boolean(statusData?.life?.memoryRoutine?.enabled);
 
   return html`
     <div class="shell">
@@ -225,26 +222,36 @@ function App() {
               ${statusData?.memory?.enabled ? `${statusData?.memory?.docCount ?? 0} 篇` : '关闭'}
             </span>
           </button>
+          <button class=${tab === 'evolution' ? 'active' : ''} onClick=${() => setTab('evolution')}>
+            <span>自主成长</span>
+            <span class="pill ${evoSt?.running ? 'warn' : evoSt?.paused ? 'danger' : evoSt?.enabled ? 'ok' : ''}">
+              ${evoSt?.running
+                ? '演进中'
+                : evoSt?.paused
+                  ? '暂停'
+                  : (evoSt?.counts?.observingRuns || 0) > 0
+                    ? `观测${evoSt.counts.observingRuns}`
+                    : evoSt?.enabled
+                      ? '巡航'
+                      : '待命'}
+            </span>
+          </button>
           <button class=${tab === 'life' ? 'active' : ''} onClick=${() => setTab('life')}>
-            <span>后台任务</span>
-            <span class="pill ${(statusData?.dev?.runningCount || 0) > 0 || statusData?.life?.solo?.running ? 'warn' : (statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : bgActive ? 'ok' : ''}">
-              ${(statusData?.dev?.runningCount || 0) > 0
-                ? `agy:${statusData.dev.runningCount}`
-                : statusData?.life?.solo?.running
-                  ? '运行中'
-                  : (statusData?.life?.counts?.readyThoughts || 0) > 0
-                    ? `${statusData.life.counts.readyThoughts}念头`
-                    : bgActive
-                      ? '开启'
-                      : '关闭'}
+            <span>生活与记忆</span>
+            <span class="pill ${(statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : memRoutineOn ? 'ok' : ''}">
+              ${(statusData?.life?.counts?.readyThoughts || 0) > 0
+                ? `${statusData.life.counts.readyThoughts}念头`
+                : memRoutineOn
+                  ? '定时'
+                  : '就绪'}
             </span>
           </button>
           <button class=${tab === 'runtime' ? 'active' : ''} onClick=${() => setTab('runtime')}>
-            <span>运行与角色</span>
+            <span>双脑与角色</span>
           </button>
         </nav>
         <div class="side-foot">
-          <div class="mono">${rt?.model || 'grok-4.7'} (${rt?.reasoningEffort || 'low'})</div>
+          <div class="mono">[${rt?.engine || 'grok'}] ${rt?.model || 'grok-4.7'} (${rt?.reasoningEffort || 'low'})</div>
           <div>角色：${rt?.roleName || '未选'}</div>
           <div class="mono">
             上下文：${rt?.context?.tokens > 0 ? (rt.context.tokens >= 1000 ? `${(rt.context.tokens / 1000).toFixed(1)}k` : rt.context.tokens) : '-'}
@@ -300,8 +307,10 @@ function App() {
                   ? html`<${StickersPanel} statusData=${statusData} onError=${setErrorMsg} />`
                   : tab === 'memory'
                     ? html`<${MemoryPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+                    : tab === 'evolution'
+                      ? html`<${EvolutionPanel} statusData=${statusData} liveEvoTurn=${liveEvoTurn} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                       : tab === 'life'
-                        ? html`<${LifePanel} statusData=${statusData} liveSoloTurn=${liveSoloTurn} devLogEvent=${devLogEvent} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+                        ? html`<${LifePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                         : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}
       </main>
     </div>

@@ -6,12 +6,13 @@ import {
   ensureConsoleToken,
   loadConfig,
   loadRuntimeState,
-  resolveActiveGrokModelId,
   saveRuntimeState,
 } from './config.ts';
-import { AgyDevRunner } from './dev/agy-runner.ts';
-import { DevJobStore } from './dev/store.ts';
-import { SoloLifeRunner } from './life/solo-runner.ts';
+import { ensureIdentityAnchor } from './evolution/identity-anchor.ts';
+import { EvolutionRunner } from './evolution/runner.ts';
+import { EvolutionStore } from './evolution/store.ts';
+import { getGitHead } from './evolution/worktree.ts';
+import { ExtensionRegistry } from './extensions/registry.ts';
 import { LifeStore } from './life/store.ts';
 import { MemoryStore } from './memory/store.ts';
 import { QQCardService } from './qq/card-service.ts';
@@ -19,93 +20,122 @@ import { CardTemplateStore } from './qq/card-templates.ts';
 import { QQChannel } from './qq/channel.ts';
 import { MarketStickerStore } from './qq/market-stickers.ts';
 import { QQMediaService } from './qq/media-service.ts';
+import { BrainManager, type BrainMcpSnapshot } from './runtime/brain-manager.ts';
 import { EvalStore } from './runtime/eval-store.ts';
-import { GrokAcpRuntime, syncManagedGrokModelConfig } from './runtime/grok-acp.ts';
-import { ensureGrokPluginBundle } from './runtime/plugin-bundle.ts';
+import type { McpServerEntry } from './runtime/plugin-bundle.ts';
 import { AttentionScheduler } from './scheduler/attention.ts';
 import { DecisionGate } from './scheduler/decision-gate.ts';
+import { DEPLOY_RESTART_EXIT_CODE } from './supervisor.ts';
 import { WebSearchService } from './web-search/service.ts';
 import { createWebServer } from './web/server.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+const DRY_RUN = process.env.QQ_COMPANION_DRY_RUN === '1';
+const DATA_DIR = process.env.QQ_COMPANION_DATA_DIR
+  ? path.resolve(process.env.QQ_COMPANION_DATA_DIR)
+  : path.join(ROOT, 'state');
 
 let config = loadConfig(ROOT);
-const consoleToken = ensureConsoleToken(ROOT, config);
-const savedState = loadRuntimeState(ROOT);
-const promptInfo = buildSystemPrompt(ROOT, config, { includeExtended: true });
-
-if (promptInfo.coreOverBudget) {
-  console.warn(`[warn] prompts/core.md (${promptInfo.coreBytes} B) 超过 5 KB 硬预算，请及时精简。`);
+const envPort = Number(process.env.QQ_COMPANION_PORT);
+if (Number.isInteger(envPort) && envPort >= 1024 && envPort <= 65535) {
+  config = { ...config, port: envPort };
 }
 
-const bundle = ensureGrokPluginBundle({
-  rootDir: ROOT,
-  readOnlyGuard: config.grok.readOnlyGuard,
-  mcpServers: {
-    qq: {
-      command: process.execPath,
-      args: [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')],
-      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
-    },
+const consoleToken = ensureConsoleToken(ROOT, config);
+const savedState = loadRuntimeState(ROOT);
+const gitCommit = getGitHead(ROOT, true);
+
+if (!DRY_RUN) {
+  ensureIdentityAnchor(ROOT, {
+    activeRole: config.activeRole,
+    ownerQQ: config.qq.ownerQQ,
+  });
+}
+
+const extensionRegistry = new ExtensionRegistry(ROOT);
+const getPromptInfo = () => {
+  const built = buildSystemPrompt(ROOT, config, {
+    includeExtended: true,
+    extraAppendix: extensionRegistry.buildSkillIndexPrompt(),
+  });
+  return {
+    systemPrompt: built.prompt,
+    roleName: built.roleName,
+    coreBytes: built.coreBytes,
+    roleBytes: built.roleBytes,
+    coreOverBudget: built.coreOverBudget,
+  };
+};
+const initialPrompt = getPromptInfo();
+
+const getMcpSnapshot = (actor: 'foreground' | 'evolution'): BrainMcpSnapshot => {
+  const envBase = {
+    QQ_COMPANION_ROOT: ROOT,
+    QQ_COMPANION_PORT: String(config.port),
+  };
+  const mcpServers: Record<string, McpServerEntry> = {
+    ...(actor === 'foreground'
+      ? {
+          qq: {
+            command: process.execPath,
+            args: [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')],
+            env: envBase,
+          },
+        }
+      : {}),
     memory: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'memory', 'mcp-server.ts')],
-      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
+      env: envBase,
     },
     web: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'web-search', 'mcp-server.ts')],
-      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port) },
+      env: envBase,
     },
     life: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'life', 'mcp-server.ts')],
-      env: { QQ_COMPANION_ROOT: ROOT, QQ_COMPANION_PORT: String(config.port), LIFE_MCP_ACTOR: 'foreground' },
+      env: { ...envBase, LIFE_MCP_ACTOR: actor === 'evolution' ? 'solo' : 'foreground' },
     },
-  },
-});
+    system: {
+      command: process.execPath,
+      args: [path.join(ROOT, 'src', 'system', 'mcp-server.ts')],
+      env: { ...envBase, SYSTEM_MCP_ACTOR: actor },
+    },
+    ...extensionRegistry.getMcpServers(config.port),
+  };
+  return {
+    mcpServers,
+    skills: extensionRegistry.getSkillLinks(),
+    trustedExtensionIds: extensionRegistry.getTrustedExtensionIds(),
+  };
+};
 
 const getSecrets = () => collectConfigSecrets(config, consoleToken);
-const dbPath = path.join(ROOT, 'state', 'companion.sqlite');
+const dbPath = path.join(DATA_DIR, 'companion.sqlite');
 const evalStore = new EvalStore(dbPath, getSecrets);
 const lifeStore = new LifeStore(dbPath);
-const devStore = new DevJobStore(dbPath, { getSecrets });
+const evolutionStore = new EvolutionStore(dbPath, ROOT);
 const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
 const cardTemplateStore = new CardTemplateStore(dbPath);
 
-const initialGrokModel = resolveActiveGrokModelId(config.grok);
-try {
-  if (config.grok.providerId) {
-    const activeProvider = config.llmProviders.providers.find((p) => p.id === config.grok.providerId);
-    if (activeProvider) {
-      syncManagedGrokModelConfig({ provider: activeProvider, modelId: config.grok.model });
-    } else {
-      console.warn(`[qq-companion] 未找到主会话配置的供应商「${config.grok.providerId}」，跳过写入 ~/.grok/config.toml`);
-    }
-  } else {
-    syncManagedGrokModelConfig(null);
-  }
-} catch (err) {
-  console.warn(`[qq-companion] 同步 ~/.grok/config.toml 动态模型块失败：${err instanceof Error ? err.message : String(err)}`);
-}
-
-const runtime = new GrokAcpRuntime({
-  cli: config.grok.cli,
-  cwd: bundle.workspaceDir,
-  pluginDir: bundle.pluginDir,
-  model: initialGrokModel,
-  reasoningEffort: config.grok.reasoningEffort,
-  systemPrompt: promptInfo.prompt,
-  roleName: promptInfo.roleName,
-  coreBytes: promptInfo.coreBytes,
-  roleBytes: promptInfo.roleBytes,
-  coreOverBudget: promptInfo.coreOverBudget,
-  sessionId: savedState.sessionId,
+const runtime = new BrainManager({
+  rootDir: ROOT,
+  getConfig: () => config,
+  getMcpSnapshot,
+  initialPrompt,
+  gitCommit,
+  sessions: savedState.sessions,
   pendingCarryover: savedState.pendingCarryover,
   evalStore: config.eval.enabled ? evalStore : undefined,
-  onSessionIdChange: (sessionId) => saveRuntimeState(ROOT, { sessionId }),
-  onCarryoverChange: (pendingCarryover) => saveRuntimeState(ROOT, { pendingCarryover }),
+  onSessionChange: (engine, sessionId) => {
+    if (!DRY_RUN) saveRuntimeState(ROOT, { sessions: { [engine]: sessionId } });
+  },
+  onCarryoverChange: (pendingCarryover) => {
+    if (!DRY_RUN) saveRuntimeState(ROOT, { pendingCarryover });
+  },
 });
 
 const webSearch = new WebSearchService({ getConfig: () => config });
@@ -127,34 +157,69 @@ const cardService = new QQCardService({
 });
 const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
 
-let pendingPromptReload = false;
-function schedulePromptReload(): void {
-  const apply = () => {
-    pendingPromptReload = false;
-    const built = buildSystemPrompt(ROOT, config, { includeExtended: true });
-    runtime
-      .reloadSystemPrompt(
-        {
-          systemPrompt: built.prompt,
-          roleName: built.roleName,
-          coreBytes: built.coreBytes,
-          roleBytes: built.roleBytes,
-          coreOverBudget: built.coreOverBudget,
-        },
-        { resetSession: false },
-      )
-      .catch((err: unknown) => {
-        console.warn(`[prompt-optimize] 热重载系统提示词失败：${err instanceof Error ? err.message : String(err)}`);
-      });
+let pendingReloadTarget: 'all' | 'extensions' | 'prompt' | null = null;
+async function performHotReload(target: 'all' | 'extensions' | 'prompt'): Promise<void> {
+  if (target === 'all' || target === 'extensions') {
+    extensionRegistry.reload();
+  }
+  if (target === 'all') {
+    const reloadedCfg = loadConfig(ROOT);
+    config = { ...reloadedCfg, port: config.port };
+  }
+  const apply = async () => {
+    pendingReloadTarget = null;
+    const built = getPromptInfo();
+    if (target === 'extensions' || target === 'all') {
+      await runtime.reloadSystemPrompt(built, { resetSession: false });
+      await runtime.reloadTools();
+    } else {
+      await runtime.reloadSystemPrompt(built, { resetSession: false });
+    }
   };
   const st = runtime.getStatus().state;
   if (st === 'busy' || st === 'starting') {
-    if (pendingPromptReload) return;
-    pendingPromptReload = true;
-    runtime.once('turn_end', () => apply());
+    pendingReloadTarget = pendingReloadTarget === 'all' ? 'all' : target;
+    runtime.once('turn_end', () => {
+      if (pendingReloadTarget) void apply().catch(() => {});
+    });
     return;
   }
-  apply();
+  if (!DRY_RUN) {
+    await apply();
+  }
+}
+
+function waitForForegroundIdle(timeoutMs = 30_000): Promise<void> {
+  if (runtime.getStatus().state !== 'busy') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      runtime.off('turn_end', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    timer.unref();
+    runtime.once('turn_end', done);
+  });
+}
+
+let shuttingDown = false;
+function shutdown(signal: string, exitCode = 0): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[qq-companion] 收到 ${signal}，正在安全落盘关闭 (exit=${exitCode})…`);
+  evolutionRunner.stop();
+  scheduler.stop();
+  qqChannel.stop();
+  runtime.stop();
+  memoryStore.close();
+  cardTemplateStore.close();
+  evolutionStore.close();
+  lifeStore.close();
+  evalStore.close();
+  server.close(() => process.exit(exitCode));
+  server.closeAllConnections?.();
+  setTimeout(() => process.exit(exitCode), 2000).unref();
 }
 
 const scheduler = new AttentionScheduler({
@@ -165,38 +230,43 @@ const scheduler = new AttentionScheduler({
   lifeStore,
   fetchGateImages: (key, ids, max) => mediaService.fetchGateImages(key, ids, max),
   initialSleeping: savedState.sleeping,
-  onSleepChange: (sleeping) => saveRuntimeState(ROOT, { sleeping }),
-  onLifeChange: () => soloRunner.emit('status', soloRunner.getStatus()),
-  onDevNotified: (jobId) => devStore.markNotified(jobId),
+  onSleepChange: (sleeping) => {
+    if (!DRY_RUN) saveRuntimeState(ROOT, { sleeping });
+  },
+  onLifeChange: () => evolutionRunner.emitStatus(),
+  onActivity: () => evolutionRunner.notifyNewActivity(),
 });
 
-const devRunner = new AgyDevRunner({
+const evolutionRunner = new EvolutionRunner({
   rootDir: ROOT,
   getConfig: () => config,
-  store: devStore,
-  onJobFinished: (job) => scheduler.enqueueDevCompletion(job),
-});
-
-const soloRunner = new SoloLifeRunner({
-  rootDir: ROOT,
-  getConfig: () => config,
-  setConfig: (next) => { config = next; },
   getSecrets,
+  brainManager: runtime,
+  getMcpSnapshot,
+  evolutionStore,
   lifeStore,
   memoryStore,
   qqChannel,
   evalStore,
   onThoughtsReady: () => scheduler.notifyProactiveReady(),
-  onPromptFilesChanged: () => schedulePromptReload(),
+  onDelegateFinished: (task) => scheduler.enqueueDelegateCompletion(task),
+  onHotReload: performHotReload,
+  waitForForegroundIdle,
+  onRequestDeployRestart: () => shutdown('DEPLOY_RESTART', DEPLOY_RESTART_EXIT_CODE),
 });
 
 const server = createWebServer({
   rootDir: ROOT,
+  dryRun: DRY_RUN,
   getConfig: () => config,
   setConfig: (next) => { config = next; },
   consoleToken,
   runtime,
   evalStore,
+  extensionRegistry,
+  evolutionStore,
+  evolutionRunner,
+  onHotReload: performHotReload,
   qqChannel,
   mediaService,
   cardService,
@@ -206,40 +276,25 @@ const server = createWebServer({
   scheduler,
   decisionGate,
   lifeStore,
-  soloRunner,
-  devStore,
-  devRunner,
 });
 
-let shuttingDown = false;
-function shutdown(signal: string): void {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`\n收到 ${signal}，正在安全关闭…`);
-  devRunner.stop();
-  soloRunner.stop();
-  scheduler.stop();
-  qqChannel.stop();
-  runtime.stop();
-  memoryStore.close();
-  cardTemplateStore.close();
-  devStore.close();
-  lifeStore.close();
-  evalStore.close();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 2000).unref();
-}
-
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT', 0));
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
 
 server.listen(config.port, '127.0.0.1', () => {
+  if (DRY_RUN) {
+    console.log(`[qq-companion] DRY_RUN 冒烟就绪：http://127.0.0.1:${config.port}/api/health`);
+    return;
+  }
+  const fg = config.brain.foreground;
+  const evo = config.brain.evolution;
   console.log(`[qq-companion] 控制台已启动：http://127.0.0.1:${config.port}/#token=${consoleToken}`);
-  console.log(`[qq-companion] 正在拉起常驻 Grok ACP (${initialGrokModel} / ${config.grok.reasoningEffort})…`);
+  console.log(`[qq-companion] 前台主脑：${fg.engine}/${fg.model} (${fg.reasoningEffort})｜后台演进大脑：${evo.engine}/${evo.model} (${evo.reasoningEffort})`);
   const memSt = memoryStore.getStatus();
-  console.log(`[qq-companion] 本地活页纸记忆就绪 (${memSt.docCount} 篇, ${(memSt.totalBytes / 1024).toFixed(1)} KB)`);
+  const extCount = extensionRegistry.list().filter((e) => e.enabled).length;
+  console.log(`[qq-companion] 记忆 ${memSt.docCount} 篇 · 动态器官 ${extCount} 个 · Git ${gitCommit || '无'} · 托管=${process.env.QQ_COMPANION_SUPERVISED === '1'}`);
   scheduler.start();
-  soloRunner.start();
+  evolutionRunner.start();
   if (config.qq.enabled) {
     qqChannel.start().catch((err: unknown) => {
       console.error(`[qq-companion] QQ 通道启动失败：${err instanceof Error ? err.message : String(err)}`);
@@ -247,8 +302,8 @@ server.listen(config.port, '127.0.0.1', () => {
   }
   runtime.start().then(() => {
     const st = runtime.getStatus();
-    console.log(`[qq-companion] ACP 就绪 (pid=${st.pid}, session=${st.sessionId}, 角色=${st.roleName || '无'})`);
+    console.log(`[qq-companion] 主脑就绪 (engine=${st.engine}, session=${st.sessionId || 'new'}, 角色=${st.roleName || '无'})`);
   }).catch((err: unknown) => {
-    console.error(`[qq-companion] ACP 启动失败：${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[qq-companion] 主脑启动失败：${err instanceof Error ? err.message : String(err)}`);
   });
 });

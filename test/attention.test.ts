@@ -20,7 +20,7 @@ class FakeRuntime extends EventEmitter implements RuntimeLike {
     return { state: this.state, roleName: '小热狗' };
   }
 
-  async sendPrompt(text: string, options?: { trigger?: EvalTrigger }) {
+  async sendPrompt(text: string, options?: { trigger?: EvalTrigger; trustTier?: string }) {
     this.prompts.push({ text, trigger: options?.trigger });
     return {};
   }
@@ -727,8 +727,7 @@ test('AttentionScheduler tracks owner authorization per turn and routes dev-done
   const channel = new FakeChannel();
   const runtime = new FakeRuntime();
   const gate = new DecisionGate({ rootDir: ROOT, getConfig: () => cfg });
-  const observedAuth: boolean[] = [];
-  const notifiedIds: number[] = [];
+  const observedTrust: string[] = [];
 
   const sched = new AttentionScheduler({
     getConfig: () => cfg,
@@ -736,77 +735,76 @@ test('AttentionScheduler tracks owner authorization per turn and routes dev-done
     decisionGate: gate,
     runtime,
     lifeStore,
-    onDevNotified: (id) => notifiedIds.push(id),
     now: () => now,
   });
 
   runtime.sendPrompt = async (text, options) => {
-    observedAuth.push(sched.isCurrentTurnOwnerAuthorized());
+    observedTrust.push(`${sched.getActiveTrustTier()}:${options?.trustTier ?? ''}`);
     runtime.prompts.push({ text, trigger: options?.trigger });
     return { stopReason: 'end_turn' };
   };
 
   try {
     sched.start();
-    // Non-owner group mention -> NOT authorized for agy
+    // 1. Non-owner group mention -> external
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'atMention', seq: 1, messageId: 'd1' }));
     assert.equal(await sched.flush(), true);
-    assert.equal(observedAuth[0], false);
-    assert.equal(sched.isCurrentTurnOwnerAuthorized(), true);
+    assert.equal(observedTrust[0], 'external:external');
+    assert.equal(sched.getActiveTrustTier(), 'trusted');
 
-    // Owner group mention -> authorized for agy
+    // 2. Owner message inside a group chat -> STILL external (group context may include untrusted peers!)
     channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '88888', directWakeReason: 'atMention', seq: 2, messageId: 'd2' }));
     assert.equal(await sched.flush(), true);
-    assert.equal(observedAuth[1], true);
+    assert.equal(observedTrust[1], 'external:external');
 
-    // Self-initiated solo dev job (no targetKey) turns into a self_thought
+    // 3. Pure owner private DM -> trusted!
+    channel.emit('incoming', makeEvent({ key: 'private:88888', kind: 'private', peerId: '88888', userId: '88888', directWakeReason: 'private', seq: 3, messageId: 'd3' }));
+    assert.equal(await sched.flush(), true);
+    assert.equal(observedTrust[2], 'trusted:trusted');
+
+    // 4. Mixed batch (owner DM + group chat) -> drops to external!
+    channel.emit('incoming', makeEvent({ key: 'private:88888', kind: 'private', peerId: '88888', userId: '88888', directWakeReason: 'private', seq: 4, messageId: 'd4' }));
+    channel.emit('incoming', makeEvent({ key: 'group:60001', userId: '20002', directWakeReason: 'atMention', seq: 5, messageId: 'd5' }));
+    assert.equal(await sched.flush(), true);
+    assert.equal(observedTrust[3], 'external:external');
+
+    // 5. Self-initiated delegate (no targetKey) turns into a self_thought
     sched.setSleeping(true);
-    const baseJob = {
-      actor: 'solo' as const,
+    const baseTask = {
       prompt: 'p',
+      engine: 'agy' as const,
+      model: 'claude-opus-5-5-high',
       cwd: 'C:\\proj',
-      model: 'gemini-4-neon-xhigh',
-      permissionMode: 'auto' as const,
-      sandbox: false,
       conversationId: 'c1',
-      intentId: 0,
       status: 'completed' as const,
       summary: '构建通过',
       errorText: '',
-      logTail: '',
-      usage: { inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 0 },
-      quotaWarning: '',
-      numTurns: 1,
-      createdAt: now,
       startedAt: now,
       finishedAt: now + 5000,
-      notifiedAt: 0,
     };
-    sched.enqueueDevCompletion({ ...baseJob, id: 10, title: '独处实验', notifyTargetKey: '' });
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 10, title: '独处实验', notifyTargetKey: '' });
     assert.equal(lifeStore.listThoughts({ status: 'ready' }).length, 1);
-    assert.deepEqual(notifiedIds, [10]);
 
-    // While sleeping, QQ dev-done waits, while WebUI dev-done flushes immediately
-    sched.enqueueDevCompletion({ ...baseJob, id: 11, title: '群需求', notifyTargetKey: 'group:60001' });
+    // While sleeping, QQ delegate completion waits, while WebUI delegate flushes immediately
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 11, title: '群需求', notifyTargetKey: 'group:60001' });
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(runtime.prompts.length, 2);
+    assert.equal(runtime.prompts.length, 4);
 
-    sched.enqueueDevCompletion({ ...baseJob, id: 12, title: '控制台需求', notifyTargetKey: 'webui' });
+    sched.enqueueDelegateCompletion({ ...baseTask, id: 12, title: '控制台需求', notifyTargetKey: 'webui' });
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(runtime.prompts.length, 3);
-    assert.equal(runtime.prompts[2].trigger, 'dev-done');
-    assert.ok(runtime.prompts[2].text.includes('控制台需求'));
-    assert.deepEqual(notifiedIds, [10, 12]);
+    assert.equal(runtime.prompts.length, 5);
+    assert.equal(runtime.prompts[4].trigger, 'delegate');
+    assert.ok(runtime.prompts[4].text.includes('控制台需求'));
 
-    // Waking up delivers held QQ dev-done
+    // Waking up delivers held QQ delegate completion
     sched.setSleeping(false);
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(runtime.prompts.length, 4);
-    assert.equal(runtime.prompts[3].trigger, 'dev-done');
-    assert.ok(runtime.prompts[3].text.includes('group:60001'));
-    assert.deepEqual(notifiedIds, [10, 12, 11]);
+    assert.equal(runtime.prompts.length, 6);
+    assert.equal(runtime.prompts[5].trigger, 'delegate');
+    assert.ok(runtime.prompts[5].text.includes('group:60001'));
 
-    // Idle rollover compact fires when real context.tokens reaches grok.autoCompactTokens (with cooldown)
+    // Idle rollover compact fires when real context.tokens reaches autoCompactTokens (with cooldown)
+    cfg.brain.autoCompactTokens = 80_000;
     cfg.grok.autoCompactTokens = 80_000;
     let fakeTokens = 85_000;
     const compactCalls: string[] = [];

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { CompanionConfig } from '../config.ts';
-import type { AgyJobRow } from '../dev/store.ts';
+import type { DelegateTaskRow } from '../evolution/store.ts';
 import {
   formatLocalClockLabel,
   type LifeStore,
@@ -9,6 +9,7 @@ import {
 } from '../life/store.ts';
 import type { IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
 import { describeAge } from '../qq/model-view.ts';
+import type { TrustTier } from '../runtime/brain.ts';
 import type { EvalTrigger } from '../runtime/eval-store.ts';
 import type { AcpStatusSnapshot } from '../runtime/grok-acp.ts';
 import type { DecisionGate, DecisionGateImage } from './decision-gate.ts';
@@ -36,7 +37,7 @@ export interface QueuedWake {
 
 export interface RuntimeLike {
   getStatus(): Pick<AcpStatusSnapshot, 'state' | 'roleName'> & { context?: { tokens: number } };
-  sendPrompt(text: string, options?: { trigger?: EvalTrigger; timeoutMs?: number }): Promise<unknown>;
+  sendPrompt(text: string, options?: { trigger?: EvalTrigger; trustTier?: TrustTier; timeoutMs?: number }): Promise<unknown>;
   compact?(guidance: string): Promise<unknown>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -79,7 +80,7 @@ export interface AttentionSchedulerOptions {
   retryMaxMs?: number;
   onSleepChange?: (sleeping: boolean) => void;
   onLifeChange?: () => void;
-  onDevNotified?: (jobId: number) => void;
+  onActivity?: () => void;
   now?: () => number;
 }
 
@@ -213,35 +214,51 @@ export function formatSelfIntentPrompt(intent: SelfIntentRow, opts?: WakePromptM
   ].join('\n');
 }
 
-const DEV_STATUS_LABELS: Record<AgyJobRow['status'], string> = {
+const DELEGATE_STATUS_LABELS: Record<DelegateTaskRow['status'], string> = {
   running: '运行中',
   completed: '已完成',
   failed: '失败',
   canceled: '已取消',
-  timeout: '超时中止',
-  interrupted: '重启中断',
 };
 
-export function formatDevDonePrompt(job: AgyJobRow, opts?: WakePromptMetaOptions): string {
+export function formatDelegateDonePrompt(task: DelegateTaskRow, opts?: WakePromptMetaOptions): string {
   const header = formatClockHeader(opts);
-  const durSec = job.finishedAt > job.startedAt ? Math.max(1, Math.round((job.finishedAt - job.startedAt) / 1000)) : 0;
+  const durSec = task.finishedAt > task.startedAt ? Math.max(1, Math.round((task.finishedAt - task.startedAt) / 1000)) : 0;
   const durLabel = durSec >= 60 ? `${Math.floor(durSec / 60)}分${durSec % 60}秒` : `${durSec}秒`;
-  const isWebui = job.notifyTargetKey === 'webui';
-  const bodyText = (job.summary || job.errorText || '无摘要输出').slice(0, 1200);
+  const isWebui = !task.notifyTargetKey || task.notifyTargetKey === 'webui';
+  const bodyText = (task.summary || task.errorText || '无摘要输出').slice(0, 1400);
   const guide = isWebui
-    ? '后台那件开发做完了。在这里跟号主说结果；没做成也照实说，要续跑就再派一条。'
-    : `后台那件开发做完了。先用 qq_get_conversation_history 看一眼 ${job.notifyTargetKey} 现在的气氛，再用 qq_send_message 把结果告诉对方。没做成也照实说，要续跑就带上 conversationId 再派一条 kind="solo"。`;
+    ? '后台异步委派的任务做完了。在这里自然地把结果告诉号主；没做成也照实说，需要追改可带 conversationId 再调 sys_delegate。'
+    : `后台异步委派的任务做完了。先用 qq_get_conversation_history 看一眼 ${task.notifyTargetKey} 现在的气氛，再用 qq_send_message 把结果告诉对方。`;
   return [
     ...(header ? [header] : []),
-    `【后台开发任务结束 #${job.id}（${DEV_STATUS_LABELS[job.status] ?? job.status}）】`,
-    `- 标题：${job.title}`,
-    `- 目录：${job.cwd}`,
-    `- 模型：${job.model}（耗时 ${durLabel}${job.conversationId ? `，conversationId=${job.conversationId}` : ''}）`,
-    `- 回报目标：${isWebui ? 'WebUI 控制台' : job.notifyTargetKey}`,
-    ...(job.quotaWarning ? [`- 配额提示：${job.quotaWarning}`] : []),
+    `【后台委派任务结束 #${task.id}（${DELEGATE_STATUS_LABELS[task.status] ?? task.status}）】`,
+    `- 标题：${task.title}`,
+    `- 目录：${task.cwd}`,
+    `- 大脑：${task.engine}/${task.model}（耗时 ${durLabel}${task.conversationId ? `，conversationId=${task.conversationId}` : ''}）`,
+    `- 回报目标：${isWebui ? 'WebUI 控制台' : task.notifyTargetKey}`,
     `- 结果摘要：${bodyText}`,
     guide,
   ].join('\n');
+}
+
+/**
+ * Pure trust classification for a QQ wake batch:
+ * ONLY a pure private:<ownerQQ> batch (no group chats, no third-party users, no social requests)
+ * receives `trusted` host authority. Any mixed batch or group wake drops to `external`.
+ */
+export function classifyWakeBatchTrust(batch: readonly QueuedWake[], ownerQQ: string): TrustTier {
+  const owner = String(ownerQQ ?? '').trim();
+  if (!owner || batch.length === 0) return 'external';
+  const ownerKey = `private:${owner}`;
+  const allPureOwnerDm = batch.every(
+    (item) =>
+      item.key === ownerKey &&
+      item.userId === owner &&
+      item.reason !== 'friendRequest' &&
+      item.reason !== 'groupInvite',
+  );
+  return allPureOwnerDm ? 'trusted' : 'external';
 }
 
 export function formatSelfThoughtPrompt(
@@ -279,13 +296,14 @@ export class AttentionScheduler extends EventEmitter {
   private readonly retryMaxMs: number;
   private readonly onSleepChange?: (sleeping: boolean) => void;
   private readonly onLifeChange?: () => void;
-  private readonly onDevNotified?: (jobId: number) => void;
+  private readonly onActivity?: () => void;
   private readonly nowFn: () => number;
 
   private sleeping: boolean;
   private pending = new Map<string, QueuedWake>();
-  private pendingDevReports: AgyJobRow[] = [];
-  private activeTurnAllowAgy = true;
+  private pendingDelegateReports: DelegateTaskRow[] = [];
+  private activeTurnTrustTier: TrustTier = 'trusted';
+  private activeTurnSourceScope = 'webui';
   private hotDebounces = new Map<string, PendingDebounce>();
   private coldDebounces = new Map<string, PendingDebounce>();
   private deferredWhileBusy = new Map<string, { mode: 'hot' | 'cold'; entry: PendingDebounce }>();
@@ -326,7 +344,7 @@ export class AttentionScheduler extends EventEmitter {
     this.retryMaxMs = Math.max(this.retryBaseMs, options.retryMaxMs ?? 30 * 60_000);
     this.onSleepChange = options.onSleepChange;
     this.onLifeChange = options.onLifeChange;
-    this.onDevNotified = options.onDevNotified;
+    this.onActivity = options.onActivity;
     this.nowFn = options.now ?? (() => Date.now());
     this.sleeping = options.initialSleeping === true;
     this.onIncomingBound = (ev) => this.handleIncoming(ev);
@@ -415,37 +433,44 @@ export class AttentionScheduler extends EventEmitter {
     return this.getStatus();
   }
 
-  isCurrentTurnOwnerAuthorized(): boolean {
-    return this.activeTurnAllowAgy;
+  getActiveTrustTier(): TrustTier {
+    return this.activeTurnTrustTier;
   }
 
-  enqueueDevCompletion(job: AgyJobRow): void {
-    const target = String(job.notifyTargetKey ?? '').trim().toLowerCase();
+  getActiveSourceScope(): string {
+    return this.activeTurnSourceScope;
+  }
+
+  isCurrentTurnOwnerAuthorized(): boolean {
+    return this.activeTurnTrustTier === 'trusted';
+  }
+
+  enqueueDelegateCompletion(task: DelegateTaskRow): void {
+    const target = String(task.notifyTargetKey ?? '').trim().toLowerCase();
     if (!target) {
       if (this.lifeStore) {
-        const label = DEV_STATUS_LABELS[job.status] ?? job.status;
-        const snippet = (job.summary || job.errorText || '无输出').replace(/\s+/g, ' ').trim().slice(0, 260);
-        const summary = `后台开发「${job.title}」(#${job.id}) ${label}：${snippet}`.slice(0, 400);
+        const label = DELEGATE_STATUS_LABELS[task.status] ?? task.status;
+        const snippet = (task.summary || task.errorText || '无输出').replace(/\s+/g, ' ').trim().slice(0, 260);
+        const summary = `后台任务「${task.title}」(#${task.id}) ${label}：${snippet}`.slice(0, 400);
         this.lifeStore.pushThought({
           kind: 'share',
           summary,
-          mood: job.status === 'completed' ? '折腾完了' : '卡住了',
+          mood: task.status === 'completed' ? '折腾完了' : '卡住了',
           defaultTtlHours: this.getConfig().autonomy.defaultThoughtTtlHours,
         });
         this.onLifeChange?.();
       }
-      this.onDevNotified?.(job.id);
       this.notifyProactiveReady();
       return;
     }
-    if (!this.pendingDevReports.some((j) => j.id === job.id)) {
-      this.pendingDevReports.push(job);
+    if (!this.pendingDelegateReports.some((t) => t.id === task.id)) {
+      this.pendingDelegateReports.push(task);
     }
     this.notifyProactiveReady();
   }
 
   private shouldAutoCompact(nowMs: number): boolean {
-    const limit = this.getConfig().grok.autoCompactTokens;
+    const limit = this.getConfig().brain.autoCompactTokens || this.getConfig().grok.autoCompactTokens;
     if (!limit || limit <= 0 || !this.runtime.compact) return false;
     if (nowMs - this.lastAutoCompactAt < 180_000) return false;
     const st = this.runtime.getStatus();
@@ -454,7 +479,7 @@ export class AttentionScheduler extends EventEmitter {
   }
 
   private hasEligibleDevReport(): boolean {
-    return this.pendingDevReports.some((j) => !this.sleeping || j.notifyTargetKey === 'webui');
+    return this.pendingDelegateReports.some((t) => !this.sleeping || !t.notifyTargetKey || t.notifyTargetKey === 'webui');
   }
 
   notifyProactiveReady(): void {
@@ -920,13 +945,14 @@ export class AttentionScheduler extends EventEmitter {
     }
 
     const ownerQQ = this.getConfig().qq.ownerQQ.trim();
-    this.activeTurnAllowAgy = Boolean(ownerQQ) && batch.some(
-      (item) => item.userId === ownerQQ || item.key === `private:${ownerQQ}`,
-    );
+    const trustTier = classifyWakeBatchTrust(batch, ownerQQ);
+    this.activeTurnTrustTier = trustTier;
+    this.activeTurnSourceScope = batch[0]?.key || '';
+    this.onActivity?.();
 
     let failed = false;
     try {
-      const res = (await this.runtime.sendPrompt(prompt, { trigger })) as { stopReason?: string; errorText?: string } | undefined;
+      const res = (await this.runtime.sendPrompt(prompt, { trigger, trustTier })) as { stopReason?: string; errorText?: string } | undefined;
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
       if (stopReason === 'error') {
         throw new Error(res?.errorText || '模型请求返回 error');
@@ -978,7 +1004,8 @@ export class AttentionScheduler extends EventEmitter {
       }
       return false;
     } finally {
-      this.activeTurnAllowAgy = true;
+      this.activeTurnTrustTier = 'trusted';
+      this.activeTurnSourceScope = 'webui';
       this.flushing = false;
       this.emit('status', this.getStatus());
       if (this.pending.size > 0 && !this.sleeping && this.runtime.getStatus().state !== 'busy') {
@@ -1023,19 +1050,18 @@ export class AttentionScheduler extends EventEmitter {
       }
     }
 
-    const devIdx = this.pendingDevReports.findIndex((j) => !this.sleeping || j.notifyTargetKey === 'webui');
-    if (devIdx >= 0) {
-      const [job] = this.pendingDevReports.splice(devIdx, 1);
+    const delIdx = this.pendingDelegateReports.findIndex((t) => !this.sleeping || !t.notifyTargetKey || t.notifyTargetKey === 'webui');
+    if (delIdx >= 0) {
+      const [task] = this.pendingDelegateReports.splice(delIdx, 1);
       const meta = this.buildPromptMeta(now);
       const ok = await this.runProactiveTurn({
-        trigger: 'dev-done',
-        prompt: formatDevDonePrompt(job, meta.opts),
+        trigger: 'delegate',
+        prompt: formatDelegateDonePrompt(task, meta.opts),
         stateTs: meta.stateTs,
+        trustTier: 'trusted',
       });
-      if (ok) {
-        this.onDevNotified?.(job.id);
-      } else {
-        this.pendingDevReports.unshift(job);
+      if (!ok) {
+        this.pendingDelegateReports.unshift(task);
       }
       return ok;
     }
@@ -1054,7 +1080,7 @@ export class AttentionScheduler extends EventEmitter {
         trigger: 'self-intent',
         prompt: formatSelfIntentPrompt(intent, meta.opts),
         stateTs: meta.stateTs,
-        allowAgy: intent.allowAgy,
+        trustTier: intent.allowAgy ? 'trusted' : 'external',
       });
     }
 
@@ -1104,16 +1130,18 @@ export class AttentionScheduler extends EventEmitter {
     trigger: EvalTrigger;
     prompt: string;
     stateTs?: number;
-    allowAgy?: boolean;
+    trustTier?: TrustTier;
   }): Promise<boolean> {
     this.flushing = true;
-    this.activeTurnAllowAgy = params.allowAgy !== false;
+    const trustTier: TrustTier = params.trustTier ?? 'trusted';
+    this.activeTurnTrustTier = trustTier;
+    this.activeTurnSourceScope = 'proactive';
     this.emit('status', this.getStatus());
     this.onLifeChange?.();
 
     let failed = false;
     try {
-      const res = (await this.runtime.sendPrompt(params.prompt, { trigger: params.trigger })) as
+      const res = (await this.runtime.sendPrompt(params.prompt, { trigger: params.trigger, trustTier })) as
         | { stopReason?: string; errorText?: string }
         | undefined;
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
@@ -1146,7 +1174,8 @@ export class AttentionScheduler extends EventEmitter {
       }
       return false;
     } finally {
-      this.activeTurnAllowAgy = true;
+      this.activeTurnTrustTier = 'trusted';
+      this.activeTurnSourceScope = 'webui';
       this.flushing = false;
       this.emit('status', this.getStatus());
       this.onLifeChange?.();

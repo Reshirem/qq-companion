@@ -9,7 +9,8 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "start": "node src/app.ts",
+    "start": "node src/supervisor.ts",
+    "start:worker": "node src/app.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "smoke:acp": "node scripts/smoke-acp.ts"

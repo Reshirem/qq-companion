@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { buildManagedGrokModelKey, type LlmProviderConfig, type ReasoningEffort } from '../config.ts';
+import { computeRoleHash, type BrainRuntime, type BrainStatusSnapshot, type BrainTurnOptions, type TrustTier } from './brain.ts';
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from './eval-store.ts';
 import { resolveProviderApiKey, resolveProviderUrls, type ProviderModelItem } from './llm-providers.ts';
 
@@ -56,6 +57,7 @@ export interface GrokAcpOptions {
   cli: string;
   cwd: string;
   pluginDir: string;
+  providerId?: string;
   model: string;
   reasoningEffort: ReasoningEffort;
   systemPrompt: string;
@@ -63,11 +65,13 @@ export interface GrokAcpOptions {
   coreBytes: number;
   roleBytes: number;
   coreOverBudget: boolean;
+  gitCommit?: string;
   sessionId?: string;
   pendingCarryover?: string;
   evalStore?: EvalStore;
   onSessionIdChange?: (sessionId: string) => void;
   onCarryoverChange?: (summary: string) => void;
+  onTrustTierChange?: (tier: TrustTier, turnId: string) => void;
 }
 
 export interface ParsedAcpUpdate {
@@ -569,7 +573,8 @@ export function restoreManagedGrokConfig(snapshot: ManagedGrokConfigSnapshot): v
   } catch {}
 }
 
-export class GrokAcpRuntime extends EventEmitter {
+export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
+  readonly engine = 'grok' as const;
   private opts: GrokAcpOptions;
   private child: ChildProcess | null = null;
   private nextRpcId = 1;
@@ -578,6 +583,7 @@ export class GrokAcpRuntime extends EventEmitter {
   private sessionId: string;
   private availableModels: AvailableModelOption[] = [...DEFAULT_MODELS];
   private activeTurnId = '';
+  private activeTrustTier: TrustTier = 'trusted';
   private lastError = '';
   private stderrTail = '';
   private context: ContextUsageSnapshot = emptyContextUsage();
@@ -601,15 +607,24 @@ export class GrokAcpRuntime extends EventEmitter {
     this.pendingCarryover = stripCompactionWrapper(options.pendingCarryover ?? '');
   }
 
-  private setPendingCarryover(summary: string): void {
+  getPendingCarryover(): string {
+    return this.pendingCarryover;
+  }
+
+  setPendingCarryover(summary: string): void {
     const clean = stripCompactionWrapper(summary);
     if (clean === this.pendingCarryover) return;
     this.pendingCarryover = clean;
     this.opts.onCarryoverChange?.(clean);
   }
 
-  getStatus(): AcpStatusSnapshot {
+  getStatus(): BrainStatusSnapshot {
     return {
+      engine: 'grok',
+      providerId: this.opts.providerId ?? '',
+      gitCommit: this.opts.gitCommit ?? '',
+      roleHash: computeRoleHash(this.opts.systemPrompt),
+      trustTier: this.activeTrustTier,
       state: this.state,
       sessionId: this.sessionId,
       model: this.opts.model,
@@ -1011,8 +1026,8 @@ export class GrokAcpRuntime extends EventEmitter {
   async setModel(
     model: string,
     reasoningEffort: ReasoningEffort,
-    options: { forceRestart?: boolean } = {},
-  ): Promise<AcpStatusSnapshot> {
+    options: { forceRestart?: boolean; providerId?: string } = {},
+  ): Promise<BrainStatusSnapshot> {
     if (this.state === 'busy') {
       throw new Error('当前回合正在运行，请等待结束或先中止后再切换模型');
     }
@@ -1021,11 +1036,13 @@ export class GrokAcpRuntime extends EventEmitter {
     }
     const prevModel = this.opts.model;
     const prevEffort = this.opts.reasoningEffort;
+    const prevProviderId = this.opts.providerId;
     const modelChanged = model !== prevModel;
     const shouldRestart = Boolean(options.forceRestart || modelChanged);
     const canResumeRunning = (this.state === 'ready' && Boolean(this.sessionId)) || (this.state === 'error' && shouldRestart);
     this.opts.model = model;
     this.opts.reasoningEffort = reasoningEffort;
+    if (options.providerId !== undefined) this.opts.providerId = options.providerId;
     if (canResumeRunning) {
       try {
         if (shouldRestart) {
@@ -1038,6 +1055,7 @@ export class GrokAcpRuntime extends EventEmitter {
       } catch (err) {
         this.opts.model = prevModel;
         this.opts.reasoningEffort = prevEffort;
+        this.opts.providerId = prevProviderId;
         throw err;
       }
     }
@@ -1048,7 +1066,7 @@ export class GrokAcpRuntime extends EventEmitter {
   async reloadSystemPrompt(
     next: Pick<GrokAcpOptions, 'systemPrompt' | 'roleName' | 'coreBytes' | 'roleBytes' | 'coreOverBudget'>,
     options: { resetSession?: boolean } = {},
-  ): Promise<AcpStatusSnapshot> {
+  ): Promise<BrainStatusSnapshot> {
     if (this.state === 'busy') {
       throw new Error('当前回合正在运行，请先中止后再重载提示词或重置会话');
     }
@@ -1063,7 +1081,7 @@ export class GrokAcpRuntime extends EventEmitter {
 
   async sendPrompt(
     text: string,
-    options: { trigger?: EvalTrigger; timeoutMs?: number } = {},
+    options: BrainTurnOptions = {},
   ): Promise<{ turnId: string; text: string; thinking: string; stopReason: string; usage: TurnUsage; record: EvalTurnRow | null }> {
     const prompt = String(text ?? '').trim();
     if (!prompt) throw new Error('输入内容不能为空');
@@ -1073,6 +1091,7 @@ export class GrokAcpRuntime extends EventEmitter {
     }
 
     const trigger: EvalTrigger = options.trigger ?? 'webui';
+    const trustTier: TrustTier = options.trustTier ?? 'trusted';
     const carryingSummary = trigger !== 'compact' && Boolean(this.pendingCarryover);
     const wirePrompt = carryingSummary ? buildCarryoverPrompt(this.pendingCarryover, prompt) : prompt;
     const turnId = `turn-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -1085,10 +1104,20 @@ export class GrokAcpRuntime extends EventEmitter {
       sawTurnCompletedUsage: false,
     };
     this.activeTurnId = turnId;
+    this.activeTrustTier = trustTier;
+    this.opts.onTrustTierChange?.(trustTier, turnId);
     this.lastTurnErrorDetail = '';
     this.currentTurnBuffer = turnBuf;
     this.setState('busy');
-    this.emit('turn_start', { turnId, trigger, promptPreview: turnBuf.promptPreview, model: this.opts.model, effort: this.opts.reasoningEffort });
+    this.emit('turn_start', {
+      turnId,
+      trigger,
+      trustTier,
+      engine: 'grok',
+      promptPreview: turnBuf.promptPreview,
+      model: this.opts.model,
+      effort: this.opts.reasoningEffort,
+    });
 
     let stopReason = 'error';
     let errorText = '';
@@ -1157,6 +1186,10 @@ export class GrokAcpRuntime extends EventEmitter {
           turnId,
           sessionId: this.sessionId,
           trigger,
+          brainEngine: 'grok',
+          trustTier,
+          gitCommit: this.opts.gitCommit ?? '',
+          roleHash: computeRoleHash(this.opts.systemPrompt),
           model: this.opts.model,
           reasoningEffort: this.opts.reasoningEffort,
           roleName: this.opts.roleName,

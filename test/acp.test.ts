@@ -22,6 +22,7 @@ import {
   syncSessionSummaryModel,
 } from '../src/runtime/grok-acp.ts';
 import { ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
+import { writeTurnTrustState } from '../src/runtime/trust-gate.ts';
 
 test('extractAcpUsage reads nested _meta.usage and handles missing fields', () => {
   const usage = extractAcpUsage({
@@ -176,11 +177,11 @@ rl.on('line', (line) => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test('Plugin workspace guard blocks shell and external writes while allowing writes inside grok-workspace', () => {
+test('Plugin trust guard allows whole-machine access in trusted turns and confines external turns to scratch workspace', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-guard-'));
   try {
-    const { pluginDir, workspaceDir } = ensureGrokPluginBundle({ rootDir: tmpDir, readOnlyGuard: true });
-    const guardScript = path.join(pluginDir, 'hooks', 'read-only-guard.mjs');
+    const { workspaceDir } = ensureGrokPluginBundle({ rootDir: tmpDir, slot: 'foreground' });
+    const guardScript = path.join(tmpDir, 'state', 'runtime-hooks', 'trust-guard-foreground.mjs');
     const runGuard = (payload: Record<string, unknown>) => {
       const res = spawnSync(process.execPath, [guardScript], {
         input: JSON.stringify(payload),
@@ -190,28 +191,26 @@ test('Plugin workspace guard blocks shell and external writes while allowing wri
       return JSON.parse(res.stdout.trim()) as { decision?: string; reason?: string };
     };
 
-    // Shell / monitor / built-in scheduler blocked
-    assert.equal(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).decision, 'deny');
-    assert.equal(runGuard({ toolName: 'monitor', toolInput: { command: 'tail -f x' } }).decision, 'deny');
+    // Trusted turn: full host shell & repo writes allowed, fixed boundaries still protected
+    writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't1', updatedAt: Date.now() }, 'foreground');
+    assert.deepEqual(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }), {});
+    assert.deepEqual(runGuard({ toolName: 'write', toolInput: { file_path: path.join(tmpDir, 'src', 'app.ts') } }), {});
+    assert.equal(runGuard({ toolName: 'write', toolInput: { file_path: path.join(tmpDir, 'src', 'supervisor.ts') } }).decision, 'deny');
     assert.equal(runGuard({ toolName: 'scheduler_create', toolInput: { interval: '1d', prompt: 'x' } }).decision, 'deny');
 
-    // Writes inside isolated workspace allowed (relative and absolute)
-    assert.deepEqual(runGuard({ toolName: 'write', toolInput: { file_path: 'notes/diary.md', content: 'hi' } }), {});
+    // External turn: shell / monitor / core writes blocked, scratch workspace writes allowed
+    writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'external', turnId: 't2', updatedAt: Date.now() }, 'foreground');
+    assert.equal(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).decision, 'deny');
+    assert.equal(runGuard({ toolName: 'monitor', toolInput: { command: 'tail -f x' } }).decision, 'deny');
     assert.deepEqual(
       runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(workspaceDir, 'draft.txt') } }),
       {},
     );
-
-    // Writes escaping workspace or missing path blocked
-    assert.equal(runGuard({ toolName: 'write', toolInput: { file_path: '../companion.sqlite' } }).decision, 'deny');
     assert.equal(
       runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(tmpDir, 'config.json') } }).decision,
       'deny',
     );
     assert.equal(runGuard({ toolName: 'apply_patch', toolInput: {} }).decision, 'deny');
-
-    // Image generation remains allowed
-    assert.deepEqual(runGuard({ toolName: 'image_gen', toolInput: { prompt: 'cute puppy' } }), {});
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

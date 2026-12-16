@@ -1090,6 +1090,61 @@ export class QQChannel extends EventEmitter {
     });
   }
 
+  /**
+   * Read-only non-intrusive history inspection for background review / evolution.
+   * Never modifies unread queues, seenInContextIds, lastHistoryReadAt, or reminder watermarks.
+   */
+  async inspectHistoryReadonly(params: {
+    key: string;
+    afterUnixSec?: number;
+    anchorMessageId?: string;
+    count?: number;
+    reverseOrder?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (!this.transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const count = Math.min(200, Math.max(1, Math.round(Number(params.count) || 30)));
+    const cfg = this.getConfig();
+    const selfId = this.transport.account;
+    const peerNames = await this.resolvePeerSenderNames(kind, peerId);
+
+    let rawRows: RawQQMessage[] = [];
+    if (typeof params.afterUnixSec === 'number' && params.afterUnixSec > 0 && this.transport.getHistoryRange) {
+      rawRows = await this.transport.getHistoryRange({
+        kind,
+        peerId,
+        afterUnixSec: Math.floor(params.afterUnixSec),
+        afterNativeId: '',
+        count,
+      });
+    } else {
+      const anchor = params.anchorMessageId ? String(params.anchorMessageId).replace(/^id:/i, '').trim() : undefined;
+      rawRows = await this.transport.getHistory({
+        kind,
+        peerId,
+        count,
+        anchorId: anchor || undefined,
+        reverseOrder: params.reverseOrder !== false,
+      });
+    }
+    const messages = rawRows
+      .map((row) => {
+        const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 1200 });
+        this.applySenderNames(kind, peerId, msg, peerNames);
+        return msg;
+      })
+      .sort((a, b) => (a.time || 0) - (b.time || 0));
+    const conv = this.conversations.get(key);
+    return {
+      key,
+      name: conv?.name || peerId,
+      readOnly: true,
+      count: messages.length,
+      messages,
+    };
+  }
+
   async getRecentContext(key: string, count = 10): Promise<{ messages: ModelMessageView[]; lastAiReplyAgo: string; unreadCount: number }> {
     const { kind, peerId } = parseQQKey(key);
     const conv = this.ensureConv(kind, peerId);
@@ -1147,7 +1202,8 @@ export class QQChannel extends EventEmitter {
         throw new Error('发送内容不能为空（无正文时需指定群聊 atUserIds 或群聊回复对象）');
       }
       if (b.text) {
-        const check = checkQQOutboundText(b.text, secrets);
+        const allowMarkdown = kind === 'private' && Boolean(this.getConfig().qq.ownerQQ && peerId === this.getConfig().qq.ownerQQ);
+        const check = checkQQOutboundText(b.text, secrets, { allowMarkdown });
         if (!check.ok) throw new Error(check.reason);
       }
       prepared.push({ text: b.text, replyId, atIds, autoAt });

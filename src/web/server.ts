@@ -11,18 +11,19 @@ import {
   saveConfig,
   type CompanionConfig,
 } from '../config.ts';
-import type { AgyDevRunner } from '../dev/agy-runner.ts';
-import type { DevJobStore } from '../dev/store.ts';
-import type { SoloLifeRunner } from '../life/solo-runner.ts';
+import type { EvolutionRunner } from '../evolution/runner.ts';
+import type { EvolutionStore } from '../evolution/store.ts';
+import { loadIdentityAnchor } from '../evolution/identity-anchor.ts';
+import type { ExtensionRegistry } from '../extensions/registry.ts';
 import type { LifeStore } from '../life/store.ts';
 import type { MemoryStore } from '../memory/store.ts';
 import type { QQCardService } from '../qq/card-service.ts';
 import type { QQChannel } from '../qq/channel.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
+import type { BrainManager } from '../runtime/brain-manager.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import {
-  GrokAcpRuntime,
   restoreManagedGrokConfig,
   syncManagedGrokModelConfig,
   type ManagedGrokConfigSnapshot,
@@ -30,20 +31,25 @@ import {
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 import type { DecisionGate } from '../scheduler/decision-gate.ts';
 import type { WebSearchService } from '../web-search/service.ts';
-import { handleDevRoutes } from './dev-routes.ts';
 import { buildLifeStatusSnapshot, handleLifeRoutes } from './life-routes.ts';
 import { handleMediaRoutes } from './media-routes.ts';
 import { handleMemoryRoutes } from './memory-routes.ts';
 import { handleQQRoutes, resolveProviderModelMeta, serializeSafeProviders } from './qq-routes.ts';
+import { handleSystemRoutes } from './system-routes.ts';
 import { handleWebSearchRoutes } from './web-search-routes.ts';
 
 export interface WebServerDeps {
   rootDir: string;
+  dryRun?: boolean;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
   consoleToken: string;
-  runtime: GrokAcpRuntime;
+  runtime: BrainManager;
   evalStore: EvalStore;
+  extensionRegistry: ExtensionRegistry;
+  evolutionStore: EvolutionStore;
+  evolutionRunner: EvolutionRunner;
+  onHotReload: (target: 'all' | 'extensions' | 'prompt') => Promise<void>;
   qqChannel?: QQChannel;
   mediaService?: QQMediaService;
   cardService?: QQCardService;
@@ -53,9 +59,6 @@ export interface WebServerDeps {
   scheduler?: AttentionScheduler;
   decisionGate?: DecisionGate;
   lifeStore?: LifeStore;
-  soloRunner?: SoloLifeRunner;
-  devStore?: DevJobStore;
-  devRunner?: AgyDevRunner;
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -156,21 +159,24 @@ export function createWebServer(deps: WebServerDeps): http.Server {
     const snap = buildLifeStatusSnapshot({
       getConfig: deps.getConfig,
       lifeStore: deps.lifeStore,
-      soloRunner: deps.soloRunner,
+      evolutionRunner: deps.evolutionRunner,
       qqChannel: deps.qqChannel,
     });
     if (snap) broadcast('life_status', snap);
   };
+  const broadcastEvolution = () => {
+    broadcast('evo_status', deps.evolutionRunner.getStatus());
+  };
   deps.qqChannel?.on('status', (payload: unknown) => broadcast('qq_status', payload));
   deps.scheduler?.on('status', (payload: unknown) => broadcast('scheduler_status', payload));
-  deps.soloRunner?.on('status', () => broadcastLife());
-  for (const evName of ['solo_turn_start', 'solo_text_delta', 'solo_thought_delta', 'solo_tool_call', 'solo_tool_update', 'solo_turn_end']) {
-    deps.soloRunner?.on(evName, (payload: unknown) => broadcast(evName, payload));
+  deps.evolutionRunner.on('status', () => {
+    broadcastEvolution();
+    broadcastLife();
+  });
+  for (const evName of ['evo_turn_start', 'evo_text_delta', 'evo_thought_delta', 'evo_tool_call', 'evo_tool_update', 'evo_turn_end']) {
+    deps.evolutionRunner.on(evName, (payload: unknown) => broadcast(evName, payload));
   }
-  deps.devRunner?.on('status', (payload: unknown) => broadcast('dev_status', payload));
-  deps.devRunner?.on('job_start', (payload: unknown) => broadcast('dev_job_start', payload));
-  deps.devRunner?.on('job_log', (payload: unknown) => broadcast('dev_job_log', payload));
-  deps.devRunner?.on('job_done', (payload: unknown) => broadcast('dev_job_done', payload));
+  deps.evolutionRunner.on('delegate_done', (payload: unknown) => broadcast('delegate_done', payload));
 
   const keepalive = setInterval(() => {
     for (const res of sseClients) {
@@ -210,6 +216,22 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       return;
     }
 
+    // Loopback-only lightweight health probe for Supervisor & dry-run verification (no secrets exposed)
+    if (req.method === 'GET' && pathname === '/api/health') {
+      const rt = deps.runtime.getStatus();
+      const brainHealthy = deps.dryRun ? true : (rt.state === 'ready' || rt.state === 'busy');
+      sendJson(res, brainHealthy ? 200 : 503, {
+        ok: brainHealthy,
+        dryRun: Boolean(deps.dryRun),
+        pid: process.pid,
+        supervised: process.env.QQ_COMPANION_SUPERVISED === '1',
+        brainEngine: rt.engine,
+        brainState: rt.state,
+        uptimeMs: Math.round(process.uptime() * 1000),
+      });
+      return;
+    }
+
     // Security baseline #1: loopback Origin check + single consoleToken auth for all /api/*
     if (!isAllowedOrigin(req.headers.origin, cfg.port)) {
       sendJson(res, 403, { error: 'Origin 不匹配' });
@@ -243,8 +265,10 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (req.method === 'GET' && pathname === '/api/status') {
         const roles = listRoleCards(deps.rootDir, cfg);
-        const promptInfo = buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true });
+        const skillAppendix = deps.extensionRegistry.buildSkillIndexPrompt();
+        const promptInfo = buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true, extraAppendix: skillAppendix });
         sendJson(res, 200, {
+          supervised: process.env.QQ_COMPANION_SUPERVISED === '1',
           runtime: deps.runtime.getStatus(),
           activeTurn: deps.runtime.getActiveTurn?.() ?? null,
           qq: deps.qqChannel?.getStatus() ?? null,
@@ -255,19 +279,23 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           life: buildLifeStatusSnapshot({
             getConfig: deps.getConfig,
             lifeStore: deps.lifeStore,
-            soloRunner: deps.soloRunner,
+            evolutionRunner: deps.evolutionRunner,
             qqChannel: deps.qqChannel,
           }),
-          dev: deps.devRunner?.getStatus() ?? null,
+          evolution: deps.evolutionRunner.getStatus(),
+          activeEvoTurn: deps.evolutionRunner.getActiveTurn(),
+          extensions: deps.extensionRegistry.list(),
+          identityAnchor: loadIdentityAnchor(deps.rootDir),
           config: {
             port: cfg.port,
             activeRole: cfg.activeRole,
             rolesDir: cfg.rolesDir,
+            brain: cfg.brain,
+            evolution: cfg.evolution,
             grok: cfg.grok,
             qq: cfg.qq,
             scheduler: cfg.scheduler,
             autonomy: cfg.autonomy,
-            dev: cfg.dev,
             decisionGate: cfg.decisionGate,
             providers: serializeSafeProviders(cfg),
           },
@@ -286,7 +314,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       }
 
       if (req.method === 'GET' && pathname === '/api/prompt') {
-        sendJson(res, 200, buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true }));
+        const skillAppendix = deps.extensionRegistry.buildSkillIndexPrompt();
+        sendJson(res, 200, buildSystemPrompt(deps.rootDir, cfg, { includeExtended: true, extraAppendix: skillAppendix }));
         return;
       }
 
@@ -297,7 +326,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           sendJson(res, 400, { error: '消息内容不能为空' });
           return;
         }
-        const out = await deps.runtime.sendPrompt(text, { trigger: 'webui' });
+        deps.evolutionRunner.notifyNewActivity();
+        const out = await deps.runtime.sendPrompt(text, { trigger: 'webui', trustTier: 'trusted' });
         sendJson(res, 200, out);
         return;
       }
@@ -387,6 +417,15 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           deps.scheduler?.clearBackoff();
           const nextCfg: CompanionConfig = {
             ...cfg,
+            brain: {
+              ...cfg.brain,
+              foreground: {
+                ...cfg.brain.foreground,
+                providerId,
+                model,
+                reasoningEffort: effort,
+              },
+            },
             grok: { ...cfg.grok, providerId, model, reasoningEffort: effort },
           };
           deps.setConfig(nextCfg);
@@ -394,6 +433,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           sendJson(res, 200, {
             ok: true,
             runtime: status,
+            brain: nextCfg.brain,
             grok: nextCfg.grok,
             managedProfileKey: providerId ? profileKey : '',
             configUpdated: snapshot.changed,
@@ -506,12 +546,18 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       }
 
       if (
-        await handleDevRoutes(req, res, url, {
+        await handleSystemRoutes(req, res, url, {
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
-          devStore: deps.devStore,
-          devRunner: deps.devRunner,
+          brainManager: deps.runtime,
+          evalStore: deps.evalStore,
+          extensionRegistry: deps.extensionRegistry,
+          evolutionStore: deps.evolutionStore,
+          evolutionRunner: deps.evolutionRunner,
+          scheduler: deps.scheduler,
+          onHotReload: deps.onHotReload,
+          onEvolutionChange: broadcastEvolution,
           readJsonBody,
           sendJson,
         })
@@ -524,10 +570,9 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
-          runtime: deps.runtime,
           evalStore: deps.evalStore,
           lifeStore: deps.lifeStore,
-          soloRunner: deps.soloRunner,
+          evolutionRunner: deps.evolutionRunner,
           qqChannel: deps.qqChannel,
           scheduler: deps.scheduler,
           onLifeChange: broadcastLife,
