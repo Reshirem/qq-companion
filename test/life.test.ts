@@ -774,18 +774,28 @@ test('runPromptOptimize enforces thresholds and proposal guards, auto-applies wi
   const lifeStore = new LifeStore(dbPath);
   const evalStore = new EvalStore(dbPath);
 
-  const addGroupTurn = (idx: number) =>
+  const addGroupTurn = (
+    idx: number,
+    overrides: Partial<{
+      trigger: Parameters<EvalStore['recordTurn']>[0]['trigger'];
+      model: string;
+      reasoningEffort: string;
+      promptPreview: string;
+      assistantText: string;
+      toolCalls: Array<{ id: string; name: string; status: string; inputPreview?: string; error?: string }>;
+    }> = {},
+  ) =>
     evalStore.recordTurn({
       turnId: `t-${idx}`,
       sessionId: 'main',
-      trigger: 'qq-p2',
-      model: 'grok-4.7',
-      reasoningEffort: 'low',
+      trigger: overrides.trigger ?? 'qq-p2',
+      model: overrides.model ?? 'grok-4.7',
+      reasoningEffort: overrides.reasoningEffort ?? 'low',
       roleName: '小测',
-      promptPreview: `群聊消息 ${idx}`,
-      assistantText: `回复 ${idx}`,
+      promptPreview: overrides.promptPreview ?? `群聊消息 ${idx}`,
+      assistantText: overrides.assistantText ?? `回复 ${idx}`,
       thinkingText: '',
-      toolCalls: [],
+      toolCalls: overrides.toolCalls ?? [],
       stopReason: 'end_turn',
       errorText: '',
       durationMs: 300,
@@ -811,10 +821,75 @@ test('runPromptOptimize enforces thresholds and proposal guards, auto-applies wi
     assert.equal(first.status, 'skipped');
     assert.equal(modelCalls, 0);
 
-    // 2. Fewer than 15 new turns without review skips with 0 LLM calls
-    const t3 = addGroupTurn(3);
-    const t4 = addGroupTurn(4);
-    const t5 = addGroupTurn(5);
+    // 2. decision-gate turns are excluded from optimization count and sampling; fewer than 15 real turns still skips
+    for (let i = 0; i < 20; i += 1) {
+      addGroupTurn(100 + i, {
+        trigger: 'decision-gate',
+        model: 'muse-ember-1.1',
+        reasoningEffort: 'minimal',
+        promptPreview: `门禁上下文 ${i}`,
+        assistantText: '[拦截] action=ignore',
+      });
+    }
+    const t3 = addGroupTurn(3, {
+      trigger: 'qq-p1',
+      model: 'opencode-go--muse-ember-1.1-free',
+      reasoningEffort: 'max',
+      assistantText: '群里回完哥哥了，先收住。',
+      toolCalls: [
+        { id: 'c1', name: 'qq__qq_get_conversation_history', status: 'completed', inputPreview: '{"key":"group:10001"}' },
+        {
+          id: 'c2',
+          name: 'qq__qq_send_message',
+          status: 'completed',
+          inputPreview: JSON.stringify({
+            variant: 'UseTool',
+            tool_name: 'qq__qq_send_message',
+            tool_input: {
+              key: 'group:10001',
+              messages: [{ text: '哥哥我看到啦' }, { text: '等下一起打' }],
+            },
+          }),
+        },
+      ],
+    });
+    const t4 = addGroupTurn(4, {
+      trigger: 'qq-p2',
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+      toolCalls: [
+        {
+          id: 'c3',
+          name: 'qq__qq_send_message',
+          status: 'completed',
+          // Legacy 300-char truncated JSON fallback
+          inputPreview:
+            '{"variant":"UseTool","tool_name":"qq__qq_send_message","tool_input":{"key":"group:10001","messages":[{"text":"这波确实离谱，而且后面被截断了一半',
+        },
+      ],
+    });
+    const t5 = addGroupTurn(5, {
+      trigger: 'qq-p1',
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+      toolCalls: [
+        {
+          id: 'c4',
+          name: 'qq__qq_send_card',
+          status: 'completed',
+          inputPreview: JSON.stringify({ key: 'group:10001', mode: 'link', title: '测试链接' }),
+        },
+        {
+          id: 'c5',
+          name: 'qq__qq_handle_friend_request',
+          status: 'completed',
+          inputPreview: JSON.stringify({ approve: true, remark: '新群友' }),
+        },
+      ],
+    });
+    const eligibleCheck = evalStore.listTurnsForOptimization({ afterId: 2, sinceReviewUpdatedAt: 0, limit: 120 });
+    assert.deepEqual(eligibleCheck.newTurns.map((t) => t.id), [t3.id, t4.id, t5.id]);
+
     const tooFew = await runPromptOptimize({
       rootDir: tmpDir,
       mode: 'auto',
@@ -828,7 +903,7 @@ test('runPromptOptimize enforces thresholds and proposal guards, auto-applies wi
     assert.equal(tooFew.status, 'skipped');
     assert.equal(modelCalls, 0);
 
-    // 3. Manual run filters invalid proposals, auto-applies valid add onto empty .ext.md + records code_note, creates full backup (incl. core.md), triggers reload once
+    // 3. Manual run passes model tags + parsed QQ outbound actions (excl. decision-gate), filters invalid proposals, auto-applies valid add onto empty .ext.md + records code_note, creates full backup (incl. core.md), triggers reload once
     const validExtLine = '- 互动时保持轻快自然的节奏。';
     const proposalPayload = JSON.stringify({
       summary: '过滤坏提案并补充扩展锚点',
@@ -853,6 +928,7 @@ test('runPromptOptimize enforces thresholds and proposal guards, auto-applies wi
       ],
     });
     let reloadCount = 0;
+    let capturedUserPrompt = '';
     const applied = await runPromptOptimize({
       rootDir: tmpDir,
       mode: 'manual',
@@ -861,9 +937,22 @@ test('runPromptOptimize enforces thresholds and proposal guards, auto-applies wi
       getSecrets: () => [secret],
       lifeStore,
       evalStore,
-      invokeModel: async () => ({ ok: true, text: proposalPayload }),
+      invokeModel: async (req) => {
+        capturedUserPrompt = req.userPrompt;
+        return { ok: true, text: proposalPayload };
+      },
       onPromptFilesChanged: () => { reloadCount += 1; },
     });
+    assert.ok(capturedUserPrompt.includes('【本批涉及模型】'));
+    assert.ok(capturedUserPrompt.includes('grok-4.7(low) (2条)'));
+    assert.ok(capturedUserPrompt.includes('opencode-go--muse-ember-1.1-free(max) (1条)'));
+    assert.ok(capturedUserPrompt.includes('model=opencode-go--muse-ember-1.1-free(max)'));
+    assert.ok(capturedUserPrompt.includes('sent: 发QQ[group:10001]: 哥哥我看到啦 / 等下一起打'));
+    assert.ok(capturedUserPrompt.includes('sent: 发QQ[group:10001]: 这波确实离谱，而且后面被截断了一半'));
+    assert.ok(capturedUserPrompt.includes('发卡片[group:10001](link:测试链接)'));
+    assert.ok(capturedUserPrompt.includes('同意好友申请(新群友)'));
+    assert.ok(capturedUserPrompt.includes('note: 群里回完哥哥了，先收住。'));
+    assert.ok(!capturedUserPrompt.includes('[decision-gate]'));
     assert.equal(applied.status, 'ok');
     assert.equal(applied.appliedCount, 1);
     assert.equal(applied.noteCount, 1);

@@ -65,10 +65,19 @@ test('parseAcpSessionUpdate maps text, thought, and tool updates cleanly', () =>
     toolCallId: 'c1',
     title: 'qq_send_message',
     status: 'running',
-    rawInput: { key: 'group:123' },
+    rawInput: { key: 'group:123', messages: [{ text: 'a'.repeat(700) }] },
   });
   assert.equal(tool.kind, 'tool_call');
   assert.equal(tool.tool?.name, 'qq_send_message');
+  assert.ok((tool.tool?.inputPreview?.length ?? 0) > 700);
+  const cappedTool = parseAcpSessionUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'c2',
+    title: 'qq_send_message',
+    status: 'running',
+    rawInput: { key: 'group:123', messages: [{ text: 'b'.repeat(2000) }] },
+  });
+  assert.equal(cappedTool.tool?.inputPreview?.length, 1200);
   assert.equal(parseAcpSessionUpdate({ sessionUpdate: 'unknown' }).kind, 'other');
 
   // _x.ai/session/update context tracking: compaction & per-call turn usage

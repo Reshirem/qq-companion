@@ -88,6 +88,7 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
   const secret = 'super-secret-console-token-123456';
   const store = new EvalStore(':memory:', () => [secret]);
 
+  const longToolInput = `${'消息气泡内容'.repeat(90)} TAIL_MARKER ${secret}`;
   const r1 = store.recordTurn({
     turnId: 't-1',
     sessionId: 's-1',
@@ -98,7 +99,7 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
     promptPreview: `测试泄露 ${secret}`,
     assistantText: '哈哈没问题',
     thinkingText: '内部思考',
-    toolCalls: [],
+    toolCalls: [{ id: 'tc-1', name: 'qq__qq_send_message', status: 'completed', inputPreview: longToolInput }],
     stopReason: 'end_turn',
     errorText: '',
     durationMs: 4000,
@@ -113,6 +114,11 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
   });
   assert.ok(!r1.promptPreview.includes(secret));
   assert.ok(r1.promptPreview.includes('[REDACTED]'));
+  assert.ok((r1.toolCalls[0]?.inputPreview?.length ?? 0) > 450);
+  assert.ok((r1.toolCalls[0]?.inputPreview?.length ?? 0) <= 1200);
+  assert.ok(r1.toolCalls[0]?.inputPreview?.includes('TAIL_MARKER'));
+  assert.ok(!r1.toolCalls[0]?.inputPreview?.includes(secret));
+  assert.ok(r1.toolCalls[0]?.inputPreview?.includes('[REDACTED]'));
   assert.deepEqual(r1.flags, []);
 
   const r2 = store.recordTurn({
@@ -161,6 +167,32 @@ test('EvalStore records, redacts secrets, filters, updates reviews, computes sta
   const lines = jsonl.trim().split('\n');
   assert.equal(lines.length, 1);
   assert.equal(JSON.parse(lines[0]).turnId, 't-2');
+
+  store.recordTurn({
+    turnId: 't-gate',
+    sessionId: 'gate',
+    trigger: 'decision-gate',
+    model: 'muse-ember-1.1',
+    reasoningEffort: 'minimal',
+    roleName: '小热狗',
+    promptPreview: 'gate prompt',
+    assistantText: '[拦截] action=ignore',
+    thinkingText: '',
+    toolCalls: [],
+    stopReason: 'gate_suppressed',
+    errorText: '',
+    durationMs: 100,
+    usage: {
+      inputTokens: 100,
+      cachedReadTokens: 0,
+      outputTokens: 10,
+      reasoningTokens: 0,
+      costUsdTicks: 0,
+      apiDurationMs: 100,
+    },
+  });
+  const optTurns = store.listTurnsForOptimization({ afterId: 0, sinceReviewUpdatedAt: 0 });
+  assert.deepEqual(optTurns.newTurns.map((t) => t.turnId), ['t-1', 't-2']);
 
   store.close();
 });

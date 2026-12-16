@@ -64,6 +64,10 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .msg-details { background: #131620; border: 1px dashed var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; color: var(--muted); }
 .msg-details summary { cursor: pointer; user-select: none; }
 .msg-details pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 11px; color: #b5bfd6; }
+.msg-divider { max-width: 780px; width: 100%; margin: 2px auto; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.msg-divider::before, .msg-divider::after { content: ''; flex: 1; border-top: 1px dashed var(--border); }
+.msg-divider .divider-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); white-space: nowrap; }
+.msg-divider.pending .divider-pill { border-color: rgba(108, 140, 255, 0.45); color: #b9c9ff; background: var(--accent-soft); }
 
 .composer { border-top: 1px solid var(--border); background: var(--surface); padding: 14px 20px; }
 .composer-inner { max-width: 780px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }

@@ -157,7 +157,7 @@ export function parseAcpSessionUpdate(update: unknown): ParsedAcpUpdate {
     const id = String(u.toolCallId ?? u.id ?? '');
     const name = String(u.title ?? u.toolName ?? u.kind ?? 'tool');
     const status = String(u.status ?? (type === 'tool_call' ? 'running' : 'done'));
-    const rawInput = u.rawInput !== undefined ? JSON.stringify(u.rawInput).slice(0, 300) : undefined;
+    const rawInput = u.rawInput !== undefined ? JSON.stringify(u.rawInput).slice(0, 1200) : undefined;
     const errText = status === 'failed' || status === 'error'
       ? String((u.rawOutput as Record<string, unknown> | undefined)?.error ?? u.error ?? 'tool failed').slice(0, 300)
       : undefined;

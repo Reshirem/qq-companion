@@ -253,7 +253,7 @@ export class EvalStore {
     const errorText = redactText(input.errorText, secrets).slice(0, 2000);
     const toolCalls = input.toolCalls.slice(0, 40).map((t) => ({
       ...t,
-      inputPreview: t.inputPreview ? redactText(t.inputPreview, secrets).slice(0, 400) : undefined,
+      inputPreview: t.inputPreview ? redactText(t.inputPreview, secrets).slice(0, 1200) : undefined,
       error: t.error ? redactText(t.error, secrets).slice(0, 400) : undefined,
     }));
     const flags = detectTurnFlags({
@@ -395,7 +395,7 @@ export class EvalStore {
     return rows.map(mapRow);
   }
 
-  /** Foreground & decision-gate turns newer than afterId plus retroactively reviewed older turns. */
+  /** Foreground turns newer than afterId plus retroactively reviewed older turns (excludes decision-gate). */
   listTurnsForOptimization(options: { afterId: number; sinceReviewUpdatedAt?: number; limit?: number }): {
     newTurns: EvalTurnRow[];
     newlyReviewed: EvalTurnRow[];
@@ -403,7 +403,7 @@ export class EvalStore {
     const afterId = Math.max(0, Math.floor(options.afterId));
     const sinceReview = Math.max(0, Math.floor(options.sinceReviewUpdatedAt ?? 0));
     const safeLimit = Math.min(200, Math.max(1, Math.round(options.limit ?? 120)));
-    const eligible = "('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought', 'dev-done', 'decision-gate')";
+    const eligible = "('qq-p1', 'qq-p2', 'qq-p3', 'webui', 'self-intent', 'self-thought', 'dev-done')";
     const newRows = this.db
       .prepare(`SELECT * FROM eval_turns WHERE id > ? AND trigger IN ${eligible} ORDER BY id DESC LIMIT ?`)
       .all(afterId, safeLimit) as Array<Record<string, unknown>>;

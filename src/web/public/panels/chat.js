@@ -11,6 +11,37 @@ function fmtTokens(n) {
   return num >= 1000 ? `${(num / 1000).toFixed(1)}k` : String(num);
 }
 
+function shortModelName(model, managedPrefixes) {
+  const m = String(model || '').trim();
+  if (!m) return '未知模型';
+  for (const prefix of managedPrefixes) {
+    if (m.startsWith(prefix) && m.length > prefix.length) return m.slice(prefix.length);
+  }
+  return m;
+}
+
+function formatModelWithEffort(name, effort) {
+  const ef = String(effort || '').trim();
+  return ef ? `${name} (${ef})` : name;
+}
+
+function describeModelSwitch(prevModel, prevEffort, nextModel, nextEffort, managedPrefixes) {
+  const pm = String(prevModel || '').trim();
+  const nm = String(nextModel || '').trim();
+  const pe = String(prevEffort || '').trim();
+  const ne = String(nextEffort || '').trim();
+  if (!pm || !nm) return null;
+  if (pm === nm && pe === ne) return null;
+  const ps = shortModelName(pm, managedPrefixes);
+  const ns = shortModelName(nm, managedPrefixes);
+  if (pm !== nm) {
+    const leftName = ps === ns ? pm : ps;
+    const rightName = ps === ns ? nm : ns;
+    return `已切换模型：${formatModelWithEffort(leftName, pe)} → ${formatModelWithEffort(rightName, ne)}`;
+  }
+  return `已调整思考档：${ns} ${pe || '-'} → ${ne || '-'}`;
+}
+
 export function ChatPanel({
   runtime,
   providers = [],
@@ -74,11 +105,15 @@ export function ChatPanel({
   }, [selectedProvider]);
 
   const chatTurns = [...turns].reverse();
+  const lastTurn = chatTurns.length ? chatTurns[chatTurns.length - 1] : null;
+  const pendingSwitch = lastTurn && runtime?.model
+    ? describeModelSwitch(lastTurn.model, lastTurn.reasoningEffort, runtime.model, runtime.reasoningEffort, managedPrefixes)
+    : null;
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [chatTurns.length, liveTurn?.text?.length, liveTurn?.thinking?.length]);
+  }, [chatTurns.length, pendingSwitch, liveTurn?.text?.length, liveTurn?.thinking?.length]);
 
   async function handleSend() {
     const text = input.trim();
@@ -280,8 +315,22 @@ export function ChatPanel({
           ? html`<div class="empty">发一句话开始实测吧。每一轮都会自动留底到 SQLite，可在下方一键标评是否有抗拒反应。</div>`
           : null}
 
-        ${chatTurns.map((t) => html`
+        ${chatTurns.map((t, idx) => {
+          const prev = idx > 0 ? chatTurns[idx - 1] : null;
+          const switchText = prev
+            ? describeModelSwitch(prev.model, prev.reasoningEffort, t.model, t.reasoningEffort, managedPrefixes)
+            : null;
+          return html`
           <div key=${t.id} style="display:contents">
+          ${switchText
+            ? html`
+              <div class="msg-divider" title="${prev.model} (${prev.reasoningEffort || '-'}) → ${t.model} (${t.reasoningEffort || '-'})">
+                <span class="divider-pill">
+                  <span class="mono">${switchText}</span>
+                  <span>· ${fmtTime(t.createdAt)}</span>
+                </span>
+              </div>`
+            : null}
           <div class="msg msg-user">
             <div class="bubble">${t.promptPreview}</div>
           </div>
@@ -324,7 +373,17 @@ export function ChatPanel({
             </div>
           </div>
           </div>
-        `)}
+          `;
+        })}
+
+        ${pendingSwitch
+          ? html`
+            <div class="msg-divider ${liveTurn ? '' : 'pending'}" title="${lastTurn.model} (${lastTurn.reasoningEffort || '-'}) → ${runtime.model} (${runtime.reasoningEffort || '-'})">
+              <span class="divider-pill">
+                <span class="mono">${pendingSwitch}${liveTurn ? '' : '（下一轮生效）'}</span>
+              </span>
+            </div>`
+          : null}
 
         ${liveTurn
           ? html`
