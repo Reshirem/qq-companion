@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,10 +13,12 @@ import {
 } from '../src/evolution/identity-anchor.ts';
 import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
+import { ExtensionRegistry } from '../src/extensions/registry.ts';
 import { LifeStore } from '../src/life/store.ts';
 import { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
+import { handleSystemRoutes } from '../src/web/system-routes.ts';
 
 test('IdentityAnchor enforces immutable role/owner invariants and snapshots restore non-Git assets atomically', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-anchor-'));
@@ -178,6 +181,174 @@ test('EvolutionStore freezes acceptanceCriteria, renders EVOLUTION.md, and Evolu
     assert.equal(revRes.run.verdict, 'reverted');
     assert.equal(fs.readFileSync(path.join(tmpDir, 'roles', '小测.md'), 'utf8'), '# 小测\n初始人设');
     assert.equal(hotReloads, 1);
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EvolutionRunner anchors initial error cursor baseline to skip legacy errors and /api/evolution/checkpoint supports pace-only updates without goalId', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-cursor-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let now = Date.parse('2026-12-16T06:00:00Z');
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' };
+  cfg.evolution.enabled = true;
+  cfg.evolution.autoTriggerOnErrors = 3;
+  cfg.evolution.allowCuriosityProactive = false;
+
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
+  ensureIdentityAnchor(tmpDir, { activeRole: '小测', ownerQQ: '88888' });
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const extensionRegistry = new ExtensionRegistry(tmpDir);
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
+    gitCommit: 'abc1234',
+    evalStore,
+  });
+
+  const recordFailedTurn = (idx: number) =>
+    evalStore.recordTurn({
+      turnId: `err-${idx}`,
+      sessionId: 's-err',
+      trigger: 'qq-p1',
+      model: 'grok-4.7',
+      reasoningEffort: 'low',
+      roleName: '小测',
+      promptPreview: `legacy ${idx}`,
+      assistantText: '',
+      thinkingText: '',
+      toolCalls: [{ id: `t-${idx}`, name: 'qq_send_message', status: 'failed', error: 'boom' }],
+      stopReason: 'error',
+      errorText: 'boom',
+      durationMs: 1200,
+      usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 0 },
+    });
+
+  // Seed 4 legacy error turns BEFORE EvolutionRunner ever initializes its cursor.
+  for (let i = 1; i <= 4; i++) recordFailedTurn(i);
+  const legacyMaxId = evalStore.getMaxTurnId();
+
+  let quotaChecks = 0;
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    fetchUsageImpl: async () => {
+      quotaChecks += 1;
+      return {
+        ok: true,
+        fetchedAt: now,
+        cached: false,
+        model: 'gemini-4-neon-xhigh',
+        targetGroupId: 'gemini',
+        thresholds: { min5hPct: 25, minWeeklyPct: 15 },
+        groups: [],
+        targetGroup: {
+          groupId: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [],
+          pct5h: 10,
+          reset5h: new Date(now + 3600_000).toISOString(),
+          reset5hLabel: '15:00',
+          pctWeekly: 50,
+          resetWeekly: '',
+          resetWeeklyLabel: '',
+          below5h: true,
+          belowWeekly: false,
+          belowThreshold: true,
+          warningText: 'quota low in test',
+        },
+      };
+    },
+    now: () => now,
+    tickMs: 60_000,
+  });
+
+  try {
+    // 1. start() anchors last_error_cursor_id to current maxTurnId; tick() must NOT false-trigger on the 4 legacy turns.
+    runner.start();
+    assert.equal(evoStore.getMeta('last_error_cursor_id'), String(legacyMaxId));
+    await runner.tick();
+    assert.equal(quotaChecks, 0);
+
+    // 2. Adding 3 fresh errors AFTER boot must trigger auto-investigation and advance the cursor.
+    for (let i = 5; i <= 7; i++) recordFailedTurn(i);
+    const freshMaxId = evalStore.getMaxTurnId();
+    await runner.tick();
+    // Wait a tick for the fire-and-forget runEvolutionTurn to hit resolveEffectiveBrain
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(quotaChecks, 1);
+    assert.equal(evoStore.getMeta('last_error_cursor_id'), String(freshMaxId));
+
+    // 3. /api/evolution/checkpoint allows omitting goalId to record pace-only idle/wait checks
+    const callCheckpoint = async (body: Record<string, unknown>) => {
+      let status = 0;
+      let payload: unknown = null;
+      const handled = await handleSystemRoutes(
+        { method: 'POST', headers: { 'x-mcp-actor': 'evolution' } } as unknown as IncomingMessage,
+        {} as ServerResponse,
+        new URL('http://127.0.0.1/api/evolution/checkpoint'),
+        {
+          rootDir: tmpDir,
+          getConfig: () => cfg,
+          setConfig: () => {},
+          brainManager,
+          evalStore,
+          extensionRegistry,
+          evolutionStore: evoStore,
+          evolutionRunner: runner,
+          onHotReload: async () => {},
+          readJsonBody: async () => body,
+          sendJson: (_res, s, p) => { status = s; payload = p; },
+        },
+      );
+      assert.equal(handled, true);
+      return { status, payload: payload as Record<string, unknown> };
+    };
+
+    const paceOnly = await callCheckpoint({ pace: 'idle', progressNote: '系统健康，进入空闲退避' });
+    assert.equal(paceOnly.status, 200);
+    assert.equal(paceOnly.payload.ok, true);
+    assert.equal(paceOnly.payload.goal, null);
+    assert.equal(paceOnly.payload.pace, 'idle');
+
+    const invalidEmpty = await callCheckpoint({ progressNote: '缺少 goalId 与 pace' });
+    assert.equal(invalidEmpty.status, 400);
+
+    const missingGoal = await callCheckpoint({ goalId: 9999, pace: 'idle' });
+    assert.equal(missingGoal.status, 404);
+
+    const createdGoal = evoStore.createGoal({ title: '检查点回归测试目标' });
+    const withGoal = await callCheckpoint({
+      goalId: createdGoal.id,
+      status: 'active',
+      progressNote: '已完成一半',
+      pace: 'wait',
+      waitMinutes: 30,
+    });
+    assert.equal(withGoal.status, 200);
+    assert.equal((withGoal.payload.goal as { progressNote?: string })?.progressNote, '已完成一半');
   } finally {
     runner.stop();
     brainManager.stop();

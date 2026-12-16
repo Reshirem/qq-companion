@@ -242,11 +242,24 @@ export class EvolutionRunner extends EventEmitter {
     };
   }
 
+  private ensureErrorCursorBaseline(): number {
+    const raw = this.opts.evolutionStore.getMeta('last_error_cursor_id', '');
+    if (raw !== '') {
+      return Number(raw) || 0;
+    }
+    const baseline = this.opts.evalStore?.getMaxTurnId() ?? 0;
+    this.opts.evolutionStore.setMeta('last_error_cursor_id', String(baseline));
+    return baseline;
+  }
+
   start(): void {
     if (this.started) return;
     this.started = true;
     ensureWorkspaceScaffold(path.join(this.opts.rootDir, 'state', 'workspace'));
     this.consumeCrashRecoveryOnBoot();
+    if (this.opts.evalStore) {
+      this.ensureErrorCursorBaseline();
+    }
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, this.tickMs);
@@ -420,7 +433,7 @@ export class EvolutionRunner extends EventEmitter {
 
     // 3b. Friction threshold trigger (repeated tool errors / turn failures)
     if (cfg.evolution.autoTriggerOnErrors > 0 && this.opts.evalStore) {
-      const lastErrCursor = Number(this.opts.evolutionStore.getMeta('last_error_cursor_id', '0')) || 0;
+      const lastErrCursor = this.ensureErrorCursorBaseline();
       const errCount = this.opts.evalStore.countRecentErrorsSince(lastErrCursor);
       if (errCount >= cfg.evolution.autoTriggerOnErrors) {
         this.opts.evolutionStore.setMeta('last_error_cursor_id', String(this.opts.evalStore.getMaxTurnId()));

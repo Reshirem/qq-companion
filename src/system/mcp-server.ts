@@ -100,11 +100,11 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'evo_checkpoint',
     description:
-      '【仅 trusted】保存当前演进目标的跨会话进度、下一步动作与下一拍调度节奏（continue 紧接继续 / wait 等待观察或事件 / idle 休息），保证跨会话跨重启不丢现场。',
+      '【仅 trusted】保存当前演进目标的跨会话进度、下一步动作与下一拍调度节奏（continue 紧接继续 / wait 等待观察或事件 / idle 休息）；无活跃目标的巡检或休息回合可省略 goalId 仅设置下拍节奏。',
     inputSchema: {
       type: 'object',
       properties: {
-        goalId: { type: 'integer', minimum: 1 },
+        goalId: { type: 'integer', minimum: 1, description: '可选目标 ID；无活跃目标时可省略，仅更新下拍调度节奏' },
         status: { type: 'string', enum: ['queued', 'active', 'observing', 'completed', 'abandoned'] },
         progressNote: { type: 'string', maxLength: 3000, description: '本轮已完成内容与中间结论' },
         nextStep: { type: 'string', maxLength: 1000, description: '下一轮醒来直接执行的下一步' },
@@ -112,7 +112,6 @@ const TOOLS: readonly McpToolDef[] = [
         waitMinutes: { type: 'number', minimum: 1, maximum: 10080, description: 'pace=wait 时多少分钟后再醒来' },
         paceReason: { type: 'string', maxLength: 200 },
       },
-      required: ['goalId'],
       additionalProperties: false,
     },
   },

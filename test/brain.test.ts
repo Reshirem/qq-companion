@@ -183,6 +183,143 @@ test('AgyBrain parses usage/models, streams events, resumes conversationId, and 
   }
 });
 
+test('AgyBrain merges real step_index tool updates, extracts tool_info parameters/errors, and streams text_delta', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-agy-stream-'));
+  const evalStore = new EvalStore(':memory:');
+  const streamedTexts: string[] = [];
+  const streamedThoughts: string[] = [];
+  const toolEvents: Array<{ kind: 'call' | 'update'; id: string; status: string }> = [];
+  try {
+    const brain = new AgyBrain({
+      rootDir: tmpDir,
+      slot: 'stream-test',
+      model: 'gemini-4-neon-xhigh',
+      reasoningEffort: 'xhigh',
+      systemPrompt: '你是流式协议测试角色',
+      roleName: '测试角',
+      coreBytes: 24,
+      roleBytes: 0,
+      coreOverBudget: false,
+      gitCommit: '52d9b13',
+      evalStore,
+      execCommand: async () => ({ code: 0, stdout: 'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n', stderr: '' }),
+      spawnProcess: () => {
+        const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(child, { stdin, stdout, stderr, pid: 23456, kill: () => true });
+        setTimeout(() => {
+          const lines = [
+            { event: 'init', conversation_id: 'conv-real-1', init: { model: 'gemini-4-neon-xhigh' } },
+            { event: 'step_update', step_update: { conversation_id: 'conv-real-1', step_index: 0, state: 'DONE', step_type: 'user_input' } },
+            {
+              event: 'step_update',
+              step_update: {
+                conversation_id: 'conv-real-1',
+                step_index: 2,
+                state: 'ACTIVE',
+                step_type: 'tool',
+                tool_name: 'read_file',
+                tool_info: { name: 'read_file', parameters: { Path: 'package.json', StartLine: 1, EndLine: 5 } },
+              },
+            },
+            {
+              event: 'step_update',
+              step_update: {
+                conversation_id: 'conv-real-1',
+                step_index: 2,
+                state: 'DONE',
+                step_type: 'tool',
+                tool_name: 'read_file',
+                duration_seconds: 0.25,
+                tool_info: { name: 'read_file', parameters: { Path: 'package.json', StartLine: 1, EndLine: 5 }, output: '5 lines' },
+              },
+            },
+            {
+              event: 'step_update',
+              step_update: {
+                conversation_id: 'conv-real-1',
+                step_index: 3,
+                state: 'ACTIVE',
+                step_type: 'tool',
+                tool_name: 'read_file',
+                tool_info: { name: 'read_file', parameters: { Path: 'missing.txt' } },
+              },
+            },
+            {
+              event: 'step_update',
+              step_update: {
+                conversation_id: 'conv-real-1',
+                step_index: 3,
+                state: 'ERROR',
+                step_type: 'tool',
+                tool_name: 'read_file',
+                duration_seconds: 0.1,
+                tool_info: {
+                  name: 'read_file',
+                  parameters: { Path: 'missing.txt' },
+                  error: { type: 'TOOL_ERROR', message: 'file does not exist' },
+                },
+              },
+            },
+            { event: 'step_update', step_update: { conversation_id: 'conv-real-1', step_index: 4, state: 'ACTIVE', step_type: 'agent_response', thought_delta: '核对一下结果', text_delta: '已完成' } },
+            { event: 'step_update', step_update: { conversation_id: 'conv-real-1', step_index: 4, state: 'DONE', step_type: 'agent_response', text_delta: '排查\n' } },
+            {
+              event: 'result',
+              result: {
+                conversation_id: 'conv-real-1',
+                status: 'SUCCESS',
+                response: '已完成排查\n',
+                usage: { input_tokens: 1200, output_tokens: 40, cache_read_tokens: 600, thinking_tokens: 15 },
+              },
+            },
+          ];
+          for (const item of lines) stdout.write(JSON.stringify(item) + '\n');
+          stdout.end();
+          child.emit('close', 0);
+        }, 15);
+        return child;
+      },
+    });
+
+    brain.on('text_delta', (ev: { text: string }) => streamedTexts.push(ev.text));
+    brain.on('thought_delta', (ev: { text: string }) => streamedThoughts.push(ev.text));
+    brain.on('tool_call', (ev: { tool: { id: string; status: string } }) => toolEvents.push({ kind: 'call', id: ev.tool.id, status: ev.tool.status }));
+    brain.on('tool_update', (ev: { tool: { id: string; status: string } }) => toolEvents.push({ kind: 'update', id: ev.tool.id, status: ev.tool.status }));
+
+    await brain.start();
+    const res = await brain.sendPrompt('排查测试', { trigger: 'evolution', trustTier: 'trusted' });
+
+    assert.deepEqual(streamedTexts, ['已完成', '排查\n']);
+    assert.deepEqual(streamedThoughts, ['核对一下结果']);
+    assert.equal(res.text, '已完成排查');
+    assert.equal(res.thinking, '核对一下结果');
+    assert.equal(res.record?.toolCallCount, 2);
+    assert.equal(res.record?.toolFailCount, 1);
+    assert.equal(res.record?.toolCalls.length, 2);
+    assert.equal(res.record?.toolCalls.some((t) => t.status === 'running'), false);
+    assert.equal(res.record?.toolCalls[0]?.id, 'step-2-read_file');
+    assert.equal(res.record?.toolCalls[0]?.status, 'done');
+    assert.ok(res.record?.toolCalls[0]?.inputPreview?.includes('package.json'));
+    assert.equal(res.record?.toolCalls[1]?.id, 'step-3-read_file');
+    assert.equal(res.record?.toolCalls[1]?.status, 'failed');
+    assert.ok(res.record?.toolCalls[1]?.inputPreview?.includes('missing.txt'));
+    assert.equal(res.record?.toolCalls[1]?.error, 'TOOL_ERROR: file does not exist');
+    assert.ok(res.record?.flags.includes('tool_failed'));
+    assert.deepEqual(toolEvents, [
+      { kind: 'call', id: 'step-2-read_file', status: 'running' },
+      { kind: 'update', id: 'step-2-read_file', status: 'done' },
+      { kind: 'call', id: 'step-3-read_file', status: 'running' },
+      { kind: 'update', id: 'step-3-read_file', status: 'failed' },
+    ]);
+    brain.stop();
+  } finally {
+    evalStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('NativeApiBrain runs multi-step OpenAI tool-calling loop with TrustTier enforcement', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-native-brain-'));
   const evalStore = new EvalStore(':memory:');

@@ -467,25 +467,40 @@ export async function handleSystemRoutes(
   if (req.method === 'POST' && pathname === '/api/evolution/checkpoint') {
     if (!requireTrusted(req, res, ctx, 'evo_checkpoint')) return true;
     const body = await ctx.readJsonBody(req);
-    const goalId = Number(body.goalId);
-    const goal = ctx.evolutionStore.updateGoal(goalId, {
-      status: body.status as EvolutionGoalStatus | undefined,
-      progressNote: typeof body.progressNote === 'string' ? body.progressNote : undefined,
-      nextStep: typeof body.nextStep === 'string' ? body.nextStep : undefined,
-    });
-    if (!goal) {
-      ctx.sendJson(res, 404, { error: `找不到 Goal #${goalId}` });
+    const hasGoalId = body.goalId !== undefined && body.goalId !== null && String(body.goalId).trim() !== '';
+    let goal = null;
+    if (hasGoalId) {
+      const goalId = Number(body.goalId);
+      goal = ctx.evolutionStore.updateGoal(goalId, {
+        status: body.status as EvolutionGoalStatus | undefined,
+        progressNote: typeof body.progressNote === 'string' ? body.progressNote : undefined,
+        nextStep: typeof body.nextStep === 'string' ? body.nextStep : undefined,
+      });
+      if (!goal) {
+        ctx.sendJson(res, 404, { error: `找不到 Goal #${goalId}` });
+        return true;
+      }
+    }
+    const pace = body.pace === 'continue' || body.pace === 'wait' || body.pace === 'idle' ? body.pace : null;
+    const waitMinutes = body.waitMinutes !== undefined ? Number(body.waitMinutes) : undefined;
+    const paceReason =
+      typeof body.paceReason === 'string' && body.paceReason.trim()
+        ? body.paceReason.trim()
+        : !hasGoalId && typeof body.progressNote === 'string' && body.progressNote.trim()
+          ? body.progressNote.trim().slice(0, 200)
+          : undefined;
+    if (pace) {
+      ctx.evolutionRunner.setNextPace({
+        pace,
+        waitMinutes,
+        reason: paceReason,
+      });
+    } else if (!hasGoalId) {
+      ctx.sendJson(res, 400, { error: '省略 goalId 时请至少提供 pace（continue / wait / idle）' });
       return true;
     }
-    if (body.pace === 'continue' || body.pace === 'wait' || body.pace === 'idle') {
-      ctx.evolutionRunner.setNextPace({
-        pace: body.pace,
-        waitMinutes: body.waitMinutes !== undefined ? Number(body.waitMinutes) : undefined,
-        reason: typeof body.paceReason === 'string' ? body.paceReason : undefined,
-      });
-    }
     ctx.onEvolutionChange?.();
-    ctx.sendJson(res, 200, { ok: true, goal });
+    ctx.sendJson(res, 200, { ok: true, goal, ...(pace ? { pace } : {}) });
     return true;
   }
 

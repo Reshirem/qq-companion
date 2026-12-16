@@ -455,6 +455,43 @@ function extractAgyUsage(raw: unknown): TurnUsage {
   };
 }
 
+function formatAgyErrorText(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    const type = typeof rec.type === 'string' ? rec.type.trim() : '';
+    const msg =
+      typeof rec.message === 'string' && rec.message.trim()
+        ? rec.message.trim()
+        : typeof rec.error === 'string' && rec.error.trim()
+          ? rec.error.trim()
+          : typeof rec.detail === 'string' && rec.detail.trim()
+            ? rec.detail.trim()
+            : typeof rec.reason === 'string' && rec.reason.trim()
+              ? rec.reason.trim()
+              : '';
+    if (type && msg) return `${type}: ${msg}`;
+    if (msg) return msg;
+    if (type) return type;
+    try {
+      return JSON.stringify(rec);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function formatAgyToolInput(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === 'string') return raw.slice(0, 1200);
+  try {
+    return JSON.stringify(raw).slice(0, 1200);
+  } catch {
+    return String(raw).slice(0, 1200);
+  }
+}
+
 export function parseAgyStreamEvent(line: string): ParsedAgyEvent | null {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return null;
@@ -479,7 +516,7 @@ export function parseAgyStreamEvent(line: string): ParsedAgyEvent | null {
           : 'error';
     const response = String(res.response ?? res.text ?? res.output ?? '').trim();
     const errorText = stopReason === 'error'
-      ? String(res.error ?? res.error_message ?? res.message ?? `agy 返回状态 ${rawStatus}`).trim()
+      ? (formatAgyErrorText(res.error) || String(res.error_message ?? res.message ?? `agy 返回状态 ${rawStatus}`)).trim()
       : '';
     return {
       ...(convId ? { conversationId: convId } : {}),
@@ -500,40 +537,82 @@ export function parseAgyStreamEvent(line: string): ParsedAgyEvent | null {
   }
 
   const step = (obj.step ?? obj.step_update ?? obj.update ?? obj.data ?? obj) as Record<string, unknown>;
-  const toolName = String(step.tool_name ?? step.toolName ?? step.tool ?? '').trim();
+  const convId = topConv || String(step.conversation_id ?? step.conversationId ?? step.session_id ?? '').trim();
+  const toolInfo = step.tool_info && typeof step.tool_info === 'object'
+    ? (step.tool_info as Record<string, unknown>)
+    : undefined;
+  const toolName = String(step.tool_name ?? step.toolName ?? step.tool ?? toolInfo?.name ?? '').trim();
   if (toolName) {
     const rawStatus = String(step.status ?? step.state ?? 'running').trim().toLowerCase();
-    const status = rawStatus.includes('err') || rawStatus.includes('fail')
+    const explicitErr =
+      formatAgyErrorText(toolInfo?.error) ||
+      formatAgyErrorText(step.error) ||
+      formatAgyErrorText(step.error_message);
+    const status = explicitErr || rawStatus.includes('err') || rawStatus.includes('fail') || rawStatus.includes('cancel')
       ? 'failed'
-      : rawStatus.includes('done') || rawStatus.includes('comp') || rawStatus.includes('ok')
+      : rawStatus.includes('done') || rawStatus.includes('comp') || rawStatus.includes('ok') || rawStatus.includes('success')
         ? 'done'
         : 'running';
-    const id = String(step.call_id ?? step.id ?? `${toolName}-${Date.now()}`);
-    const inputRaw = step.args ?? step.input ?? step.arguments ?? step.parameters;
-    const errText = status === 'failed' ? String(step.error ?? step.message ?? 'tool failed').slice(0, 300) : undefined;
+    const stepIndex = step.step_index ?? step.stepIndex ?? obj.step_index ?? obj.stepIndex;
+    const rawId = step.call_id ?? step.callId ?? step.id ?? toolInfo?.call_id ?? toolInfo?.id;
+    const id = rawId !== undefined && rawId !== null && String(rawId).trim() !== ''
+      ? String(rawId)
+      : stepIndex !== undefined && stepIndex !== null && String(stepIndex).trim() !== ''
+        ? `step-${stepIndex}-${toolName}`
+        : `${toolName}-${Date.now()}`;
+    const inputRaw =
+      step.args ??
+      step.input ??
+      step.arguments ??
+      step.parameters ??
+      toolInfo?.parameters ??
+      toolInfo?.args ??
+      toolInfo?.input ??
+      toolInfo?.arguments;
+    const inputPreview = formatAgyToolInput(inputRaw);
+    const errText = status === 'failed'
+      ? (explicitErr || formatAgyErrorText(step.message) || 'tool failed').slice(0, 300)
+      : undefined;
     return {
-      ...(topConv ? { conversationId: topConv } : {}),
+      ...(convId ? { conversationId: convId } : {}),
       tool: {
         id,
         name: toolName,
         status,
-        ...(inputRaw !== undefined ? { inputPreview: JSON.stringify(inputRaw).slice(0, 1200) } : {}),
+        ...(inputPreview !== undefined ? { inputPreview } : {}),
         ...(errText ? { error: errText } : {}),
       },
     };
   }
 
-  const thought = typeof step.thought === 'string' ? step.thought : (event.includes('thought') ? String(step.delta ?? step.text ?? '') : '');
-  if (thought) {
-    return { ...(topConv ? { conversationId: topConv } : {}), thoughtDelta: thought };
+  const thought =
+    typeof step.thought_delta === 'string'
+      ? step.thought_delta
+      : typeof step.thinking_delta === 'string'
+        ? step.thinking_delta
+        : typeof step.thought === 'string'
+          ? step.thought
+          : typeof step.thinking === 'string'
+            ? step.thinking
+            : event.includes('thought') || event.includes('thinking')
+              ? String(step.delta ?? step.text ?? '')
+              : '';
+  const delta =
+    typeof step.text_delta === 'string'
+      ? step.text_delta
+      : typeof step.delta === 'string'
+        ? step.delta
+        : event.includes('message') || event.includes('text')
+          ? String(step.text ?? step.content ?? '')
+          : '';
+  if (thought || delta || convId) {
+    return {
+      ...(convId ? { conversationId: convId } : {}),
+      ...(thought ? { thoughtDelta: thought } : {}),
+      ...(delta ? { textDelta: delta } : {}),
+    };
   }
-  const delta = typeof step.delta === 'string'
-    ? step.delta
-    : (event.includes('message') || event.includes('text') ? String(step.text ?? step.content ?? '') : '');
-  if (delta) {
-    return { ...(topConv ? { conversationId: topConv } : {}), textDelta: delta };
-  }
-  return topConv ? { conversationId: topConv } : null;
+  return null;
 }
 
 function emptyContext(): ContextUsageSnapshot {
