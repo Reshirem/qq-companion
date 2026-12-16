@@ -41,7 +41,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_get_conversation_history',
     description:
-      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔号主自己的另一个 QQ，即 ownerQQ，不是本登录号，也不是群主〕、isSelf、cards〔遇到复杂卡片可按需调 qq_get_card_detail 看完整字段与原始结构〕、forwardIds、replyTo、id:/seq: 及已建笔记熟人的轻量 people 索引〔含 hasNote: true 时可调 memory_read(target="person:<QQ号>", scope=当前会话)〕）。强烈推荐日常省略 count 走自动增量安全页（单页上限 40 条并受字节预算保护，避免超长截断；同时自动跳过近期已看过的重复消息与未变更 people）。若未读较多触发分页，结果会附带 hasMoreUnread / olderUnreadCount / nextAnchorMessageId / pendingDirectReminders，可按需传 messageId 继续往前翻；传提醒里的 messageId 读取锚点时会自动局部确认该锚点及更早未读（不因期间新到消息导致未读滚雪球），仅翻看更早旧历史锚点时不清除新未读。',
+      '按需读取目标 QQ 会话的消息历史（返回 at/ago、isOwner〔号主自己的另一个 QQ，即 ownerQQ，不是本登录号，也不是群主〕、isSelf、cards〔遇到复杂卡片可按需调 qq_get_card_detail 看完整字段与原始结构〕、forwardIds、replyTo、id:/seq: 及已建笔记熟人的轻量 people 索引〔含 hasNote: true 时可调 memory_read(target="person:<QQ号>", scope=当前会话)〕）。强烈推荐日常省略 count 走自动增量安全页（单页上限 40 条并受字节预算保护，避免超长截断；同时自动跳过近期已看过的重复消息与未变更 people）。若未读较多触发分页，结果会附带 hasMoreUnread / olderUnreadCount / nextAnchorMessageId / pendingDirectReminders，传 messageId=nextAnchorMessageId（仍建议省略 count）即可按剩余旧未读自动连续向前翻页并保持原始 previousHandledAgo 直至翻完；传提醒里的 messageId 读取锚点时会自动局部确认该锚点及更早未读（不因期间新到消息导致未读滚雪球），仅翻看更早旧历史锚点时不清除新未读。',
     inputSchema: {
       type: 'object',
       properties: {

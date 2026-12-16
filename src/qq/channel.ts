@@ -111,6 +111,18 @@ export interface IncomingQQEvent {
   isPoke: boolean;
 }
 
+interface PendingOlderUnreadState {
+  floorSeq: number;
+  ceilingSeq: number;
+  lastShownSeq: number;
+  lastShownId: string;
+  nextAnchorId: string;
+  nextAnchorAlreadyShown: boolean;
+  remainingCount: number;
+  priorHandledAt: number;
+  updatedAt: number;
+}
+
 interface ConvState {
   key: string;
   kind: QQChatKind;
@@ -129,6 +141,7 @@ interface ConvState {
   lastHistoryReadAt: number;
   seenInContextIds: string[];
   announcedPeopleDigests: Map<string, { digest: string; at: number }>;
+  pendingOlderUnread: PendingOlderUnreadState | null;
 }
 
 export interface QQChannelOptions {
@@ -236,6 +249,7 @@ export class QQChannel extends EventEmitter {
       conv.lastHistoryReadAt = 0;
       conv.seenInContextIds = [];
       conv.announcedPeopleDigests.clear();
+      conv.pendingOlderUnread = null;
     }
   }
 
@@ -357,6 +371,7 @@ export class QQChannel extends EventEmitter {
           lastHistoryReadAt: 0,
           seenInContextIds: [],
           announcedPeopleDigests: new Map(),
+          pendingOlderUnread: null,
         });
       }
     } else {
@@ -766,6 +781,7 @@ export class QQChannel extends EventEmitter {
         lastHistoryReadAt: 0,
         seenInContextIds: [],
         announcedPeopleDigests: new Map(),
+        pendingOlderUnread: null,
       };
       this.conversations.set(key, conv);
     }
@@ -941,17 +957,81 @@ export class QQChannel extends EventEmitter {
     if (!historyFresh && conv.seenInContextIds.length > 0) {
       conv.seenInContextIds = [];
     }
+    if (conv.pendingOlderUnread && now - conv.pendingOlderUnread.updatedAt > HISTORY_RECENT_WINDOW_MS) {
+      conv.pendingOlderUnread = null;
+    }
+
+    const preFetchSeqById = new Map<string, number>();
+    for (const r of conv.readReferences) {
+      if (r.messageId && r.seq != null && r.seq > 0) preFetchSeqById.set(r.messageId, r.seq);
+    }
+    for (const r of conv.unread) preFetchSeqById.set(r.messageId, r.seq);
+
+    const anchorSeqPreFetch = anchorId ? (preFetchSeqById.get(anchorId) ?? 0) : 0;
+    let continuationPending: PendingOlderUnreadState | null = null;
+    let continuationAnchorAlreadyShown = false;
+    let jumpInsidePending: PendingOlderUnreadState | null = null;
+    if (conv.pendingOlderUnread && anchorId && params.reverseOrder !== false) {
+      const pending = conv.pendingOlderUnread;
+      const matchesNextAnchor = Boolean(pending.nextAnchorId) && anchorId === pending.nextAnchorId;
+      const matchesLastShown = Boolean(pending.lastShownId) && anchorId === pending.lastShownId;
+      const matchesUpperEdge =
+        anchorSeqPreFetch > 0 &&
+        pending.floorSeq > 0 &&
+        pending.ceilingSeq > 0 &&
+        anchorSeqPreFetch >= Math.max(pending.floorSeq, pending.ceilingSeq - 1) &&
+        anchorSeqPreFetch <= pending.ceilingSeq + 1;
+      if (matchesNextAnchor || matchesLastShown || matchesUpperEdge) {
+        continuationPending = pending;
+        if (matchesNextAnchor) {
+          continuationAnchorAlreadyShown = pending.nextAnchorAlreadyShown;
+        } else if (matchesLastShown) {
+          continuationAnchorAlreadyShown = true;
+        } else {
+          continuationAnchorAlreadyShown =
+            anchorSeqPreFetch > 0 && pending.lastShownSeq > 0 && anchorSeqPreFetch >= pending.lastShownSeq;
+        }
+      } else {
+        const insideSeqRange =
+          anchorSeqPreFetch > 0 &&
+          pending.floorSeq > 0 &&
+          pending.ceilingSeq > 0 &&
+          anchorSeqPreFetch >= pending.floorSeq &&
+          anchorSeqPreFetch < pending.ceilingSeq - 1;
+        const matchesBuriedReminder = conv.unread.some(
+          (r) => r.messageId === anchorId && (pending.ceilingSeq === 0 || r.seq <= pending.ceilingSeq),
+        );
+        if (insideSeqRange || matchesBuriedReminder) {
+          jumpInsidePending = pending;
+        }
+      }
+    }
 
     const explicitCount = Number(params.count);
     const isAutoCount = !(Number.isFinite(explicitCount) && explicitCount > 0);
-    const count = Math.min(
-      500,
-      Math.max(1, isAutoCount ? computeSuggestedReadCount(conv, now) : Math.round(explicitCount)),
-    );
+    let autoCount = computeSuggestedReadCount(conv, now);
+    if (isAutoCount && continuationPending) {
+      let expectedOlder = continuationPending.remainingCount;
+      if (anchorSeqPreFetch > 0 && continuationPending.floorSeq > 0) {
+        const seqRemaining = continuationAnchorAlreadyShown
+          ? anchorSeqPreFetch - continuationPending.floorSeq
+          : anchorSeqPreFetch - continuationPending.floorSeq + 1;
+        expectedOlder = Math.max(0, Math.min(continuationPending.remainingCount, seqRemaining));
+      }
+      autoCount = Math.min(
+        AUTO_HISTORY_MAX_COUNT,
+        Math.max(8, expectedOlder + (continuationAnchorAlreadyShown ? 1 : 0) + 2),
+      );
+    }
+    const count = Math.min(500, Math.max(1, isAutoCount ? autoCount : Math.round(explicitCount)));
     const ackedBefore = conv.lastUnreadSeq;
     const unreadBeforeFetch = conv.unreadCount;
     const prevReadSeq = conv.lastReadSeq;
-    const previousHandledAt = conv.previousHandledAt;
+    const priorSeenSnapshot = continuationPending ? new Set(conv.seenInContextIds) : null;
+    const previousHandledAt =
+      continuationPending || jumpInsidePending
+        ? (continuationPending ?? jumpInsidePending)!.priorHandledAt
+        : conv.previousHandledAt;
     const rawRows = await this.transport.getHistory({
       kind,
       peerId,
@@ -963,7 +1043,7 @@ export class QQChannel extends EventEmitter {
     const cfg = this.getConfig();
     const selfId = this.transport.account;
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
-    const knownSeqById = new Map<string, number>();
+    const knownSeqById = new Map<string, number>(preFetchSeqById);
     for (const r of conv.readReferences) {
       if (r.messageId && r.seq != null && r.seq > 0) knownSeqById.set(r.messageId, r.seq);
     }
@@ -1048,20 +1128,26 @@ export class QQChannel extends EventEmitter {
       return { people: rawPeople, digestsToCommit: [] as Array<[string, string]> };
     };
 
+    const effectiveFloorSeq = continuationPending ? continuationPending.floorSeq : prevReadSeq + 1;
     const evaluateSelection = (kept: typeof formattedEntries) => {
       const omittedByBudget = Math.max(0, candidateEntries.length - kept.length);
       const deliveredIds = new Set<string>();
       let maxCoveredSeq = 0;
       let minShownSeq = 0;
       let minShownUnreadSeq = 0;
+      let minShownUnreadIdx = -1;
       let oldestShownTime = 0;
-      for (const e of kept) {
+      for (let i = 0; i < kept.length; i++) {
+        const e = kept[i];
         if (e.rawId) deliveredIds.add(e.rawId);
         const s = e.rawId ? (knownSeqById.get(e.rawId) ?? 0) : 0;
         if (s > 0) {
           if (s > maxCoveredSeq) maxCoveredSeq = s;
           if (minShownSeq === 0 || s < minShownSeq) minShownSeq = s;
-          if (s > prevReadSeq && (minShownUnreadSeq === 0 || s < minShownUnreadSeq)) minShownUnreadSeq = s;
+          if (s >= effectiveFloorSeq && (minShownUnreadSeq === 0 || s < minShownUnreadSeq)) {
+            minShownUnreadSeq = s;
+            minShownUnreadIdx = i;
+          }
         }
         const t = Number(e.msg.time) || 0;
         if (t > 0 && (oldestShownTime === 0 || t < oldestShownTime)) oldestShownTime = t;
@@ -1073,42 +1159,93 @@ export class QQChannel extends EventEmitter {
 
       const coversLatest =
         !anchorId ||
-        (params.reverseOrder !== false &&
+        (!continuationPending &&
+          !jumpInsidePending &&
+          params.reverseOrder !== false &&
           deliveredIds.size > 0 &&
           Boolean(latestTrackedId) &&
           (anchorId === latestTrackedId || deliveredIds.has(latestTrackedId)));
 
+      const reachedHistoryBottom = omittedByBudget === 0 && rawRows.length < count;
       const isTruncatedPage =
         params.reverseOrder !== false &&
-        (omittedByBudget > 0 || (isAutoCount && unreadBeforeFetch > count && rawRows.length >= count));
+        (continuationPending
+          ? !reachedHistoryBottom
+          : omittedByBudget > 0 || (isAutoCount && unreadBeforeFetch > count && rawRows.length >= count));
+
+      let tailUnseqIncoming = 0;
+      if (minShownUnreadIdx >= 0 && params.reverseOrder !== false) {
+        for (let i = minShownUnreadIdx + 1; i < kept.length; i++) {
+          const e = kept[i];
+          const s = e.rawId ? (knownSeqById.get(e.rawId) ?? 0) : 0;
+          if (s === 0 && !e.msg.isSelf) tailUnseqIncoming += 1;
+        }
+      }
+
       let olderUnreadCount = 0;
-      if (isTruncatedPage && unreadBeforeFetch > 0) {
-        if (minShownUnreadSeq > 0) {
-          olderUnreadCount = Math.max(0, minShownUnreadSeq - prevReadSeq - 1);
+      if (continuationPending) {
+        if (params.reverseOrder !== false && !reachedHistoryBottom) {
+          if (minShownSeq > 0 && continuationPending.floorSeq > 0) {
+            if (minShownSeq <= continuationPending.floorSeq) {
+              olderUnreadCount = 0;
+            } else if (minShownUnreadSeq > continuationPending.floorSeq) {
+              olderUnreadCount = Math.max(0, minShownUnreadSeq - continuationPending.floorSeq - tailUnseqIncoming);
+            }
+          } else {
+            const newlyShownIncoming = kept.filter((e) => {
+              if (e.msg.isSelf) return false;
+              if (continuationAnchorAlreadyShown && e.rawId && e.rawId === anchorId) return false;
+              if (e.rawId && priorSeenSnapshot?.has(e.rawId)) return false;
+              return true;
+            }).length;
+            olderUnreadCount = Math.max(0, continuationPending.remainingCount - newlyShownIncoming);
+          }
+        }
+      } else if (isTruncatedPage && unreadBeforeFetch > 0) {
+        if (minShownSeq > 0 && minShownSeq <= effectiveFloorSeq) {
+          olderUnreadCount = 0;
+        } else if (minShownUnreadSeq > effectiveFloorSeq) {
+          olderUnreadCount = Math.max(0, minShownUnreadSeq - effectiveFloorSeq - tailUnseqIncoming);
         } else {
           const shownIncoming = kept.filter((e) => !e.msg.isSelf).length;
           olderUnreadCount = Math.max(0, unreadBeforeFetch - shownIncoming);
         }
       }
 
-      const effectiveUpperSeq = coversLatest ? ackedBefore : maxCoveredSeq;
-      const unshownDirectReminders =
-        isTruncatedPage && effectiveUpperSeq > 0
-          ? conv.unread.filter((r) => {
-              if (r.seq > effectiveUpperSeq || deliveredIds.has(r.messageId)) return false;
-              if (minShownSeq > 0) return r.seq < minShownSeq;
-              return oldestShownTime > 0 && r.time < oldestShownTime;
-            })
-          : [];
+      const effectiveUpperSeq = coversLatest
+        ? ackedBefore
+        : maxCoveredSeq > 0
+          ? maxCoveredSeq
+          : continuationPending && continuationPending.ceilingSeq > 0
+            ? continuationPending.ceilingSeq
+            : continuationPending
+              ? Number.MAX_SAFE_INTEGER
+              : 0;
+      const shouldSurfaceDirectReminders =
+        (isTruncatedPage && effectiveUpperSeq > 0) && (!continuationPending || olderUnreadCount > 0);
+      const unshownDirectReminders = shouldSurfaceDirectReminders
+        ? conv.unread.filter((r) => {
+            if (r.seq > effectiveUpperSeq || deliveredIds.has(r.messageId)) return false;
+            if (minShownSeq > 0 && tailUnseqIncoming === 0) return r.seq < minShownSeq;
+            return oldestShownTime > 0 && r.time < oldestShownTime;
+          })
+        : [];
 
       let nextAnchorMessageId = '';
+      let nextAnchorRawId = '';
+      let nextAnchorAlreadyShown = false;
       if (olderUnreadCount > 0 || omittedByBudget > 0) {
         if (omittedByBudget > 0 && candidateEntries[kept.length]?.msg.messageId) {
           nextAnchorMessageId = candidateEntries[kept.length].msg.messageId;
+          nextAnchorRawId = candidateEntries[kept.length].rawId;
+          nextAnchorAlreadyShown = false;
         } else if (kept.length > 0 && kept[kept.length - 1].msg.messageId) {
           nextAnchorMessageId = kept[kept.length - 1].msg.messageId;
+          nextAnchorRawId = kept[kept.length - 1].rawId;
+          nextAnchorAlreadyShown = true;
         }
       }
+      const lastShownId = kept.length > 0 ? kept[kept.length - 1].rawId : '';
 
       const newerUnreadCount =
         !coversLatest && maxCoveredSeq > prevReadSeq ? Math.max(0, conv.lastUnreadSeq - maxCoveredSeq) : 0;
@@ -1145,6 +1282,12 @@ export class QQChannel extends EventEmitter {
         deliveredIds,
         maxCoveredSeq,
         minShownSeq,
+        minShownUnreadSeq,
+        tailUnseqIncoming,
+        olderUnreadCount,
+        nextAnchorRawId,
+        nextAnchorAlreadyShown,
+        lastShownId,
         coversLatest,
         unshownDirectReminders,
       };
@@ -1232,6 +1375,59 @@ export class QQChannel extends EventEmitter {
         const remainingByWatermark = Math.min(500, Math.max(0, conv.lastUnreadSeq - conv.lastReadSeq));
         conv.unreadCount = Math.max(remaining.length, remainingByWatermark);
         this.reminders?.acknowledge(key, convMeta(conv), directlyRead.map((r) => r.seq));
+      }
+      if (continuationPending) {
+        recordSeen(selected.deliveredIds);
+      }
+    }
+
+    if (continuationPending) {
+      if (selected.olderUnreadCount > 0 && selected.nextAnchorRawId) {
+        const computedCeiling =
+          selected.minShownUnreadSeq > 0
+            ? Math.max(continuationPending.floorSeq, selected.minShownUnreadSeq - 1 - selected.tailUnseqIncoming)
+            : selected.minShownSeq > 0
+              ? Math.max(continuationPending.floorSeq, selected.minShownSeq - 1)
+              : continuationPending.ceilingSeq;
+        conv.pendingOlderUnread = {
+          floorSeq: continuationPending.floorSeq,
+          ceilingSeq: computedCeiling,
+          lastShownSeq: selected.minShownUnreadSeq || selected.minShownSeq || continuationPending.lastShownSeq,
+          lastShownId: selected.lastShownId || continuationPending.lastShownId,
+          nextAnchorId: selected.nextAnchorRawId,
+          nextAnchorAlreadyShown: selected.nextAnchorAlreadyShown,
+          remainingCount: selected.olderUnreadCount,
+          priorHandledAt: continuationPending.priorHandledAt,
+          updatedAt: now,
+        };
+      } else {
+        conv.pendingOlderUnread = null;
+      }
+    } else if (selected.coversLatest || selected.maxCoveredSeq > prevReadSeq) {
+      if (selected.olderUnreadCount > 0 && selected.nextAnchorRawId) {
+        const floorSeq = prevReadSeq + 1;
+        const computedCeiling =
+          selected.minShownUnreadSeq > 0
+            ? Math.max(floorSeq, selected.minShownUnreadSeq - 1 - selected.tailUnseqIncoming)
+            : 0;
+        conv.pendingOlderUnread = {
+          floorSeq,
+          ceilingSeq: computedCeiling,
+          lastShownSeq: selected.minShownUnreadSeq || selected.minShownSeq || 0,
+          lastShownId: selected.lastShownId,
+          nextAnchorId: selected.nextAnchorRawId,
+          nextAnchorAlreadyShown: selected.nextAnchorAlreadyShown,
+          remainingCount: selected.olderUnreadCount,
+          priorHandledAt: previousHandledAt,
+          updatedAt: now,
+        };
+      } else if (
+        conv.pendingOlderUnread &&
+        selected.minShownSeq > 0 &&
+        conv.pendingOlderUnread.floorSeq > 0 &&
+        selected.minShownSeq <= conv.pendingOlderUnread.floorSeq
+      ) {
+        conv.pendingOlderUnread = null;
       }
     }
 

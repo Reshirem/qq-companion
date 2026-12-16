@@ -1051,3 +1051,556 @@ test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagina
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('QQChannel.getHistory supports multi-page auto continuation across 94 unread messages without shrinking to 8 or spoiling previousHandledAgo', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-multipage-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888', '99999'] } },
+    };
+    let clock = 1_760_200_000_000;
+    const requestedCounts: number[] = [];
+    const rowsByPeer = new Map<string, RawQQMessage[]>();
+    const transport = new FakeTransport();
+    transport.getHistory = async (params?: { peerId?: string; count: number; anchorId?: string; reverseOrder?: boolean }) => {
+      const peerId = params?.peerId ?? '88888';
+      const rows = rowsByPeer.get(peerId) ?? [];
+      const count = params?.count ?? 40;
+      requestedCounts.push(count);
+      if (params?.anchorId) {
+        const idx = rows.findIndex((r) => String(r.message_id) === params.anchorId);
+        return idx >= 0 ? rows.slice(idx, idx + count) : [];
+      }
+      return rows.slice(0, count);
+    };
+
+    const channel = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport,
+      openReminders: () => openNativeReminders(':memory:'),
+      now: () => clock,
+    });
+    await channel.start();
+    transport.emit('open');
+
+    // Part A: Established conversation handled 3 hours ago, then 94 unread messages arrive
+    const g88Rows: RawQQMessage[] = [];
+    rowsByPeer.set('88888', g88Rows);
+    const emitToGroup = (groupId: string, id: string, sec: number, text: string, atSelf = false) => {
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: groupId,
+        user_id: '20002',
+        message_id: id,
+        time: sec,
+        message: [
+          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text } },
+        ],
+      };
+      transport.emit('group', raw);
+      (rowsByPeer.get(groupId) ?? []).unshift(raw);
+    };
+
+    // Seed 3 prior handled messages (seq 1..3) so previousHandledAt is set 3h ago
+    emitToGroup('88888', '70001', 1760189001, '旧消息1');
+    emitToGroup('88888', '70002', 1760189002, '旧消息2');
+    emitToGroup('88888', '70003', 1760189003, '旧消息3');
+    await channel.getHistory({ key: 'group:88888' });
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // Advance 3 hours and emit 94 new messages (seq 4..97):
+    // - #1..#60 (seq 4..63): short messages, with #5 (seq 8) being a buried @self direct reminder
+    // - #61..#94 (seq 64..97): medium-long messages (~500B each) so page 1 hits 14KB budget at <34 msgs
+    clock += 3 * 3600_000;
+    const medFiller = '群里讨论游戏机制与更新公告细节'.repeat(10);
+    for (let i = 1; i <= 94; i++) {
+      const id = String(70100 + i);
+      const isDirect = i === 5;
+      const body = i >= 61 ? `长消息-${i} ${medFiller}` : `短消息-${i}`;
+      emitToGroup('88888', id, 1760200000 + i, body, isDirect);
+    }
+    assert.equal(channel.getUnreadCount('group:88888'), 94);
+
+    // Page 1 (auto count): hits 14KB budget, returns <40 latest messages and surfaces pagination + 3h previousHandledAgo
+    const p1 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      truncatedByBudget?: boolean;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+      pendingDirectReminders?: Array<{ messageId: string; seq: number }>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 40);
+    assert.ok(p1.count >= 15 && p1.count < 40, `expected page 1 budget trim <40, got ${p1.count}`);
+    assert.ok(Buffer.byteLength(serializeModelData(p1, clock), 'utf8') <= 14_000);
+    assert.equal(p1.truncatedByBudget, true);
+    assert.equal(p1.hasMoreUnread, true);
+    assert.equal(p1.olderUnreadCount, 94 - p1.count);
+    assert.equal(p1.nextAnchorMessageId, `id:${70100 + (94 - p1.count)}`);
+    assert.equal(p1.previousHandledAgo, '3h');
+    assert.equal(p1.pendingDirectReminders?.[0]?.messageId, 'id:70105');
+
+    // Page 2 (7s later, omitting count, passing nextAnchorMessageId): must NOT shrink to 8, keeps 40 cap, pagination, pendingDirectReminders, and original 3h previousHandledAgo
+    clock += 7_000;
+    const p2 = (await channel.getHistory({ key: 'group:88888', messageId: p1.nextAnchorMessageId })) as {
+      count: number;
+      truncatedByBudget?: boolean;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+      pendingDirectReminders?: Array<{ messageId: string; seq: number }>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 40);
+    assert.ok(p2.count > 8 && p2.count <= 40, `page 2 must not shrink to 8, got ${p2.count}`);
+    assert.ok(Buffer.byteLength(serializeModelData(p2, clock), 'utf8') <= 14_000);
+    assert.equal(p2.hasMoreUnread, true);
+    assert.equal(p2.olderUnreadCount, 94 - p1.count - p2.count);
+    assert.ok(p2.nextAnchorMessageId, 'page 2 must emit nextAnchorMessageId for page 3');
+    assert.equal(p2.previousHandledAgo, '3h');
+    assert.equal(p2.pendingDirectReminders?.[0]?.messageId, 'id:70105');
+
+    // Follow continuation pages (omitting count) until all 94 older unread messages are covered
+    let remaining = p2.olderUnreadCount ?? 0;
+    let cursor: string | undefined = p2.nextAnchorMessageId;
+    let lastPage: {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+      pendingDirectReminders?: Array<{ messageId: string }>;
+      messages: Array<{ messageId: string }>;
+    } = p2;
+    let extraPages = 0;
+    while (cursor && extraPages < 5) {
+      clock += 5_000;
+      extraPages += 1;
+      const expectedBefore = remaining;
+      lastPage = (await channel.getHistory({ key: 'group:88888', messageId: cursor })) as typeof lastPage;
+      const lastReq = requestedCounts[requestedCounts.length - 1];
+      if (expectedBefore >= 8) {
+        assert.ok(lastReq > 8, `continuation page should request >8 when ${expectedBefore} unread remain, got ${lastReq}`);
+      }
+      assert.equal(lastPage.previousHandledAgo, '3h');
+      remaining = lastPage.olderUnreadCount ?? 0;
+      cursor = lastPage.nextAnchorMessageId;
+    }
+    assert.equal(lastPage.hasMoreUnread, undefined);
+    assert.equal(lastPage.olderUnreadCount, undefined);
+    assert.equal(lastPage.nextAnchorMessageId, undefined);
+    assert.equal(lastPage.pendingDirectReminders, undefined);
+    assert.ok(lastPage.messages.some((m) => m.messageId === 'id:70105'), 'buried @self message must be delivered');
+    assert.ok(lastPage.messages.some((m) => m.messageId === 'id:70101'), 'earliest unread message must be delivered');
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // After continuation finishes, a subsequent latest read reports fresh previousHandledAgo (not stuck at 3h)
+    clock += 30_000;
+    emitToGroup('88888', '70300', 1760200300, '翻完之后新来的一句');
+    const afterDone = (await channel.getHistory({ key: 'group:88888' })) as {
+      hasMoreUnread?: boolean;
+      previousHandledAgo?: string;
+    };
+    assert.equal(afterDone.hasMoreUnread, undefined);
+    assert.ok(afterDone.previousHandledAgo && afterDone.previousHandledAgo.endsWith('s'), `expected seconds ago, got ${afterDone.previousHandledAgo}`);
+
+    // Part B: First-ever handled conversation (previousHandledAt=0) must NOT fabricate a "7s" previousHandledAgo on page 2
+    const g99Rows: RawQQMessage[] = [];
+    rowsByPeer.set('99999', g99Rows);
+    for (let i = 1; i <= 55; i++) {
+      emitToGroup('99999', String(80100 + i), 1760201000 + i, `首次大未读-${i}`);
+    }
+    const firstP1 = (await channel.getHistory({ key: 'group:99999' })) as {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+    };
+    assert.equal(firstP1.count, 40);
+    assert.equal(firstP1.hasMoreUnread, true);
+    assert.equal(firstP1.olderUnreadCount, 15);
+    assert.equal(firstP1.nextAnchorMessageId, 'id:80116');
+    assert.equal(firstP1.previousHandledAgo, undefined);
+
+    clock += 7_000;
+    const firstP2 = (await channel.getHistory({ key: 'group:99999', messageId: firstP1.nextAnchorMessageId })) as {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+      messages: Array<{ messageId: string }>;
+    };
+    // 15 remaining + 1 already-shown anchor + 2 context = 18
+    assert.equal(requestedCounts[requestedCounts.length - 1], 18);
+    assert.equal(firstP2.previousHandledAgo, undefined);
+    assert.equal(firstP2.hasMoreUnread, undefined);
+    assert.equal(firstP2.olderUnreadCount, undefined);
+    assert.equal(firstP2.nextAnchorMessageId, undefined);
+    assert.ok(firstP2.messages.some((m) => m.messageId === 'id:80101'));
+
+    channel.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('QQChannel.getHistory preserves pendingOlderUnread across jump reads, concurrent new arrivals, small latest catch-ups, TTL expiry, and cache reset', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-pending-edge-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
+    };
+    let clock = 1_760_300_000_000;
+    const requestedCounts: number[] = [];
+    const allRowsDesc: RawQQMessage[] = [];
+    const transport = new FakeTransport();
+    transport.getHistory = async (params?: { count: number; anchorId?: string; reverseOrder?: boolean }) => {
+      const count = params?.count ?? 40;
+      requestedCounts.push(count);
+      if (params?.anchorId) {
+        const idx = allRowsDesc.findIndex((r) => String(r.message_id) === params.anchorId);
+        return idx >= 0 ? allRowsDesc.slice(idx, idx + count) : [];
+      }
+      return allRowsDesc.slice(0, count);
+    };
+
+    const channel = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport,
+      openReminders: () => openNativeReminders(':memory:'),
+      now: () => clock,
+    });
+    await channel.start();
+    transport.emit('open');
+
+    const emitMsg = (id: string, sec: number, text: string, atSelf = false) => {
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: id,
+        time: sec,
+        message: [
+          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text } },
+        ],
+      };
+      transport.emit('group', raw);
+      allRowsDesc.unshift(raw);
+    };
+
+    // Baseline handled 2h ago
+    emitMsg('85000', 1760292000, '基线已读');
+    await channel.getHistory({ key: 'group:88888' });
+    clock += 2 * 3600_000;
+
+    // 60 unread messages arrive (seq 2..61), #5 (seq 6) is buried @self
+    for (let i = 1; i <= 60; i++) {
+      emitMsg(String(85000 + i), 1760300000 + i, `大未读-${i}`, i === 5);
+    }
+    const p1 = (await channel.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      previousHandledAgo?: string;
+      pendingDirectReminders?: Array<{ messageId: string }>;
+    };
+    assert.equal(p1.count, 40);
+    assert.equal(p1.olderUnreadCount, 20);
+    assert.equal(p1.nextAnchorMessageId, 'id:85021');
+    assert.equal(p1.previousHandledAgo, '2h');
+    assert.equal(p1.pendingDirectReminders?.[0]?.messageId, 'id:85005');
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    // 2 new messages arrive during reading; total unreadCount becomes 3 (1 buried reminder + 2 new)
+    clock += 5_000;
+    emitMsg('85061', 1760300061, '翻页期间新消息1');
+    emitMsg('85062', 1760300062, '翻页期间新消息2');
+    assert.equal(channel.getUnreadCount('group:88888'), 3);
+
+    // Jump-reading the buried @self reminder clears it, keeps priorHandledAgo=2h, leaves 2 new unread, and preserves pendingOlderUnread
+    const jumped = (await channel.getHistory({ key: 'group:88888', messageId: 'id:85005', count: 3 })) as {
+      previousHandledAgo?: string;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(jumped.messages[0].messageId, 'id:85005');
+    assert.equal(jumped.previousHandledAgo, '2h');
+    assert.equal(channel.getUnreadCount('group:88888'), 2);
+
+    // Catching up on the 2 small new messages without covering floorSeq must NOT discard pendingOlderUnread
+    clock += 4_000;
+    const smallCatchup = (await channel.getHistory({ key: 'group:88888' })) as {
+      omittedSeen?: number;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.ok(smallCatchup.messages.some((m) => m.messageId === 'id:85062'));
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+
+    // Another new message arrives before resuming older continuation
+    clock += 3_000;
+    emitMsg('85063', 1760300063, '又来一条新消息');
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    // Resuming page 2 with p1.nextAnchorMessageId still pulls 20 + 1 + 2 = 23 (not 8), preserves 2h previousHandledAgo, and keeps the 1 new unread intact!
+    const p2 = (await channel.getHistory({ key: 'group:88888', messageId: p1.nextAnchorMessageId })) as {
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      previousHandledAgo?: string;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 23);
+    assert.equal(p2.previousHandledAgo, '2h');
+    assert.equal(p2.hasMoreUnread, undefined);
+    assert.equal(p2.olderUnreadCount, undefined);
+    assert.ok(p2.messages.some((m) => m.messageId === 'id:85001'));
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+
+    // TTL expiry (16m) and resetReadContextCache both clear pendingOlderUnread cleanly
+    await channel.getHistory({ key: 'group:88888' }); // clear 85063
+    clock += 60_000;
+    for (let i = 1; i <= 55; i++) {
+      emitMsg(String(86000 + i), 1760301000 + i, `第二轮大未读-${i}`);
+    }
+    const r1 = (await channel.getHistory({ key: 'group:88888' })) as { nextAnchorMessageId?: string };
+    assert.equal(r1.nextAnchorMessageId, 'id:86016');
+    clock += 16 * 60_000; // exceed 15m TTL
+    await channel.getHistory({ key: 'group:88888', messageId: r1.nextAnchorMessageId });
+    // Expired -> falls back to non-recent normal count=12 instead of continuation count=18
+    assert.equal(requestedCounts[requestedCounts.length - 1], 12);
+
+    // resetReadContextCache also clears pendingOlderUnread immediately
+    for (let i = 1; i <= 55; i++) {
+      emitMsg(String(87000 + i), 1760302000 + i, `第三轮大未读-${i}`);
+    }
+    const r2 = (await channel.getHistory({ key: 'group:88888' })) as { nextAnchorMessageId?: string };
+    assert.equal(r2.nextAnchorMessageId, 'id:87016');
+    channel.resetReadContextCache();
+    await channel.getHistory({ key: 'group:88888', messageId: r2.nextAnchorMessageId });
+    assert.equal(requestedCounts[requestedCounts.length - 1], 12);
+
+    channel.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('QQChannel.getHistory handles post-restart seq-less continuation (with sparse reminder seq), recalled floor message, and DB history bottom cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-restart-cont-'));
+  try {
+    const baseCfg = loadConfig(ROOT);
+    const cfg = {
+      ...baseCfg,
+      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888', '77777', '66666'] } },
+    };
+    let clock = 1_760_400_000_000;
+    const reminderDbPath = path.join(tmpDir, 'reminders.sqlite');
+    const rowsByPeer = new Map<string, RawQQMessage[]>();
+    const requestedCounts: number[] = [];
+
+    const makeTransport = () => {
+      const tr = new FakeTransport();
+      tr.getHistory = async (params?: { peerId?: string; count: number; anchorId?: string; reverseOrder?: boolean }) => {
+        const peerId = params?.peerId ?? '88888';
+        const rows = rowsByPeer.get(peerId) ?? [];
+        const count = params?.count ?? 40;
+        requestedCounts.push(count);
+        if (params?.anchorId) {
+          const idx = rows.findIndex((r) => String(r.message_id) === params.anchorId);
+          return idx >= 0 ? rows.slice(idx, idx + count) : [];
+        }
+        return rows.slice(0, count);
+      };
+      return tr;
+    };
+
+    // Session 1: persist 55 unread messages with #5 being @self direct reminder, plus 5 older DB rows below them
+    const tr1 = makeTransport();
+    const ch1 = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport: tr1,
+      openReminders: () => openNativeReminders(reminderDbPath),
+      now: () => clock,
+    });
+    await ch1.start();
+    tr1.emit('open');
+
+    const g88Rows: RawQQMessage[] = [];
+    rowsByPeer.set('88888', g88Rows);
+    // 5 pre-existing older rows in DB (not unread) so page 2 returns full 18 rows without hitting DB bottom
+    for (let i = 1; i <= 5; i++) {
+      g88Rows.unshift({
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: String(94990 + i),
+        time: 1760399000 + i,
+        message: [{ type: 'text', data: { text: `历史底图-${i}` } }],
+      });
+    }
+    for (let i = 1; i <= 55; i++) {
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: '88888',
+        user_id: '20002',
+        message_id: String(95000 + i),
+        time: 1760400000 + i,
+        message: [
+          ...(i === 5 ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text: `重启未读-${i}` } },
+        ],
+      };
+      tr1.emit('group', raw);
+      g88Rows.unshift(raw);
+    }
+    ch1.stop();
+
+    // Session 2: after restart, readReferences is empty; only #5 (id:95005) has a seq in conv.unread
+    const tr2 = makeTransport();
+    const ch2 = new QQChannel({
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      getSecrets: () => [],
+      transport: tr2,
+      openReminders: () => openNativeReminders(reminderDbPath),
+      now: () => clock,
+    });
+    await ch2.start();
+    tr2.emit('open');
+    assert.equal(ch2.getUnreadCount('group:88888'), 55);
+
+    const rp1 = (await ch2.getHistory({ key: 'group:88888' })) as {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      pendingDirectReminders?: Array<{ messageId: string }>;
+    };
+    assert.equal(rp1.count, 40);
+    assert.equal(rp1.hasMoreUnread, true);
+    assert.equal(rp1.olderUnreadCount, 15);
+    assert.equal(rp1.nextAnchorMessageId, 'id:95016');
+    assert.equal(rp1.pendingDirectReminders?.[0]?.messageId, 'id:95005');
+
+    // Page 2 after restart: requests 18 rows (returns full 18 rows: 95016..95001 + 2 older DB rows), covers sparse seq=5 AND 6 tail seq-less incoming rows -> tailUnseqIncoming deducts cleanly to 0!
+    clock += 6_000;
+    const rp2 = (await ch2.getHistory({ key: 'group:88888', messageId: rp1.nextAnchorMessageId })) as {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      pendingDirectReminders?: Array<{ messageId: string }>;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 18);
+    assert.equal(rp2.count, 18);
+    assert.equal(rp2.hasMoreUnread, undefined);
+    assert.equal(rp2.olderUnreadCount, undefined);
+    assert.equal(rp2.nextAnchorMessageId, undefined);
+    assert.equal(rp2.pendingDirectReminders, undefined);
+    assert.ok(rp2.messages.some((m) => m.messageId === 'id:95005'));
+    assert.ok(rp2.messages.some((m) => m.messageId === 'id:95001'));
+    assert.equal(ch2.getUnreadCount('group:88888'), 0);
+
+    // Part B: Recalled floorSeq message must NOT leave a phantom olderUnreadCount=1 when page crosses below floorSeq
+    const g77Rows: RawQQMessage[] = [];
+    rowsByPeer.set('77777', g77Rows);
+    const emit77 = (id: string, sec: number, text: string, keepInDb = true) => {
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: '77777',
+        user_id: '20002',
+        message_id: id,
+        time: sec,
+        message: [{ type: 'text', data: { text } }],
+      };
+      tr2.emit('group', raw);
+      if (keepInDb) g77Rows.unshift(raw);
+    };
+    for (let i = 1; i <= 5; i++) emit77(String(96000 + i), 1760401000 + i, `旧底-${i}`);
+    await ch2.getHistory({ key: 'group:77777' });
+    // Emit 50 new messages (seq 6..55), where floorSeq=6 (id:96006) was recalled/deleted from DB
+    for (let i = 6; i <= 55; i++) {
+      emit77(String(96000 + i), 1760401000 + i, `新消息-${i}`, i !== 6);
+    }
+    const recP1 = (await ch2.getHistory({ key: 'group:77777' })) as {
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+    };
+    assert.equal(recP1.hasMoreUnread, true);
+    assert.equal(recP1.olderUnreadCount, 10);
+    assert.equal(recP1.nextAnchorMessageId, 'id:96016');
+
+    clock += 5_000;
+    const recP2 = (await ch2.getHistory({ key: 'group:77777', messageId: recP1.nextAnchorMessageId })) as {
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+      messages: Array<{ messageId: string }>;
+    };
+    assert.equal(requestedCounts[requestedCounts.length - 1], 13);
+    assert.equal(recP2.hasMoreUnread, undefined);
+    assert.equal(recP2.olderUnreadCount, undefined);
+    assert.equal(recP2.nextAnchorMessageId, undefined);
+    assert.ok(recP2.messages.some((m) => m.messageId === 'id:96007'));
+    assert.ok(recP2.messages.some((m) => m.messageId === 'id:96005'));
+
+    // Part C: DB history bottom (fewer rows exist in DB than theoretical unread count) terminates without infinite pagination loop
+    const g66Rows: RawQQMessage[] = [];
+    rowsByPeer.set('66666', g66Rows);
+    for (let i = 1; i <= 55; i++) {
+      const raw: RawQQMessage = {
+        self_id: '10001',
+        group_id: '66666',
+        user_id: '20002',
+        message_id: String(97000 + i),
+        time: 1760402000 + i,
+        message: [{ type: 'text', data: { text: `稀疏历史-${i}` } }],
+      };
+      tr2.emit('group', raw);
+      // Only latest 45 rows survive in DB (earliest 10 deleted/purged)
+      if (i >= 11) g66Rows.unshift(raw);
+    }
+    const botP1 = (await ch2.getHistory({ key: 'group:66666' })) as {
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+    };
+    assert.equal(botP1.hasMoreUnread, true);
+    assert.equal(botP1.olderUnreadCount, 15);
+    assert.equal(botP1.nextAnchorMessageId, 'id:97016');
+
+    clock += 5_000;
+    const botP2 = (await ch2.getHistory({ key: 'group:66666', messageId: botP1.nextAnchorMessageId })) as {
+      count: number;
+      hasMoreUnread?: boolean;
+      olderUnreadCount?: number;
+      nextAnchorMessageId?: string;
+    };
+    // Requested 18, DB only returned 6 (97016..97011) -> history bottom reached, must terminate cleanly
+    assert.equal(botP2.count, 6);
+    assert.equal(botP2.hasMoreUnread, undefined);
+    assert.equal(botP2.olderUnreadCount, undefined);
+    assert.equal(botP2.nextAnchorMessageId, undefined);
+
+    ch2.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
