@@ -184,11 +184,14 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
                   </select>`
                 : html`<input value=${model} onInput=${(e) => setModel(e.target.value)} />`}
             </label>
-            <label>思考档
-              <select value=${effort} onChange=${(e) => setEffort(e.target.value)}>
-                ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
-              </select>
-            </label>
+            ${engine !== 'agy'
+              ? html`
+                <label>思考档
+                  <select value=${effort} onChange=${(e) => setEffort(e.target.value)}>
+                    ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
+                  </select>
+                </label>`
+              : null}
             <label class="msg-meta">
               <input type="checkbox" checked=${carryoverOnEngine} onChange=${(e) => setCarryoverOnEngine(e.target.checked)} />
               跨引擎切换时自动整理中文接续摘要带入新主脑

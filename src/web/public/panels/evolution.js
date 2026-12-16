@@ -22,11 +22,9 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
   const [busy, setBusy] = useState(false);
   const [diffView, setDiffView] = useState({ sha: '', text: '' });
 
-  // New goal form
-  const [newTitle, setNewTitle] = useState('');
+  // Quick single-box goal dispatch
+  const [quickTask, setQuickTask] = useState('');
   const [newKind, setNewKind] = useState('capability');
-  const [newHypothesis, setNewHypothesis] = useState('');
-  const [newNextStep, setNewNextStep] = useState('');
 
   // Editable evolution & background brain config
   const cfgEvo = statusData?.config?.evolution || {};
@@ -156,24 +154,22 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
     }
   }
 
-  async function submitGoal(e) {
-    e.preventDefault();
-    if (!newTitle.trim()) return;
+  async function submitGoal(runNow) {
+    const text = quickTask.trim();
+    if (!text) return;
     setBusy(true);
     try {
       await apiFetch('/api/evolution/goals', {
         method: 'POST',
         body: {
-          title: newTitle.trim(),
+          text,
           kind: newKind,
-          hypothesis: newHypothesis.trim(),
-          nextStep: newNextStep.trim(),
           priority: 8,
+          runNow: Boolean(runNow),
         },
       });
-      setNewTitle('');
-      setNewHypothesis('');
-      setNewNextStep('');
+      setQuickTask('');
+      await onRefresh();
       await loadAll(false);
     } catch (err) {
       onError(err.message);
@@ -358,11 +354,14 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
                   </select>`
                 : html`<input value=${evoModel} onInput=${(e) => setEvoModel(e.target.value)} placeholder="模型 ID" />`}
             </label>
-            <label>思考档
-              <select value=${evoEffort} onChange=${(e) => setEvoEffort(e.target.value)}>
-                ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
-              </select>
-            </label>
+            ${evoEngine !== 'agy'
+              ? html`
+                <label>思考档
+                  <select value=${evoEffort} onChange=${(e) => setEvoEffort(e.target.value)}>
+                    ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
+                  </select>
+                </label>`
+              : null}
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label>agy 5h 预留水位 (%)<input type="number" min="0" max="95" value=${reserve5hPct} onInput=${(e) => setReserve5hPct(e.target.value)} /></label>
               <label>agy 周预留水位 (%)<input type="number" min="0" max="95" value=${reserveWeeklyPct} onInput=${(e) => setReserveWeeklyPct(e.target.value)} /></label>
@@ -376,21 +375,36 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
         </div>
 
         <div class="card">
-          <h3>向演进账本提交新目标（号主直派）</h3>
-          <form onSubmit=${submitGoal} style="display:grid;gap:8px">
-            <input placeholder="目标标题，例如：给自己在 extensions/ 下新增桌面截屏与窗口监控器官" value=${newTitle} onInput=${(e) => setNewTitle(e.target.value)} />
-            <select value=${newKind} onChange=${(e) => setNewKind(e.target.value)}>
-              <option value="capability">capability（新工具/器官能力）</option>
-              <option value="bugfix">bugfix（缺陷修复）</option>
-              <option value="refactor">refactor（源码/调度重构）</option>
-              <option value="persona">persona（表达与生活习性试用）</option>
-              <option value="project">project（跨天个人作品）</option>
-              <option value="explore">explore（自由调研）</option>
-            </select>
-            <textarea rows="3" placeholder="动机 / 观察到的痛点 / 预期效果" value=${newHypothesis} onInput=${(e) => setNewHypothesis(e.target.value)}></textarea>
-            <input placeholder="建议第一步动作（可选）" value=${newNextStep} onInput=${(e) => setNewNextStep(e.target.value)} />
-            <button class="btn primary" type="submit" disabled=${busy || !newTitle.trim()}>加入自主目标队列</button>
-          </form>
+          <h3>号主直派（一句话安排，无需起标题）</h3>
+          <div style="display:grid;gap:8px">
+            <textarea
+              rows="4"
+              placeholder="直接写想让它做什么、改什么或查什么，例如：给自己加个能截屏看桌面窗口的扩展，或者查一下刚才群里为啥没回…"
+              value=${quickTask}
+              onInput=${(e) => setQuickTask(e.target.value)}
+              onKeyDown=${(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && quickTask.trim() && !busy) {
+                  e.preventDefault();
+                  submitGoal(true);
+                }
+              }}
+            ></textarea>
+            <div class="topbar-group">
+              <button class="btn primary" disabled=${busy || !quickTask.trim() || evoSt.running} onClick=${() => submitGoal(true)}>直派并立即开始</button>
+              <button class="btn" disabled=${busy || !quickTask.trim()} onClick=${() => submitGoal(false)}>仅加入队列</button>
+            </div>
+            <details class="msg-meta">
+              <summary style="cursor:pointer">可选分类（默认：${newKind}）</summary>
+              <select style="margin-top:6px" value=${newKind} onChange=${(e) => setNewKind(e.target.value)}>
+                <option value="capability">capability（新工具/器官）</option>
+                <option value="bugfix">bugfix（修 Bug）</option>
+                <option value="refactor">refactor（改代码/重构）</option>
+                <option value="persona">persona（表达/角色习惯）</option>
+                <option value="project">project（个人作品）</option>
+                <option value="explore">explore（自由调研）</option>
+              </select>
+            </details>
+          </div>
 
           <hr style="margin:14px 0;opacity:0.2" />
           <div style="display:flex;justify-content:space-between;align-items:center">

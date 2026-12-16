@@ -391,6 +391,12 @@ export async function fetchAgyModels(options: {
   }
 }
 
+const AGY_EMBEDDED_EFFORT_RE = /-(?:none|minimal|low|medium|high|xhigh|max)$/i;
+
+export function agyModelHasEmbeddedEffort(model: string): boolean {
+  return AGY_EMBEDDED_EFFORT_RE.test(String(model ?? '').trim());
+}
+
 export function buildAgyTurnArgs(params: {
   prompt: string;
   model: string;
@@ -405,10 +411,13 @@ export function buildAgyTurnArgs(params: {
     '--disable-slash-commands',
     '--dangerously-skip-permissions',
   ];
+  const cleanModel = params.model.trim();
   if (params.addDir) args.push('--add-dir', params.addDir);
-  if (params.model.trim()) args.push('--model', params.model.trim());
+  if (cleanModel) args.push('--model', cleanModel);
   const effort = params.reasoningEffort;
-  if (effort && effort !== 'minimal') {
+  // agy model IDs like `gemini-4-neon-xhigh` / `claude-opus-5-5-high` already encode effort;
+  // passing a separate `--effort` flag conflicts with them in agy CLI.
+  if (effort && effort !== 'minimal' && !agyModelHasEmbeddedEffort(cleanModel)) {
     args.push('--effort', effort);
   }
   if (params.conversationId?.trim()) {

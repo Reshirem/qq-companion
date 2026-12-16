@@ -406,7 +406,8 @@ export async function handleSystemRoutes(
     const trust = resolveRequestTrust(req, ctx.scheduler);
     const body = await ctx.readJsonBody(req);
     const goal = ctx.evolutionStore.createGoal({
-      title: String(body.title ?? ''),
+      title: typeof body.title === 'string' ? body.title : '',
+      text: typeof body.text === 'string' ? body.text : '',
       kind: (body.kind as EvolutionGoalKind) || 'explore',
       trustOrigin: trust.trustTier,
       sourceScope: typeof body.sourceScope === 'string' && body.sourceScope.trim() ? body.sourceScope.trim() : trust.sourceScope,
@@ -415,8 +416,13 @@ export async function handleSystemRoutes(
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
     });
     ctx.evolutionRunner.notifyNewActivity();
+    let startedNow = false;
+    if (body.runNow === true && trust.trustTier === 'trusted' && !ctx.evolutionRunner.getStatus().running) {
+      startedNow = true;
+      void ctx.evolutionRunner.runNow(`直派任务：${goal.title}`, true);
+    }
     ctx.onEvolutionChange?.();
-    ctx.sendJson(res, 200, { ok: true, goal });
+    ctx.sendJson(res, 200, { ok: true, goal, startedNow });
     return true;
   }
 

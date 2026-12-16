@@ -114,7 +114,11 @@ test('EvolutionStore freezes acceptanceCriteria, renders EVOLUTION.md, and Evolu
   });
 
   try {
-    // 1. Goal persistence & EVOLUTION.md rendering
+    // 1. Goal persistence & EVOLUTION.md rendering (including single-box text without manual title)
+    const gAuto = evoStore.createGoal({ text: '排查一下为什么刚才自主成长会报模型参数冲突，并顺手补一条单测\n顺便优化下提示词' });
+    assert.ok(gAuto.title.startsWith('排查一下为什么刚才自主成长会报模型参数冲突'));
+    assert.ok(gAuto.title.length <= 37);
+
     const g1 = evoStore.createGoal({
       title: '给角色新增桌面监控器官',
       kind: 'capability',

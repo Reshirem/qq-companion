@@ -218,7 +218,8 @@ export class EvolutionStore {
   }
 
   createGoal(input: {
-    title: string;
+    title?: string;
+    text?: string;
     kind?: EvolutionGoalKind;
     trustOrigin?: TrustTier;
     sourceScope?: string;
@@ -227,8 +228,17 @@ export class EvolutionStore {
     nextStep?: string;
     status?: EvolutionGoalStatus;
   }): EvolutionGoalRow {
-    const title = String(input.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    if (!title) throw new Error('演进目标标题 title 不能为空');
+    const rawBody = String(input.hypothesis ?? input.text ?? '').trim();
+    const rawTitle = String(input.title ?? '').replace(/\s+/g, ' ').trim();
+    const derivedTitle = (() => {
+      if (rawTitle) return rawTitle.slice(0, 120);
+      const firstLine = rawBody.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+      const compact = firstLine.replace(/\s+/g, ' ');
+      return compact.length > 36 ? `${compact.slice(0, 36)}…` : compact;
+    })();
+    if (!derivedTitle) throw new Error('任务内容或标题不能为空');
+    const title = derivedTitle;
+    const hypothesis = (rawBody || rawTitle).slice(0, 2000);
     const kind: EvolutionGoalKind = VALID_GOAL_KINDS.has(input.kind as EvolutionGoalKind)
       ? (input.kind as EvolutionGoalKind)
       : 'explore';
@@ -250,7 +260,7 @@ export class EvolutionStore {
         String(input.sourceScope ?? '').trim().slice(0, 80),
         priority,
         status,
-        String(input.hypothesis ?? '').trim().slice(0, 2000),
+        hypothesis,
         String(input.nextStep ?? '').trim().slice(0, 1000),
         now,
         now,

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { loadConfig } from '../src/config.ts';
-import { AgyBrain, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
+import { AgyBrain, buildAgyTurnArgs, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
 import { NativeApiBrain } from '../src/runtime/drivers/native-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import { ensureTrustGuardScript, evaluateToolTrust, writeTurnTrustState } from '../src/runtime/trust-gate.ts';
@@ -120,6 +120,12 @@ test('AgyBrain parses usage/models, streams events, resumes conversationId, and 
   assert.equal(models[1].group, 'gemini');
 
   assert.equal(parseAgyStreamEvent('{"event":"init","conversation_id":"conv-99"}')?.conversationId, 'conv-99');
+
+  // agy model IDs embedding effort (e.g. gemini-4-neon-xhigh) must NOT pass conflicting --effort flag
+  const argsEmbedded = buildAgyTurnArgs({ prompt: 'hi', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' });
+  assert.ok(!argsEmbedded.includes('--effort'));
+  const argsBare = buildAgyTurnArgs({ prompt: 'hi', model: 'gemini-pro-orchestrator', reasoningEffort: 'high' });
+  assert.ok(argsBare.includes('--effort') && argsBare.includes('high'));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-agy-brain-'));
   const evalStore = new EvalStore(':memory:');
