@@ -139,6 +139,8 @@ export function LifePanel({ statusData, onRefresh, onError }) {
 
   const life = statusData?.life || {};
   const memState = life.memoryRoutine?.state || {};
+  const delBrain = statusData?.config?.brain?.delegate;
+  const evoBrain = statusData?.config?.brain?.evolution;
 
   return html`
     <div class="runtime-wrap">
@@ -147,6 +149,12 @@ export function LifePanel({ statusData, onRefresh, onError }) {
           <h3>主动联系策略 & 当前自然状态</h3>
           <div class="msg-meta" style="margin-bottom:8px">
             状态：${life.state?.statusText || '无'} · 焦点：${life.state?.focus || '无'}
+          </div>
+          <div class="msg-meta" style="margin-bottom:8px">
+            <span class="pill mono">
+              日常委派 / solo 大脑：${delBrain?.model ? `${delBrain.engine}/${delBrain.model}` : `跟随自主成长 (${evoBrain?.engine || 'agy'}/${evoBrain?.model || '-'})`}
+            </span>
+            <span>（可在「双脑与角色」独立配置）</span>
           </div>
           <div style="display:grid;gap:8px">
             <label class="msg-meta">

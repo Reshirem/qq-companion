@@ -22,6 +22,7 @@ export interface BrainConfig {
   grokCli: string;
   agyCli: string;
   foreground: BrainProfileConfig;
+  delegate: BrainProfileConfig | null;
   evolution: BrainProfileConfig;
   fallback: BrainProfileConfig | null;
   compactPrompt: string;
@@ -308,6 +309,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
       model: 'grok-4.7',
       reasoningEffort: 'low',
     },
+    delegate: null,
     evolution: {
       engine: 'agy',
       providerId: '',
@@ -603,9 +605,22 @@ export function loadConfig(rootDir: string): CompanionConfig {
   const foreground = rawBrain.foreground
     ? normalizeBrainProfile(rawBrain.foreground, legacyGrokFallback)
     : legacyGrokFallback;
+  const delegateBrain = rawBrain.delegate && typeof rawBrain.delegate === 'object'
+    ? normalizeBrainProfile(rawBrain.delegate, {
+        engine: 'native',
+        providerId: foreground.providerId || DEFAULT_PROVIDERS[0]?.id || '',
+        model: foreground.model || '',
+        reasoningEffort: 'medium',
+      })
+    : null;
   const evolutionBrain = normalizeBrainProfile(rawBrain.evolution, DEFAULT_CONFIG.brain.evolution);
   const fallbackBrain = rawBrain.fallback && typeof rawBrain.fallback === 'object'
-    ? normalizeBrainProfile(rawBrain.fallback, { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'medium' })
+    ? normalizeBrainProfile(rawBrain.fallback, {
+        engine: 'native',
+        providerId: foreground.providerId || DEFAULT_PROVIDERS[0]?.id || '',
+        model: foreground.model || '',
+        reasoningEffort: 'medium',
+      })
     : null;
   const grokCli = str(rawBrain.grokCli ?? rawGrok.cli, DEFAULT_CONFIG.brain.grokCli);
   const agyCli = str(rawBrain.agyCli, DEFAULT_CONFIG.brain.agyCli);
@@ -629,6 +644,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
       grokCli,
       agyCli,
       foreground,
+      delegate: delegateBrain,
       evolution: evolutionBrain,
       fallback: fallbackBrain,
       compactPrompt,

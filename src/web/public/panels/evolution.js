@@ -45,6 +45,12 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
   const [evoModel, setEvoModel] = useState(cfgBrain.evolution?.model || 'claude-opus-5-5-high');
   const [evoEffort, setEvoEffort] = useState(cfgBrain.evolution?.reasoningEffort || 'high');
 
+  const [fbEnabled, setFbEnabled] = useState(Boolean(cfgBrain.fallback && cfgBrain.fallback.model));
+  const [fbEngine, setFbEngine] = useState(cfgBrain.fallback?.engine || 'native');
+  const [fbProviderId, setFbProviderId] = useState(cfgBrain.fallback?.providerId || cfgBrain.foreground?.providerId || providers[0]?.id || '');
+  const [fbModel, setFbModel] = useState(cfgBrain.fallback?.model || cfgBrain.foreground?.model || '');
+  const [fbEffort, setFbEffort] = useState(cfgBrain.fallback?.reasoningEffort || 'medium');
+
   useEffect(() => {
     setEnabled(Boolean(cfgEvo.enabled));
     setReserve5hPct(cfgEvo.reserve5hPct ?? 25);
@@ -62,6 +68,11 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
     setEvoProviderId(cfgBrain.evolution.providerId || '');
     setEvoModel(cfgBrain.evolution.model || '');
     setEvoEffort(cfgBrain.evolution.reasoningEffort || 'high');
+    setFbEnabled(Boolean(cfgBrain.fallback && cfgBrain.fallback.model));
+    setFbEngine(cfgBrain.fallback?.engine || 'native');
+    setFbProviderId(cfgBrain.fallback?.providerId || cfgBrain.foreground?.providerId || providers[0]?.id || '');
+    setFbModel(cfgBrain.fallback?.model || cfgBrain.foreground?.model || '');
+    setFbEffort(cfgBrain.fallback?.reasoningEffort || 'medium');
   }, [statusData?.config?.brain]);
 
   async function loadAll(refreshAgy = false) {
@@ -104,6 +115,14 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
             model: evoModel.trim(),
             reasoningEffort: evoEffort,
           },
+          fallback: fbEnabled && fbModel.trim()
+            ? {
+                engine: fbEngine,
+                providerId: fbProviderId,
+                model: fbModel.trim(),
+                reasoningEffort: fbEffort,
+              }
+            : null,
         },
       });
       await onRefresh();
@@ -266,6 +285,9 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
                 </span>
                 <span class="pill mono">连续步数：${evoSt.continuousSteps ?? 0}</span>
                 <span class="pill mono">下次唤醒：${fmtTime(evoSt.nextWakeAt)}</span>
+                <span class="pill mono">
+                  日常委派：${cfgBrain.delegate?.model ? `${cfgBrain.delegate.engine}/${cfgBrain.delegate.model}` : '跟随演进'}
+                </span>
               </div>
             </div>
             <div class="topbar-group">
@@ -370,6 +392,34 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
               <label>观测窗最少回合数<input type="number" min="1" max="100" value=${observationTurns} onInput=${(e) => setObservationTurns(e.target.value)} /></label>
               <label>异常累计触发阈值 (0关)<input type="number" min="0" max="50" value=${autoTriggerOnErrors} onInput=${(e) => setAutoTriggerOnErrors(e.target.value)} /></label>
             </div>
+            <hr style="margin:6px 0;opacity:0.2" />
+            <label class="msg-meta">
+              <input type="checkbox" checked=${fbEnabled} onChange=${(e) => setFbEnabled(e.target.checked)} />
+              启用低配额自动兜底大脑（agy 低于预留线时自动切换）
+            </label>
+            ${fbEnabled
+              ? html`
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                  <label>兜底引擎
+                    <select value=${fbEngine} onChange=${(e) => setFbEngine(e.target.value)}>
+                      <option value="native">Native（Pi 引擎）</option>
+                      <option value="grok">Grok ACP</option>
+                    </select>
+                  </label>
+                  <label>兜底渠道
+                    <select value=${fbProviderId} onChange=${(e) => setFbProviderId(e.target.value)}>
+                      ${fbEngine === 'grok' ? html`<option value="">Grok 官方默认</option>` : null}
+                      ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
+                    </select>
+                  </label>
+                  <label>兜底模型<input value=${fbModel} onInput=${(e) => setFbModel(e.target.value)} placeholder="例如 gpt-6.3-astra" /></label>
+                  <label>思考档
+                    <select value=${fbEffort} onChange=${(e) => setFbEffort(e.target.value)}>
+                      ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
+                    </select>
+                  </label>
+                </div>`
+              : null}
             <button class="btn primary" disabled=${busy} onClick=${saveEvoSettings}>保存演进与大脑配置</button>
           </div>
         </div>

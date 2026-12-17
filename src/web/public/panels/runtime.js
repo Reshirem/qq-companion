@@ -21,12 +21,20 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
   const roles = statusData?.roles || [];
   const providers = statusData?.config?.providers || [];
   const fgCfg = statusData?.config?.brain?.foreground || { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'low' };
+  const delCfg = statusData?.config?.brain?.delegate || null;
+  const evoCfg = statusData?.config?.brain?.evolution || { engine: 'agy', providerId: '', model: 'claude-opus-5-5-high', reasoningEffort: 'high' };
   const anchor = statusData?.identityAnchor || {};
 
   const [engine, setEngine] = useState(fgCfg.engine || 'grok');
   const [providerId, setProviderId] = useState(fgCfg.providerId || '');
   const [model, setModel] = useState(fgCfg.model || 'grok-4.7');
   const [effort, setEffort] = useState(fgCfg.reasoningEffort || 'low');
+
+  const [delEnabled, setDelEnabled] = useState(Boolean(delCfg && delCfg.model));
+  const [delEngine, setDelEngine] = useState(delCfg?.engine || 'native');
+  const [delProviderId, setDelProviderId] = useState(delCfg?.providerId || fgCfg.providerId || providers[0]?.id || '');
+  const [delModel, setDelModel] = useState(delCfg?.model || fgCfg.model || '');
+  const [delEffort, setDelEffort] = useState(delCfg?.reasoningEffort || 'medium');
 
   const [anchorRole, setAnchorRole] = useState(anchor.lockedRoleName || '');
   const [anchorOwner, setAnchorOwner] = useState(anchor.ownerQQ || '');
@@ -38,6 +46,14 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
     setModel(fgCfg.model || '');
     setEffort(fgCfg.reasoningEffort || 'low');
   }, [fgCfg.engine, fgCfg.providerId, fgCfg.model, fgCfg.reasoningEffort]);
+
+  useEffect(() => {
+    setDelEnabled(Boolean(delCfg && delCfg.model));
+    setDelEngine(delCfg?.engine || 'native');
+    setDelProviderId(delCfg?.providerId || fgCfg.providerId || providers[0]?.id || '');
+    setDelModel(delCfg?.model || fgCfg.model || '');
+    setDelEffort(delCfg?.reasoningEffort || 'medium');
+  }, [delCfg?.engine, delCfg?.providerId, delCfg?.model, delCfg?.reasoningEffort]);
 
   useEffect(() => {
     setAnchorRole(anchor.lockedRoleName || '');
@@ -77,6 +93,30 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
       });
       await onRefresh();
       await loadPrompt();
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveDelegateBrain() {
+    setBusy(true);
+    try {
+      await apiFetch('/api/brain/config', {
+        method: 'POST',
+        body: {
+          delegate: delEnabled
+            ? {
+                engine: delEngine,
+                providerId: delEngine === 'agy' ? '' : delProviderId,
+                model: delModel.trim(),
+                reasoningEffort: delEffort,
+              }
+            : null,
+        },
+      });
+      await onRefresh();
     } catch (err) {
       onError(err.message);
     } finally {
@@ -200,6 +240,56 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
               <button class="btn primary" disabled=${busy || rt?.state === 'busy'} onClick=${applyForegroundBrain}>应用并热切前台主脑</button>
               <button class="btn" disabled=${busy || rt?.state === 'busy'} onClick=${resetSession}>重置新建会话</button>
             </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>日常委派子 Agent 大脑（与「自主成长」分离）</h3>
+          <div class="msg-meta" style="margin-bottom:8px">
+            承接前台 <span class="mono">sys_delegate</span>（调查/资料/重活）与 <span class="mono">solo</span> 预约，独立配置后不消耗「自主成长」的 <span class="mono">agy</span> 周配额。
+          </div>
+          <div style="display:grid;gap:8px">
+            <label class="msg-meta">
+              <input type="checkbox" checked=${delEnabled} onChange=${(e) => setDelEnabled(e.target.checked)} />
+              启用独立委派大脑（关闭时默认跟随演进大脑 ${evoCfg.engine}/${evoCfg.model}）
+            </label>
+            ${delEnabled
+              ? html`
+                <label>委派引擎
+                  <select value=${delEngine} onChange=${(e) => setDelEngine(e.target.value)}>
+                    <option value="native">Native（Pi 引擎 · 全协议零折叠推荐）</option>
+                    <option value="agy">Antigravity CLI（agy）</option>
+                    <option value="grok">Grok ACP（兼容旧版）</option>
+                  </select>
+                </label>
+                ${delEngine !== 'agy'
+                  ? html`
+                    <label>供应商渠道
+                      <select value=${delProviderId} onChange=${(e) => setDelProviderId(e.target.value)}>
+                        ${delEngine === 'grok' ? html`<option value="">Grok 官方默认</option>` : null}
+                        ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
+                      </select>
+                    </label>`
+                  : null}
+                <label>模型 ID
+                  ${delEngine === 'agy' && agyModels.length
+                    ? html`
+                      <select value=${delModel} onChange=${(e) => setDelModel(e.target.value)}>
+                        ${!agyModels.some((m) => m.id === delModel) && delModel ? html`<option value=${delModel}>${delModel}</option>` : null}
+                        ${agyModels.map((m) => html`<option value=${m.id}>${m.label}</option>`)}
+                      </select>`
+                    : html`<input value=${delModel} onInput=${(e) => setDelModel(e.target.value)} placeholder="例如 gpt-6.3-astra 或 muse-ember-1.1" />`}
+                </label>
+                ${delEngine !== 'agy'
+                  ? html`
+                    <label>思考档
+                      <select value=${delEffort} onChange=${(e) => setDelEffort(e.target.value)}>
+                        ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
+                      </select>
+                    </label>`
+                  : null}`
+              : null}
+            <button class="btn primary" disabled=${busy || (delEnabled && !delModel.trim())} onClick=${saveDelegateBrain}>保存委派大脑配置</button>
           </div>
         </div>
 

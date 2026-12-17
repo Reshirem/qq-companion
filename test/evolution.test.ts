@@ -1555,3 +1555,174 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Separate brain.delegate runs sys_delegate independently of agy weekly quota reserve and uses delegate-specific prompt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-del-brain-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' };
+  cfg.brain.delegate = null;
+  cfg.brain.fallback = null;
+  cfg.evolution.reserveWeeklyPct = 15;
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath);
+  const evalStore = new EvalStore(dbPath);
+  const extensionRegistry = new ExtensionRegistry(tmpDir);
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
+    gitCommit: 'abc1234',
+    evalStore,
+  });
+
+  let capturedSystemPrompt = '';
+  let capturedProfile: { engine: string; model: string } | null = null;
+  brainManager.createEphemeralBrain = ((params: { profile: { engine: string; model: string }; systemPrompt: string }) => {
+    capturedProfile = { engine: params.profile.engine, model: params.profile.model };
+    capturedSystemPrompt = params.systemPrompt;
+    return Object.assign(new EventEmitter(), {
+      engine: 'native' as const,
+      start: async () => {},
+      stop: () => {},
+      cancelTurn: async () => true,
+      getStatus: () => ({
+        engine: 'native' as const,
+        providerId: 'wegoo',
+        gitCommit: 'abc1234',
+        roleHash: 'h1',
+        trustTier: 'trusted' as const,
+        state: 'ready' as const,
+        sessionId: 'del-2',
+        model: params.profile.model,
+        reasoningEffort: 'medium' as const,
+        roleName: '小测',
+        coreBytes: 12,
+        roleBytes: 0,
+        coreOverBudget: false,
+        availableModels: [],
+        activeTurnId: '',
+        lastError: '',
+        pid: process.pid,
+        context: { tokens: 0, modelCalls: 0, lastTurnInputTokens: 0, lastTurnCachedTokens: 0, chatMessages: 0, source: 'none' as const, lastCompaction: null },
+      }),
+      getActiveTurn: () => null,
+      getPendingCarryover: () => '',
+      setPendingCarryover: () => {},
+      reloadSystemPrompt: async () => { throw new Error('unused'); },
+      setModel: async () => { throw new Error('unused'); },
+      compact: async () => null,
+      sendPrompt: async () => ({
+        turnId: 'del-t',
+        text: '查清了',
+        thinking: '',
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 5, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 10 },
+        record: null,
+      }),
+    });
+  }) as unknown as typeof brainManager.createEphemeralBrain;
+
+  let usageChecks = 0;
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    fetchUsageImpl: async () => {
+      usageChecks += 1;
+      return {
+        ok: true,
+        fetchedAt: Date.now(),
+        cached: false,
+        model: 'gemini-4-neon-xhigh',
+        targetGroupId: 'gemini',
+        thresholds: { min5hPct: 25, minWeeklyPct: 15 },
+        groups: [],
+        targetGroup: {
+          groupId: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [],
+          pct5h: 80,
+          reset5h: '',
+          reset5hLabel: '',
+          pctWeekly: 11.8,
+          resetWeekly: '',
+          resetWeeklyLabel: '',
+          below5h: false,
+          belowWeekly: true,
+          belowThreshold: true,
+          warningText: 'Gemini 配额低于预留线：周额度剩余 11.8% < 预留线 15%',
+        },
+      };
+    },
+  });
+
+  try {
+    // 1. Configure brain.delegate via POST /api/brain/config
+    let status = 0;
+    await handleSystemRoutes(
+      { method: 'POST', headers: {} } as never,
+      {} as never,
+      new URL('http://127.0.0.1:3200/api/brain/config'),
+      {
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        setConfig: (next) => { cfg = next; },
+        brainManager,
+        evalStore,
+        extensionRegistry,
+        evolutionStore: evoStore,
+        evolutionRunner: runner,
+        onHotReload: async () => {},
+        readJsonBody: async () => ({
+          delegate: { engine: 'native', providerId: 'wegoo', model: 'gpt-6.3-astra', reasoningEffort: 'medium' },
+        }),
+        sendJson: (_r, s) => { status = s; },
+      },
+    );
+    assert.equal(status, 200);
+    const savedDelegate = cfg.brain.delegate as { engine?: string; model?: string } | null;
+    assert.equal(savedDelegate?.engine, 'native');
+    assert.equal(savedDelegate?.model, 'gpt-6.3-astra');
+
+    // 2. Evolution turn is still gated by agy weekly quota reserve (11.8% < 15%)
+    const evoResolved = await runner.resolveEffectiveBrain({ purpose: 'evolution' });
+    assert.equal(evoResolved.ok, false);
+    assert.equal(usageChecks, 1);
+
+    // 3. Delegate turn bypasses agy completely and runs on brain.delegate with dedicated delegate system prompt
+    const started = await runner.startDelegate({
+      title: '日常技术调研',
+      prompt: '查一下某工具版本',
+      trustOrigin: 'external',
+      notifyTargetKey: 'group:123',
+    });
+    assert.equal(started.started, true);
+    assert.equal(usageChecks, 1, 'native delegate should not query agy quota');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(capturedProfile, { engine: 'native', model: 'gpt-6.3-astra' });
+    assert.ok(capturedSystemPrompt.includes('后台异步委派子 Agent 模式'));
+    assert.equal(capturedSystemPrompt.includes('后台持续自主与自演进模式'), false);
+    assert.ok(runner.getStatus().quotaPausedReason.includes('11.8%'), 'native delegate must not clear evolution quota pause status');
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

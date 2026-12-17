@@ -152,11 +152,33 @@ export async function handleSystemRoutes(
 
     const nextFg = parseProfile(body.foreground, cfg.brain.foreground);
     const nextEvo = parseProfile(body.evolution, cfg.brain.evolution);
+    let nextDelegate = cfg.brain.delegate;
+    if (body.delegate === null) {
+      nextDelegate = null;
+    } else if (body.delegate && typeof body.delegate === 'object') {
+      nextDelegate = parseProfile(
+        body.delegate,
+        cfg.brain.delegate ?? {
+          engine: 'native',
+          providerId: cfg.brain.foreground.providerId || cfg.llmProviders.providers[0]?.id || '',
+          model: cfg.brain.foreground.model || '',
+          reasoningEffort: 'medium',
+        },
+      );
+    }
     let nextFallback = cfg.brain.fallback;
     if (body.fallback === null) {
       nextFallback = null;
     } else if (body.fallback && typeof body.fallback === 'object') {
-      nextFallback = parseProfile(body.fallback, { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'medium' });
+      nextFallback = parseProfile(
+        body.fallback,
+        cfg.brain.fallback ?? {
+          engine: 'native',
+          providerId: cfg.brain.foreground.providerId || cfg.llmProviders.providers[0]?.id || '',
+          model: cfg.brain.foreground.model || '',
+          reasoningEffort: 'medium',
+        },
+      );
     }
 
     const fgChanged =
@@ -170,6 +192,7 @@ export async function handleSystemRoutes(
       brain: {
         ...cfg.brain,
         foreground: nextFg,
+        delegate: nextDelegate,
         evolution: nextEvo,
         fallback: nextFallback,
         ...(typeof body.grokCli === 'string' && body.grokCli.trim() ? { grokCli: body.grokCli.trim() } : {}),
@@ -248,6 +271,7 @@ export async function handleSystemRoutes(
       },
       brains: {
         foreground: ctx.brainManager.getStatus(),
+        delegateConfig: cfg.brain.delegate,
         evolutionConfig: cfg.brain.evolution,
         fallbackConfig: cfg.brain.fallback,
         agyUsage,
