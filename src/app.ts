@@ -13,6 +13,7 @@ import { EvolutionRunner } from './evolution/runner.ts';
 import { EvolutionStore } from './evolution/store.ts';
 import { getGitHead } from './evolution/worktree.ts';
 import { ExtensionRegistry } from './extensions/registry.ts';
+import { LifeRunner } from './life/runner.ts';
 import { LifeStore } from './life/store.ts';
 import { MemoryStore } from './memory/store.ts';
 import { QQCardService } from './qq/card-service.ts';
@@ -69,7 +70,7 @@ const getPromptInfo = () => {
 };
 const initialPrompt = getPromptInfo();
 
-const getMcpSnapshot = (actor: 'foreground' | 'evolution'): BrainMcpSnapshot => {
+const getMcpSnapshot = (actor: 'foreground' | 'delegate' | 'evolution'): BrainMcpSnapshot => {
   const envBase = {
     QQ_COMPANION_ROOT: ROOT,
     QQ_COMPANION_PORT: String(config.port),
@@ -97,12 +98,12 @@ const getMcpSnapshot = (actor: 'foreground' | 'evolution'): BrainMcpSnapshot => 
     life: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'life', 'mcp-server.ts')],
-      env: { ...envBase, LIFE_MCP_ACTOR: actor === 'evolution' ? 'solo' : 'foreground' },
+      env: { ...envBase, LIFE_MCP_ACTOR: actor === 'foreground' ? 'foreground' : 'solo' },
     },
     system: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'system', 'mcp-server.ts')],
-      env: { ...envBase, SYSTEM_MCP_ACTOR: actor },
+      env: { ...envBase, SYSTEM_MCP_ACTOR: actor === 'evolution' ? 'evolution' : 'foreground' },
     },
     ...extensionRegistry.getMcpServers(config.port),
   };
@@ -195,6 +196,7 @@ function shutdown(signal: string, exitCode = 0): void {
   shuttingDown = true;
   console.log(`\n[qq-companion] 收到 ${signal}，正在安全落盘关闭 (exit=${exitCode})…`);
   hotReloader.dispose();
+  lifeRunner.stop();
   evolutionRunner.stop();
   scheduler.stop();
   qqChannel.stop();
@@ -220,24 +222,35 @@ const scheduler = new AttentionScheduler({
   onSleepChange: (sleeping) => {
     if (!DRY_RUN) saveRuntimeState(ROOT, { sleeping });
   },
-  onLifeChange: () => evolutionRunner.emitStatus(),
+  onLifeChange: () => lifeRunner.emitStatus(),
   onActivity: () => evolutionRunner.notifyNewActivity(),
 });
 
-const evolutionRunner = new EvolutionRunner({
+const lifeRunner = new LifeRunner({
   rootDir: ROOT,
   getConfig: () => config,
   getSecrets,
   brainManager: runtime,
   getMcpSnapshot,
   getSkillIndexAppendix: () => extensionRegistry.buildSkillIndexPrompt(),
-  evolutionStore,
   lifeStore,
   memoryStore,
   qqChannel,
   evalStore,
   onThoughtsReady: () => scheduler.notifyProactiveReady(),
   onDelegateFinished: (task) => scheduler.enqueueDelegateCompletion(task),
+});
+
+const evolutionRunner = new EvolutionRunner({
+  rootDir: ROOT,
+  getConfig: () => config,
+  brainManager: runtime,
+  getMcpSnapshot,
+  getSkillIndexAppendix: () => extensionRegistry.buildSkillIndexPrompt(),
+  evolutionStore,
+  lifeStore,
+  evalStore,
+  onThoughtsReady: () => scheduler.notifyProactiveReady(),
   onHotReload: performHotReload,
   waitForForegroundIdle,
   onRequestDeployRestart: () => shutdown('DEPLOY_RESTART', DEPLOY_RESTART_EXIT_CODE),
@@ -254,6 +267,7 @@ const server = createWebServer({
   extensionRegistry,
   evolutionStore,
   evolutionRunner,
+  lifeRunner,
   onHotReload: performHotReload,
   qqChannel,
   mediaService,
@@ -282,6 +296,7 @@ server.listen(config.port, '127.0.0.1', () => {
   const extCount = extensionRegistry.list().filter((e) => e.enabled).length;
   console.log(`[qq-companion] 记忆 ${memSt.docCount} 篇 · 动态器官 ${extCount} 个 · Git ${gitCommit || '无'} · 托管=${process.env.QQ_COMPANION_SUPERVISED === '1'}`);
   scheduler.start();
+  lifeRunner.start();
   evolutionRunner.start();
   if (config.qq.enabled) {
     qqChannel.start().catch((err: unknown) => {

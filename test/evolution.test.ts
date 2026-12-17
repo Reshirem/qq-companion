@@ -16,12 +16,14 @@ import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
 import { getGitHead, removeEvolutionWorktree, runGit } from '../src/evolution/worktree.ts';
 import { ExtensionRegistry } from '../src/extensions/registry.ts';
+import { LifeRunner } from '../src/life/runner.ts';
 import { LifeStore } from '../src/life/store.ts';
 import { MemoryStore } from '../src/memory/store.ts';
 import { computeRoleHash, normalizeLineEndings, type BrainRuntime, type BrainTurnResult } from '../src/runtime/brain.ts';
 import { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { AgyUsageSnapshot } from '../src/runtime/drivers/agy-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
+import { handleLifeRoutes } from '../src/web/life-routes.ts';
 import { handleSystemRoutes } from '../src/web/system-routes.ts';
 
 test('IdentityAnchor enforces immutable role/owner invariants and snapshots restore non-Git assets atomically', () => {
@@ -1132,8 +1134,8 @@ test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEv
   }
 });
 
-test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/canceled state to lifeStore and guards stop()+close() races', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-mem-state-'));
+test('LifeRunner.runMemoryConsolidateNow persists routine error/ok/skipped/canceled state to lifeStore and guards stop()+close() races', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-mem-state-'));
   const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
   let now = Date.parse('2026-12-17T04:00:00+08:00');
   const cfg = loadConfig(tmpDir);
@@ -1160,7 +1162,6 @@ test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/
     groups: [],
   };
 
-  const evoStore = new EvolutionStore(dbPath, tmpDir);
   const lifeStore = new LifeStore(dbPath, { now: () => now });
   const evalStore = new EvalStore(dbPath);
   const memoryStore = new MemoryStore({ rootDir: tmpDir, dbPath, getConfig: () => cfg });
@@ -1202,13 +1203,11 @@ test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/
 
   let fetchMode: 'http410' | 'ok' | 'hang_then_cancel' | 'hang_then_stop' = 'http410';
   let releaseHang: () => void = () => {};
-  let runner!: EvolutionRunner;
-  runner = new EvolutionRunner({
+  const runner = new LifeRunner({
     rootDir: tmpDir,
     getConfig: () => cfg,
     brainManager,
     getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    evolutionStore: evoStore,
     lifeStore,
     memoryStore,
     evalStore,
@@ -1312,7 +1311,7 @@ test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/
     fetchMode = 'hang_then_cancel';
     const cancelPending = runner.runMemoryConsolidateNow('manual');
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(await runner.cancel(), true);
+    assert.equal(await runner.cancelRoutine(), true);
     const canceledRes = await cancelPending;
     assert.equal(canceledRes.started, true);
     assert.equal(canceledRes.ok, false);
@@ -1353,19 +1352,19 @@ test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/
     try { memoryStore.close(); } catch {}
     try { evalStore.close(); } catch {}
     try { lifeStore.close(); } catch {}
-    try { evoStore.close(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scrubs secrets, and evo_propose wakes next_wake_at immediately', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-ext-del-'));
+test('External self_delegate routes through LifeRunner (locks notifyTargetKey, enforces concurrency cap, scrubs secrets) while evo_propose stays pure in EvolutionRunner', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-ext-del-'));
   const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
   let now = Date.parse('2026-12-17T01:15:00Z');
   const cfg = loadConfig(tmpDir);
   cfg.activeRole = '小测';
   cfg.qq.ownerQQ = '88888';
   cfg.evolution.enabled = true;
+  cfg.brain.foreground = { engine: 'native', providerId: 'mock', model: 'mock-m', reasoningEffort: 'low' };
   cfg.brain.evolution = { engine: 'native', providerId: 'mock', model: 'mock-m', reasoningEffort: 'low' };
   cfg.llmProviders.providers = [
     {
@@ -1451,13 +1450,22 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
   }) as typeof brainManager.createEphemeralBrain;
 
   const finishedDelegates: Array<{ id: number; summary: string; notifyTargetKey: string; trustOrigin?: string }> = [];
-  const runner = new EvolutionRunner({
+  const evoRunner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    now: () => now,
+  });
+  const lifeRunner = new LifeRunner({
     rootDir: tmpDir,
     getConfig: () => cfg,
     getSecrets: () => ['sk-super-secret-token-1234567890abcdef'],
     brainManager,
     getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    evolutionStore: evoStore,
     lifeStore,
     evalStore,
     onDelegateFinished: (task) => finishedDelegates.push(task),
@@ -1465,35 +1473,29 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
   });
 
   try {
-    // 1. Seed a far-future next_wake_at (e.g. observing run waiting 2h) and POST /api/evolution/goals -> wakes promptly!
-    evoStore.setMeta('next_wake_at', String(now + 2 * 60 * 60_000));
-    const routeCtx = {
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      setConfig: () => {},
-      brainManager,
-      evalStore,
-      extensionRegistry,
-      evolutionStore: evoStore,
-      evolutionRunner: runner,
-      scheduler: {
-        getActiveTrustTier: () => 'external' as const,
-        getActiveSourceScope: () => 'group:123456',
-      } as never,
-      onHotReload: async () => {},
-      readJsonBody: async () => ({}),
-      sendJson: (_res: unknown, _code: number, _body: unknown) => {},
-    };
+    const fakeScheduler = {
+      getActiveTrustTier: () => 'external' as const,
+      getActiveSourceScope: () => 'group:123456',
+    } as never;
 
-    const callRoute = async (pathname: string, body: Record<string, unknown>, headers: Record<string, string>) => {
+    const callSystemRoute = async (method: string, pathname: string, body: Record<string, unknown>, headers: Record<string, string>) => {
       let outStatus = 0;
       let outBody: unknown = null;
       await handleSystemRoutes(
-        { method: 'POST', headers } as never,
+        { method, headers } as never,
         {} as never,
         new URL(`http://127.0.0.1:3200${pathname}`),
         {
-          ...routeCtx,
+          rootDir: tmpDir,
+          getConfig: () => cfg,
+          setConfig: () => {},
+          brainManager,
+          evalStore,
+          extensionRegistry,
+          evolutionStore: evoStore,
+          evolutionRunner: evoRunner,
+          scheduler: fakeScheduler,
+          onHotReload: async () => {},
           readJsonBody: async () => body,
           sendJson: (_r, s, b) => { outStatus = s; outBody = b; },
         },
@@ -1501,7 +1503,32 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
       return { status: outStatus, body: outBody as Record<string, unknown> };
     };
 
-    const goalRes = await callRoute(
+    const callLifeRoute = async (method: string, pathname: string, body: Record<string, unknown>, headers: Record<string, string>) => {
+      let outStatus = 0;
+      let outBody: unknown = null;
+      await handleLifeRoutes(
+        { method, headers } as never,
+        {} as never,
+        new URL(`http://127.0.0.1:3200${pathname}`),
+        {
+          rootDir: tmpDir,
+          getConfig: () => cfg,
+          setConfig: () => {},
+          evalStore,
+          lifeStore,
+          lifeRunner,
+          scheduler: fakeScheduler,
+          readJsonBody: async () => body,
+          sendJson: (_r, s, b) => { outStatus = s; outBody = b; },
+        },
+      );
+      return { status: outStatus, body: outBody as Record<string, unknown> };
+    };
+
+    // 1. Seed a far-future next_wake_at and POST /api/evolution/goals -> wakes EvolutionRunner promptly
+    evoStore.setMeta('next_wake_at', String(now + 2 * 60 * 60_000));
+    const goalRes = await callSystemRoute(
+      'POST',
       '/api/evolution/goals',
       { title: '查一下新问题', kind: 'explore' },
       { 'x-mcp-actor': 'foreground' },
@@ -1509,9 +1536,10 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
     assert.equal(goalRes.status, 200);
     assert.ok(Number(evoStore.getMeta('next_wake_at', '0')) <= now, 'evo_propose should pull next_wake_at forward immediately');
 
-    // 2. External group call to /api/evolution/delegate succeeds, stamps trustOrigin='external', locks notifyTargetKey to group:123456
-    const delRes1 = await callRoute(
-      '/api/evolution/delegate',
+    // 2. External group call to /api/life/delegates succeeds, stamps trustOrigin='external', locks notifyTargetKey to group:123456
+    const delRes1 = await callLifeRoute(
+      'POST',
+      '/api/life/delegates',
       {
         title: '核实本地工具能力',
         prompt: '请检查本地工具版本',
@@ -1527,9 +1555,18 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
     assert.equal(task1.notifyTargetKey, 'group:123456');
     assert.equal(task1.cwd, tmpDir);
 
+    // 2b. Verify clean separation: /api/life/delegates lists the task while /api/evolution/state has no delegates clutter
+    const lifeListRes = await callLifeRoute('GET', '/api/life/delegates', {}, {});
+    assert.equal(lifeListRes.status, 200);
+    assert.equal((lifeListRes.body.items as unknown[]).length, 1);
+    const evoStateRes = await callSystemRoute('GET', '/api/evolution/state', {}, {});
+    assert.equal(evoStateRes.status, 200);
+    assert.equal('delegates' in evoStateRes.body, false);
+
     // 3. Second concurrent external delegate is rejected while first is still running
-    const delRes2 = await callRoute(
-      '/api/evolution/delegate',
+    const delRes2 = await callLifeRoute(
+      'POST',
+      '/api/life/delegates',
       { title: '并发第二条', prompt: '再来一个' },
       { 'x-mcp-actor': 'foreground' },
     );
@@ -1547,7 +1584,8 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
     assert.equal(finishedDelegates[0]?.summary.includes('sk-super-secret'), false);
     assert.ok(finishedDelegates[0]?.summary.includes('敏感凭据'));
   } finally {
-    runner.stop();
+    lifeRunner.stop();
+    evoRunner.stop();
     brainManager.stop();
     evalStore.close();
     lifeStore.close();
@@ -1556,12 +1594,13 @@ test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scr
   }
 });
 
-test('Separate brain.delegate runs sys_delegate independently of agy weekly quota reserve and uses delegate-specific prompt', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-del-brain-'));
+test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly quota reserve and defaults to foreground brain', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-del-brain-'));
   const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
   let cfg = loadConfig(tmpDir);
   cfg.activeRole = '小测';
   cfg.qq.ownerQQ = '88888';
+  cfg.brain.foreground = { engine: 'native', providerId: 'wegoo', model: 'fg-default-model', reasoningEffort: 'low' };
   cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' };
   cfg.brain.delegate = null;
   cfg.brain.fallback = null;
@@ -1585,9 +1624,9 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
   });
 
   let capturedSystemPrompt = '';
-  let capturedProfile: { engine: string; model: string } | null = null;
+  const capturedProfiles: Array<{ engine: string; model: string }> = [];
   brainManager.createEphemeralBrain = ((params: { profile: { engine: string; model: string }; systemPrompt: string }) => {
-    capturedProfile = { engine: params.profile.engine, model: params.profile.model };
+    capturedProfiles.push({ engine: params.profile.engine, model: params.profile.model });
     capturedSystemPrompt = params.systemPrompt;
     return Object.assign(new EventEmitter(), {
       engine: 'native' as const,
@@ -1632,7 +1671,36 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
   }) as unknown as typeof brainManager.createEphemeralBrain;
 
   let usageChecks = 0;
-  const runner = new EvolutionRunner({
+  const mockUsage: typeof import('../src/runtime/drivers/agy-brain.ts').fetchAgyUsage = async () => {
+    usageChecks += 1;
+    return {
+      ok: true,
+      fetchedAt: Date.now(),
+      cached: false,
+      model: 'gemini-4-neon-xhigh',
+      targetGroupId: 'gemini',
+      thresholds: { min5hPct: 25, minWeeklyPct: 15 },
+      groups: [],
+      targetGroup: {
+        groupId: 'gemini',
+        name: 'Gemini',
+        description: '',
+        buckets: [],
+        pct5h: 80,
+        reset5h: '',
+        reset5hLabel: '',
+        pctWeekly: 11.8,
+        resetWeekly: '',
+        resetWeeklyLabel: '',
+        below5h: false,
+        belowWeekly: true,
+        belowThreshold: true,
+        warningText: 'Gemini 配额低于预留线：周额度剩余 11.8% < 预留线 15%',
+      },
+    };
+  };
+
+  const evoRunner = new EvolutionRunner({
     rootDir: tmpDir,
     getConfig: () => cfg,
     brainManager,
@@ -1640,38 +1708,37 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
     evolutionStore: evoStore,
     lifeStore,
     evalStore,
-    fetchUsageImpl: async () => {
-      usageChecks += 1;
-      return {
-        ok: true,
-        fetchedAt: Date.now(),
-        cached: false,
-        model: 'gemini-4-neon-xhigh',
-        targetGroupId: 'gemini',
-        thresholds: { min5hPct: 25, minWeeklyPct: 15 },
-        groups: [],
-        targetGroup: {
-          groupId: 'gemini',
-          name: 'Gemini',
-          description: '',
-          buckets: [],
-          pct5h: 80,
-          reset5h: '',
-          reset5hLabel: '',
-          pctWeekly: 11.8,
-          resetWeekly: '',
-          resetWeeklyLabel: '',
-          below5h: false,
-          belowWeekly: true,
-          belowThreshold: true,
-          warningText: 'Gemini 配额低于预留线：周额度剩余 11.8% < 预留线 15%',
-        },
-      };
-    },
+    fetchUsageImpl: mockUsage,
+  });
+  const lifeRunner = new LifeRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    lifeStore,
+    evalStore,
+    fetchUsageImpl: mockUsage,
   });
 
   try {
-    // 1. Configure brain.delegate via POST /api/brain/config
+    // 1. EvolutionRunner is gated by agy weekly quota reserve (11.8% < 15%)
+    const evoResolved = await evoRunner.resolveEffectiveBrain();
+    assert.equal(evoResolved.ok, false);
+    assert.equal(usageChecks, 1);
+
+    // 2. With brain.delegate === null, LifeRunner defaults to brain.foreground (never touches agy evolution quota!)
+    const defaultStart = await lifeRunner.startDelegate({
+      title: '默认跟随前台主脑',
+      prompt: '查一下某工具版本',
+      trustOrigin: 'trusted',
+      notifyTargetKey: 'private:88888',
+    });
+    assert.equal(defaultStart.started, true);
+    assert.equal(usageChecks, 1, 'default foreground delegate must not query agy quota');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(capturedProfiles[0], { engine: 'native', model: 'fg-default-model' });
+
+    // 3. Configure explicit brain.delegate via POST /api/brain/config and run external delegate
     let status = 0;
     await handleSystemRoutes(
       { method: 'POST', headers: {} } as never,
@@ -1685,7 +1752,7 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
         evalStore,
         extensionRegistry,
         evolutionStore: evoStore,
-        evolutionRunner: runner,
+        evolutionRunner: evoRunner,
         onHotReload: async () => {},
         readJsonBody: async () => ({
           delegate: { engine: 'native', providerId: 'wegoo', model: 'gpt-6.3-astra', reasoningEffort: 'medium' },
@@ -1698,13 +1765,7 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
     assert.equal(savedDelegate?.engine, 'native');
     assert.equal(savedDelegate?.model, 'gpt-6.3-astra');
 
-    // 2. Evolution turn is still gated by agy weekly quota reserve (11.8% < 15%)
-    const evoResolved = await runner.resolveEffectiveBrain({ purpose: 'evolution' });
-    assert.equal(evoResolved.ok, false);
-    assert.equal(usageChecks, 1);
-
-    // 3. Delegate turn bypasses agy completely and runs on brain.delegate with dedicated delegate system prompt
-    const started = await runner.startDelegate({
+    const started = await lifeRunner.startDelegate({
       title: '日常技术调研',
       prompt: '查一下某工具版本',
       trustOrigin: 'external',
@@ -1713,12 +1774,13 @@ test('Separate brain.delegate runs sys_delegate independently of agy weekly quot
     assert.equal(started.started, true);
     assert.equal(usageChecks, 1, 'native delegate should not query agy quota');
     await new Promise((r) => setTimeout(r, 40));
-    assert.deepEqual(capturedProfile, { engine: 'native', model: 'gpt-6.3-astra' });
-    assert.ok(capturedSystemPrompt.includes('后台异步委派子 Agent 模式'));
+    assert.deepEqual(capturedProfiles[1], { engine: 'native', model: 'gpt-6.3-astra' });
+    assert.ok(capturedSystemPrompt.includes('生活与记忆 · 后台委派子 Agent 模式'));
     assert.equal(capturedSystemPrompt.includes('后台持续自主与自演进模式'), false);
-    assert.ok(runner.getStatus().quotaPausedReason.includes('11.8%'), 'native delegate must not clear evolution quota pause status');
+    assert.ok(evoRunner.getStatus().quotaPausedReason.includes('11.8%'), 'life delegate must not disturb evolution quota pause status');
   } finally {
-    runner.stop();
+    lifeRunner.stop();
+    evoRunner.stop();
     brainManager.stop();
     evalStore.close();
     lifeStore.close();

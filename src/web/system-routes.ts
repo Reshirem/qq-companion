@@ -394,7 +394,6 @@ export async function handleSystemRoutes(
       activeTurn: ctx.evolutionRunner.getActiveTurn(),
       goals: ctx.evolutionStore.listGoals({ status: statusParam, limit }),
       runs: ctx.evolutionStore.listRuns({ verdict: 'all', limit }),
-      delegates: ctx.evolutionStore.listDelegateTasks(20),
       extensions: ctx.extensionRegistry.list(),
       identityAnchor: loadIdentityAnchor(ctx.rootDir),
     });
@@ -569,31 +568,6 @@ export async function handleSystemRoutes(
     if (!requireTrusted(req, res, ctx, 'evolution_cancel')) return true;
     const canceled = await ctx.evolutionRunner.cancel();
     ctx.sendJson(res, 200, { ok: true, canceled, status: ctx.evolutionRunner.getStatus() });
-    return true;
-  }
-
-  if (req.method === 'POST' && pathname === '/api/evolution/delegate') {
-    const trust = resolveRequestTrust(req, ctx.scheduler);
-    const body = await ctx.readJsonBody(req);
-    const isExternal = trust.trustTier === 'external';
-    const notifyTargetKey = isExternal
-      ? (trust.sourceScope || 'webui')
-      : (typeof body.notifyTargetKey === 'string' && body.notifyTargetKey.trim()
-          ? body.notifyTargetKey.trim()
-          : trust.sourceScope || 'webui');
-    const resDel = await ctx.evolutionRunner.startDelegate({
-      title: String(body.title ?? ''),
-      prompt: String(body.prompt ?? ''),
-      trustOrigin: trust.trustTier,
-      engine: !isExternal && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
-      model: !isExternal && typeof body.model === 'string' ? body.model.trim() : undefined,
-      cwd: !isExternal && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
-      notifyTargetKey,
-      conversationId: typeof body.conversationId === 'string' ? body.conversationId.trim() : undefined,
-      ignoreQuota: !isExternal && body.ignoreQuota === true,
-    });
-    ctx.onEvolutionChange?.();
-    ctx.sendJson(res, 200, resDel);
     return true;
   }
 

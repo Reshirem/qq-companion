@@ -12,31 +12,12 @@ const callApi = createCompanionApiClient(ROOT);
 const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   {
     name: 'sys_introspect',
-    description: '查看运行全景（双脑、配额、Git、扩展器官与演进账本）。',
+    description: '查看运行全景（多脑配置、配额、Git、扩展器官与自主成长账本）。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
-    name: 'sys_delegate',
-    description: '异步派发后台子 Agent 执行多步调查、深度编码或重活，完成后自动回流结果。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        title: { type: 'string', minLength: 1, maxLength: 120 },
-        prompt: { type: 'string', minLength: 1, maxLength: 24000, description: '清晰任务说明' },
-        engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
-        model: { type: 'string' },
-        cwd: { type: 'string' },
-        notifyTargetKey: { type: 'string', description: '回报会话：webui / private:QQ / group:群号' },
-        conversationId: { type: 'string' },
-        ignoreQuota: { type: 'boolean' },
-      },
-      required: ['title', 'prompt'],
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'evo_propose',
-    description: '向持续演进账本登记新目标、能力点子或缺陷（入队即触发后台评估）。',
+    description: '向自主成长账本登记自身短板、新能力点子或源码改进目标（入队即触发后台评估）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -53,7 +34,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'evo_list',
-    description: '列出当前演进目标、实验记录与后台委派任务。',
+    description: '列出当前自主成长目标与实验运行记录。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -288,14 +269,6 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       body: args,
       headers: actorHeaders,
       timeoutMs: 120_000,
-    });
-  }
-  if (name === 'sys_delegate') {
-    return await callApi('/api/evolution/delegate', {
-      method: 'POST',
-      body: args,
-      headers: actorHeaders,
-      timeoutMs: 30_000,
     });
   }
   throw new Error(`未知 system/evolution 工具：${name}`);

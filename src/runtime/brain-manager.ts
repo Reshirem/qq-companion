@@ -37,7 +37,7 @@ export interface BrainMcpSnapshot {
 export interface BrainManagerOptions {
   rootDir: string;
   getConfig: () => CompanionConfig;
-  getMcpSnapshot: (actor: 'foreground' | 'evolution') => BrainMcpSnapshot;
+  getMcpSnapshot: (actor: 'foreground' | 'delegate' | 'evolution') => BrainMcpSnapshot;
   initialPrompt: SystemPromptBundle;
   gitCommit: string;
   sessions?: Partial<BrainSessionMap>;

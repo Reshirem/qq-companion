@@ -52,7 +52,7 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
       true,
     );
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'external', toolName: 'mcp__system__sys_delegate' }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'external', toolName: 'mcp__life__self_delegate' }).allowed,
       true,
     );
     assert.equal(

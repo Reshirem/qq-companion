@@ -84,13 +84,13 @@ test('system MCP server boots and advertises full self-evolution toolset over Co
     assert.ok(rawOut.includes('sys_introspect'));
     assert.ok(rawOut.includes('sys_qq_history_readonly'));
     assert.ok(rawOut.includes('sys_rollback'));
-    assert.ok(rawOut.includes('sys_delegate'));
+    assert.equal(rawOut.includes('sys_delegate'), false);
   } finally {
     child.kill();
   }
 });
 
-test('system MCP server scopes foreground to 4 core tools and keeps all 5 foreground MCP schemas within lean wire budget', async () => {
+test('system MCP server scopes foreground to 3 core tools and keeps all 5 foreground MCP schemas within lean wire budget', async () => {
   const queryTools = (scriptRel: string, extraEnv: Record<string, string> = {}) =>
     new Promise<Array<{ name: string }>>((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(ROOT, scriptRel)], {
@@ -125,11 +125,11 @@ test('system MCP server scopes foreground to 4 core tools and keeps all 5 foregr
   const fgSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'foreground' });
   assert.deepEqual(
     fgSystem.map((t) => t.name).sort(),
-    ['evo_list', 'evo_propose', 'sys_delegate', 'sys_introspect'],
+    ['evo_list', 'evo_propose', 'sys_introspect'],
   );
 
   const evoSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'evolution' });
-  assert.equal(evoSystem.length, 13);
+  assert.equal(evoSystem.length, 12);
 
   // Verify total foreground 5-group MCP wire JSON stays lean (< 20 KB)
   const [qq, mem, web, life] = await Promise.all([

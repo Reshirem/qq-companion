@@ -99,13 +99,46 @@ const TOOLS: readonly McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'self_delegate',
+    description: '异步派发日常后台子 Agent 执行多步调查、资料深查或排查（独立于自主成长），完成后自动回流结果。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 120 },
+        prompt: { type: 'string', minLength: 1, maxLength: 24000, description: '清晰任务说明' },
+        engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
+        model: { type: 'string' },
+        cwd: { type: 'string' },
+        notifyTargetKey: { type: 'string', description: '回报会话：webui / private:QQ / group:群号' },
+        conversationId: { type: 'string' },
+      },
+      required: ['title', 'prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'self_delegate_list',
+    description: '列出近期日常后台委派任务及结果状态。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
-async function callApi(apiPath: string, opts: { method?: string; body?: unknown } = {}): Promise<Record<string, unknown>> {
+async function callApi(
+  apiPath: string,
+  opts: { method?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<Record<string, unknown>> {
   return await callCompanionApi<Record<string, unknown>>(apiPath, {
     method: opts.method,
     body: opts.body,
-    timeoutMs: 20_000,
+    headers: { 'x-mcp-actor': ACTOR },
+    timeoutMs: opts.timeoutMs ?? 20_000,
   });
 }
 
@@ -162,6 +195,17 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       method: 'POST',
       body: args,
     });
+  }
+  if (name === 'self_delegate') {
+    return await callApi('/api/life/delegates', {
+      method: 'POST',
+      body: args,
+      timeoutMs: 30_000,
+    });
+  }
+  if (name === 'self_delegate_list') {
+    const qs = args.limit != null ? `?limit=${encodeURIComponent(String(args.limit))}` : '';
+    return await callApi(`/api/life/delegates${qs}`);
   }
   throw new Error(`未知 life 工具：${name}`);
 }

@@ -15,6 +15,7 @@ import type { EvolutionRunner } from '../evolution/runner.ts';
 import type { EvolutionStore } from '../evolution/store.ts';
 import { loadIdentityAnchor } from '../evolution/identity-anchor.ts';
 import type { ExtensionRegistry } from '../extensions/registry.ts';
+import type { LifeRunner } from '../life/runner.ts';
 import type { LifeStore } from '../life/store.ts';
 import type { MemoryStore } from '../memory/store.ts';
 import type { QQCardService } from '../qq/card-service.ts';
@@ -49,6 +50,7 @@ export interface WebServerDeps {
   extensionRegistry: ExtensionRegistry;
   evolutionStore: EvolutionStore;
   evolutionRunner: EvolutionRunner;
+  lifeRunner?: LifeRunner;
   onHotReload: (target: 'all' | 'extensions' | 'prompt') => Promise<void>;
   qqChannel?: QQChannel;
   mediaService?: QQMediaService;
@@ -159,7 +161,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
     const snap = buildLifeStatusSnapshot({
       getConfig: deps.getConfig,
       lifeStore: deps.lifeStore,
-      evolutionRunner: deps.evolutionRunner,
+      lifeRunner: deps.lifeRunner,
       qqChannel: deps.qqChannel,
     });
     if (snap) broadcast('life_status', snap);
@@ -171,12 +173,17 @@ export function createWebServer(deps: WebServerDeps): http.Server {
   deps.scheduler?.on('status', (payload: unknown) => broadcast('scheduler_status', payload));
   deps.evolutionRunner.on('status', () => {
     broadcastEvolution();
-    broadcastLife();
   });
   for (const evName of ['evo_turn_start', 'evo_text_delta', 'evo_thought_delta', 'evo_tool_call', 'evo_tool_update', 'evo_turn_end']) {
     deps.evolutionRunner.on(evName, (payload: unknown) => broadcast(evName, payload));
   }
-  deps.evolutionRunner.on('delegate_done', (payload: unknown) => broadcast('delegate_done', payload));
+  deps.lifeRunner?.on('status', () => {
+    broadcastLife();
+  });
+  deps.lifeRunner?.on('delegate_done', (payload: unknown) => {
+    broadcast('delegate_done', payload);
+    broadcastLife();
+  });
 
   const keepalive = setInterval(() => {
     for (const res of sseClients) {
@@ -279,7 +286,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           life: buildLifeStatusSnapshot({
             getConfig: deps.getConfig,
             lifeStore: deps.lifeStore,
-            evolutionRunner: deps.evolutionRunner,
+            lifeRunner: deps.lifeRunner,
             qqChannel: deps.qqChannel,
           }),
           evolution: deps.evolutionRunner.getStatus(),
@@ -578,7 +585,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           setConfig: deps.setConfig,
           evalStore: deps.evalStore,
           lifeStore: deps.lifeStore,
-          evolutionRunner: deps.evolutionRunner,
+          lifeRunner: deps.lifeRunner,
           qqChannel: deps.qqChannel,
           scheduler: deps.scheduler,
           onLifeChange: broadcastLife,

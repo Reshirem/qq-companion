@@ -43,4 +43,4 @@
 | 2026-12-15 | 群聊门禁滚动摘要与冷热切换 | P2/P3 主路径经对话模型先产 100 字滚动摘要（20m TTL）再判动作，失败回落 System One；冷群 5m/20 条先到先问。 |
 | 2026-12-15 | 全类型卡片与社交申请处理 | 递归兼容全类型 Ark/XML 卡片与脱敏模板库；好友申请与群邀请仅元数据唤醒，经 list/handle 四工具实时校验处理。 |
 | 2026-12-16 | 自演进架构全面重铸 | 废除 `prompt-optimizer.ts` / `solo-runner.ts` / `src/dev/*` 与静态沙箱；引入 `Supervisor` + `git worktree` 发布回滚 + `grok`/`agy`/`native` 可插拔双脑 + 单回合 `TrustTier` + `extensions/` 通用器官 + 单一持续演进循环与全真留底（修 40 次截断并加版本戳）。 |
-| 2026-12-17 | Pi 底座 Native 主脑、MCP 瘦身与群聊委派 | `native` 主脑换装 `@earendil-works/pi-ai` + `pi-agent-core`（全协议流式 + 原生 MCP 看图 + 零 `SearchTool` 折叠 + `external` 动态隐藏宿主机工具）；5 组 MCP 瘦身且前台 `system` 收束为 4 工具；放通群聊 `sys_delegate`（标 `trustOrigin=external`、锁原会话回流、并发 1、摘要脱敏）与 `evo_propose` 立即唤醒后台。 |
+| 2026-12-17 | Pi 底座 Native 主脑、MCP 瘦身与生活委派/成长彻底分离 | `native` 主脑换装 `@earendil-works/pi-ai` + `pi-agent-core`（全协议流式 + 原生 MCP 看图 + 零 `SearchTool` 折叠 + `external` 动态隐藏宿主机工具）；5 组 MCP 瘦身；日常后台委派（`life` MCP `self_delegate`/`self_delegate_list`）、`solo` 预约与 `04:00` 爬楼整理彻底独立为 `LifeRunner` + `brain.delegate`（默认随前台，不占 `agy` 成长配额，归属「生活与记忆」面板），与纯自演进 `EvolutionRunner`（`system` 前台 3 工具 / 后台 12 工具）及 `evo_propose` 秒唤醒完全隔离。 |

@@ -2,13 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { formatLocalClockLabel } from '../life/store.ts';
-import type { BrainEngineId, TrustTier } from '../runtime/brain.ts';
+import type { TrustTier } from '../runtime/brain.ts';
 
 export type EvolutionGoalKind = 'bugfix' | 'capability' | 'refactor' | 'persona' | 'project' | 'explore';
 export type EvolutionGoalStatus = 'queued' | 'active' | 'observing' | 'completed' | 'abandoned';
 export type EvolutionRunMode = 'worktree' | 'hot_reload';
 export type EvolutionRunVerdict = 'in_progress' | 'observing' | 'kept' | 'reverted' | 'failed';
-export type DelegateTaskStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
 export interface EvolutionGoalRow {
   id: number;
@@ -44,23 +43,6 @@ export interface EvolutionRunRow {
   verdictEvidence: string;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface DelegateTaskRow {
-  id: number;
-  title: string;
-  prompt: string;
-  trustOrigin?: TrustTier;
-  engine: BrainEngineId;
-  model: string;
-  cwd: string;
-  notifyTargetKey: string;
-  conversationId: string;
-  status: DelegateTaskStatus;
-  summary: string;
-  errorText: string;
-  startedAt: number;
-  finishedAt: number;
 }
 
 const VALID_GOAL_KINDS = new Set<EvolutionGoalKind>(['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore']);
@@ -104,25 +86,6 @@ function mapRun(r: Record<string, unknown>): EvolutionRunRow {
     verdictEvidence: String(r.verdict_evidence ?? ''),
     createdAt: Number(r.created_at ?? 0),
     updatedAt: Number(r.updated_at ?? 0),
-  };
-}
-
-function mapDelegate(r: Record<string, unknown>): DelegateTaskRow {
-  return {
-    id: Number(r.id),
-    title: String(r.title ?? ''),
-    prompt: String(r.prompt ?? ''),
-    trustOrigin: r.trust_origin === 'external' ? 'external' : 'trusted',
-    engine: (r.engine === 'agy' || r.engine === 'native' ? r.engine : 'grok') as BrainEngineId,
-    model: String(r.model ?? ''),
-    cwd: String(r.cwd ?? ''),
-    notifyTargetKey: String(r.notify_target_key ?? ''),
-    conversationId: String(r.conversation_id ?? ''),
-    status: String(r.status ?? 'running') as DelegateTaskStatus,
-    summary: String(r.summary ?? ''),
-    errorText: String(r.error_text ?? ''),
-    startedAt: Number(r.started_at ?? 0),
-    finishedAt: Number(r.finished_at ?? 0),
   };
 }
 
@@ -177,44 +140,11 @@ export class EvolutionStore {
       );
       CREATE INDEX IF NOT EXISTS idx_evo_runs_verdict ON evolution_runs(verdict, updated_at DESC);
 
-      CREATE TABLE IF NOT EXISTS delegate_tasks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        prompt TEXT NOT NULL,
-        trust_origin TEXT NOT NULL DEFAULT 'trusted',
-        engine TEXT NOT NULL DEFAULT 'agy',
-        model TEXT NOT NULL DEFAULT '',
-        cwd TEXT NOT NULL DEFAULT '',
-        notify_target_key TEXT NOT NULL DEFAULT '',
-        conversation_id TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'running',
-        summary TEXT NOT NULL DEFAULT '',
-        error_text TEXT NOT NULL DEFAULT '',
-        started_at INTEGER NOT NULL,
-        finished_at INTEGER NOT NULL DEFAULT 0
-      );
-
       CREATE TABLE IF NOT EXISTS evolution_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
     `);
-    this.ensureColumn('delegate_tasks', 'trust_origin', "TEXT NOT NULL DEFAULT 'trusted'");
-    this.markInterruptedDelegates();
-  }
-
-  private ensureColumn(table: string, col: string, ddl: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
-    if (!cols.some((c) => c.name === col)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
-    }
-  }
-
-  private markInterruptedDelegates(): void {
-    const now = Date.now();
-    this.db
-      .prepare(`UPDATE delegate_tasks SET status = 'failed', error_text = '进程重启中断', finished_at = ? WHERE status = 'running'`)
-      .run(now);
   }
 
   getMeta(key: string, fallback = ''): string {
@@ -433,77 +363,12 @@ export class EvolutionStore {
     return updated;
   }
 
-  createDelegateTask(input: {
-    title: string;
-    prompt: string;
-    trustOrigin?: TrustTier;
-    engine: BrainEngineId;
-    model: string;
-    cwd: string;
-    notifyTargetKey?: string;
-    conversationId?: string;
-  }): DelegateTaskRow {
-    const now = Date.now();
-    const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
-    const info = this.db
-      .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
-      )
-      .run(
-        input.title.slice(0, 120),
-        input.prompt.slice(0, 24_000),
-        trustOrigin,
-        input.engine,
-        input.model.slice(0, 120),
-        input.cwd.slice(0, 400),
-        String(input.notifyTargetKey ?? '').trim().slice(0, 80),
-        String(input.conversationId ?? '').trim().slice(0, 120),
-        now,
-      );
-    return this.getDelegateTask(Number(info.lastInsertRowid))!;
-  }
-
-  getDelegateTask(id: number): DelegateTaskRow | null {
-    const raw = this.db.prepare('SELECT * FROM delegate_tasks WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    return raw ? mapDelegate(raw) : null;
-  }
-
-  finishDelegateTask(
-    id: number,
-    patch: { status: Exclude<DelegateTaskStatus, 'running'>; summary?: string; errorText?: string; conversationId?: string },
-  ): DelegateTaskRow | null {
-    const cur = this.getDelegateTask(id);
-    if (!cur) return null;
-    this.db
-      .prepare(
-        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ? WHERE id = ?`,
-      )
-      .run(
-        patch.status,
-        String(patch.summary ?? '').slice(0, 4000),
-        String(patch.errorText ?? '').slice(0, 2000),
-        patch.conversationId !== undefined ? patch.conversationId : cur.conversationId,
-        Date.now(),
-        id,
-      );
-    return this.getDelegateTask(id);
-  }
-
-  listDelegateTasks(limit = 20): DelegateTaskRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM delegate_tasks ORDER BY id DESC LIMIT ?')
-      .all(Math.min(50, Math.max(1, limit))) as Array<Record<string, unknown>>;
-    return rows.map(mapDelegate);
-  }
-
   getCounts(): {
     queuedGoals: number;
     activeGoals: number;
     observingRuns: number;
     keptRuns: number;
     revertedRuns: number;
-    runningDelegates: number;
   } {
     const g = this.db
       .prepare(
@@ -522,16 +387,12 @@ export class EvolutionStore {
          FROM evolution_runs`,
       )
       .get() as Record<string, number>;
-    const d = this.db
-      .prepare(`SELECT COUNT(*) AS c FROM delegate_tasks WHERE status = 'running'`)
-      .get() as { c?: number };
     return {
       queuedGoals: Number(g?.q ?? 0),
       activeGoals: Number(g?.a ?? 0),
       observingRuns: Number(r?.o ?? 0),
       keptRuns: Number(r?.k ?? 0),
       revertedRuns: Number(r?.rv ?? 0),
-      runningDelegates: Number(d?.c ?? 0),
     };
   }
 

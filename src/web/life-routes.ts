@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import {
   HHMM_RE,
+  normalizeBrainEngineId,
   normalizeOptionalEffort,
   saveConfig,
   type AutonomyConfig,
@@ -9,8 +10,8 @@ import {
   type LifeRoutineScheduleConfig,
   type MemoryConsolidateRoutineConfig,
 } from '../config.ts';
-import type { EvolutionRunner } from '../evolution/runner.ts';
 import { isRoutineDueToday, resolveConsolidateQQScopes } from '../life/memory-consolidate.ts';
+import type { LifeRunner } from '../life/runner.ts';
 import {
   formatLocalDateKey,
   listWorkspaceFiles,
@@ -20,6 +21,7 @@ import {
   type LifeStore,
 } from '../life/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
+import type { TrustTier } from '../runtime/brain.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
@@ -29,7 +31,7 @@ export interface LifeRouteContext {
   setConfig: (next: CompanionConfig) => void;
   evalStore?: EvalStore;
   lifeStore?: LifeStore;
-  evolutionRunner?: EvolutionRunner;
+  lifeRunner?: LifeRunner;
   qqChannel?: QQChannel;
   scheduler?: AttentionScheduler;
   onLifeChange?: () => void;
@@ -101,12 +103,13 @@ function listKnownGroups(qqChannel?: QQChannel): Array<{ id: string; key: string
 export function buildLifeStatusSnapshot(deps: {
   getConfig: () => CompanionConfig;
   lifeStore?: LifeStore;
-  evolutionRunner?: EvolutionRunner;
+  lifeRunner?: LifeRunner;
   qqChannel?: QQChannel;
 }): Record<string, unknown> | null {
   if (!deps.lifeStore) return null;
   const cfg = deps.getConfig();
   const memCfg = cfg.autonomy.routines.memory_consolidate;
+  const runnerStatus = deps.lifeRunner?.getStatus() ?? null;
   return {
     memoryRoutine: {
       id: 'memory_consolidate',
@@ -121,7 +124,8 @@ export function buildLifeStatusSnapshot(deps: {
       state: deps.lifeStore.getRoutineState('memory_consolidate'),
       trackedScopeCount: deps.lifeStore.listMemoryScopeCursors().length,
     },
-    running: Boolean(deps.evolutionRunner?.getStatus().running),
+    running: Boolean(runnerStatus?.runningRoutine),
+    runner: runnerStatus,
     state: deps.lifeStore.getState(),
     counts: deps.lifeStore.getCounts(),
     ownerQQ: cfg.qq.ownerQQ || '',
@@ -154,7 +158,7 @@ export async function handleLifeRoutes(
       buildLifeStatusSnapshot({
         getConfig: ctx.getConfig,
         lifeStore: ctx.lifeStore,
-        evolutionRunner: ctx.evolutionRunner,
+        lifeRunner: ctx.lifeRunner,
         qqChannel: ctx.qqChannel,
       }),
     );
@@ -237,7 +241,7 @@ export async function handleLifeRoutes(
       life: buildLifeStatusSnapshot({
         getConfig: ctx.getConfig,
         lifeStore: ctx.lifeStore,
-        evolutionRunner: ctx.evolutionRunner,
+        lifeRunner: ctx.lifeRunner,
         qqChannel: ctx.qqChannel,
       }),
     });
@@ -288,7 +292,7 @@ export async function handleLifeRoutes(
       });
       ctx.onLifeChange?.();
       if (item.dueAt <= Date.now()) {
-        if (item.kind === 'solo') void ctx.evolutionRunner?.tick();
+        if (item.kind === 'solo') void ctx.lifeRunner?.tick();
         else ctx.scheduler?.notifyProactiveReady();
       }
       ctx.sendJson(res, 200, { ok: true, item });
@@ -400,16 +404,74 @@ export async function handleLifeRoutes(
     return true;
   }
 
+  if (req.method === 'GET' && pathname === '/api/life/delegates') {
+    const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+    ctx.sendJson(res, 200, {
+      items: ctx.lifeStore.listDelegateTasks(limit),
+      runner: ctx.lifeRunner?.getStatus() ?? null,
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/life/delegates') {
+    if (!ctx.lifeRunner) {
+      ctx.sendJson(res, 503, { error: '生活后台委派引擎未初始化' });
+      return true;
+    }
+    const actorHeader = String(req.headers['x-mcp-actor'] ?? '').trim().toLowerCase();
+    const isForegroundMcp = actorHeader === 'foreground';
+    const trustTier: TrustTier = isForegroundMcp ? (ctx.scheduler?.getActiveTrustTier() ?? 'trusted') : 'trusted';
+    const sourceScope = isForegroundMcp ? (ctx.scheduler?.getActiveSourceScope() || 'webui') : 'webui';
+    const isExternal = trustTier === 'external';
+    const body = await ctx.readJsonBody(req);
+    const notifyTargetKey = isExternal
+      ? sourceScope
+      : (typeof body.notifyTargetKey === 'string' && body.notifyTargetKey.trim()
+          ? body.notifyTargetKey.trim()
+          : sourceScope);
+    const resDel = await ctx.lifeRunner.startDelegate({
+      title: String(body.title ?? ''),
+      prompt: String(body.prompt ?? ''),
+      trustOrigin: trustTier,
+      engine: !isExternal && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
+      model: !isExternal && typeof body.model === 'string' ? body.model.trim() : undefined,
+      cwd: !isExternal && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
+      notifyTargetKey,
+      conversationId: typeof body.conversationId === 'string' ? body.conversationId.trim() : undefined,
+      ignoreQuota: !isExternal && body.ignoreQuota === true,
+    });
+    ctx.onLifeChange?.();
+    ctx.sendJson(res, 200, resDel);
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/life/delegates/cancel') {
+    if (!ctx.lifeRunner) {
+      ctx.sendJson(res, 503, { error: '生活后台委派引擎未初始化' });
+      return true;
+    }
+    const body = await ctx.readJsonBody(req);
+    const id = Number(body.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      ctx.sendJson(res, 400, { error: '无效的委派任务 id' });
+      return true;
+    }
+    const canceled = await ctx.lifeRunner.cancelDelegate(id);
+    ctx.onLifeChange?.();
+    ctx.sendJson(res, 200, { ok: true, canceled });
+    return true;
+  }
+
   if (req.method === 'POST' && pathname === '/api/life/routines/run') {
-    if (!ctx.evolutionRunner) {
-      ctx.sendJson(res, 503, { error: '后台自主引擎未初始化' });
+    if (!ctx.lifeRunner) {
+      ctx.sendJson(res, 503, { error: '生活后台引擎未初始化' });
       return true;
     }
-    if (ctx.evolutionRunner.getStatus().running) {
-      ctx.sendJson(res, 409, { error: '后台引擎正在运行中，请稍后再试' });
+    if (ctx.lifeRunner.getStatus().runningRoutine) {
+      ctx.sendJson(res, 409, { error: '生活后台任务正在运行中，请稍后再试' });
       return true;
     }
-    void ctx.evolutionRunner.runMemoryConsolidateNow('manual');
+    void ctx.lifeRunner.runMemoryConsolidateNow('manual');
     ctx.sendJson(res, 202, { ok: true, started: true });
     return true;
   }

@@ -264,7 +264,6 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
   const evoSt = state?.status || statusData?.evolution || {};
   const goals = state?.goals || [];
   const runs = state?.runs || [];
-  const delegates = state?.delegates || [];
   const extensions = state?.extensions || statusData?.extensions || [];
   const agyUsage = agyCatalog?.usage || evoSt.lastQuota;
   const agyModels = agyCatalog?.models?.items || [];
@@ -285,9 +284,6 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
                 </span>
                 <span class="pill mono">连续步数：${evoSt.continuousSteps ?? 0}</span>
                 <span class="pill mono">下次唤醒：${fmtTime(evoSt.nextWakeAt)}</span>
-                <span class="pill mono">
-                  日常委派：${cfgBrain.delegate?.model ? `${cfgBrain.delegate.engine}/${cfgBrain.delegate.model}` : '跟随演进'}
-                </span>
               </div>
             </div>
             <div class="topbar-group">
@@ -537,23 +533,6 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
               </details>`
             : null}
         </div>
-
-        ${delegates.length > 0
-          ? html`
-            <div class="card" style="grid-column: 1 / -1">
-              <h3>近期异步委派任务（sys_delegate）</h3>
-              <div style="display:grid;gap:6px">
-                ${delegates.slice(0, 10).map((d) => html`
-                  <div class="msg-meta" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
-                    <span class="pill mono">#${d.id}</span>
-                    <span class="pill ${d.status === 'completed' ? 'ok' : d.status === 'running' ? 'warn' : 'danger'}">${d.status}</span>
-                    <span class="pill mono">${d.engine}/${d.model}</span>
-                    <strong>${d.title}</strong>
-                    <span>${(d.summary || d.errorText || '').slice(0, 160)}</span>
-                  </div>`)}
-              </div>
-            </div>`
-          : null}
       </div>
     </div>
   `;

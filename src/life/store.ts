@@ -2,10 +2,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { CompanionConfig, LifeRoutineId } from '../config.ts';
+import type { BrainEngineId, TrustTier } from '../runtime/brain.ts';
 
 export type IntentKind = 'reminder' | 'followup' | 'activity' | 'solo';
 export type IntentStatus = 'pending' | 'triggered' | 'done' | 'canceled' | 'expired';
 export type LifeActor = 'foreground' | 'solo' | 'webui' | 'system';
+export type DelegateTaskStatus = 'running' | 'completed' | 'failed' | 'canceled';
+
+export interface DelegateTaskRow {
+  id: number;
+  title: string;
+  prompt: string;
+  trustOrigin?: TrustTier;
+  engine: BrainEngineId;
+  model: string;
+  cwd: string;
+  notifyTargetKey: string;
+  conversationId: string;
+  status: DelegateTaskStatus;
+  summary: string;
+  errorText: string;
+  startedAt: number;
+  finishedAt: number;
+}
 
 export type RoutineRunStatus = '' | 'ok' | 'skipped' | 'error' | 'canceled';
 
@@ -207,6 +226,25 @@ function mapProactiveLog(row: Record<string, unknown>): ProactiveLogRecord {
   };
 }
 
+function mapDelegate(row: Record<string, unknown>): DelegateTaskRow {
+  return {
+    id: Number(row.id),
+    title: String(row.title ?? ''),
+    prompt: String(row.prompt ?? ''),
+    trustOrigin: row.trust_origin === 'external' ? 'external' : 'trusted',
+    engine: (row.engine === 'agy' || row.engine === 'native' ? row.engine : 'grok') as BrainEngineId,
+    model: String(row.model ?? ''),
+    cwd: String(row.cwd ?? ''),
+    notifyTargetKey: String(row.notify_target_key ?? ''),
+    conversationId: String(row.conversation_id ?? ''),
+    status: String(row.status ?? 'running') as DelegateTaskStatus,
+    summary: String(row.summary ?? ''),
+    errorText: String(row.error_text ?? ''),
+    startedAt: Number(row.started_at ?? 0),
+    finishedAt: Number(row.finished_at ?? 0),
+  };
+}
+
 export class LifeStore {
   private readonly db: DatabaseSync;
   private readonly nowFn: () => number;
@@ -304,12 +342,40 @@ export class LifeStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS delegate_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        trust_origin TEXT NOT NULL DEFAULT 'trusted',
+        engine TEXT NOT NULL DEFAULT 'native',
+        model TEXT NOT NULL DEFAULT '',
+        cwd TEXT NOT NULL DEFAULT '',
+        notify_target_key TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'running',
+        summary TEXT NOT NULL DEFAULT '',
+        error_text TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER NOT NULL DEFAULT 0
+      );
+
       CREATE INDEX IF NOT EXISTS idx_prompt_proposals_created ON prompt_proposals(id DESC);
     `);
     const intentCols = this.db.prepare('PRAGMA table_info(self_intents)').all() as Array<{ name?: string }>;
     if (!intentCols.some((c) => c.name === 'allow_agy')) {
       this.db.exec('ALTER TABLE self_intents ADD COLUMN allow_agy INTEGER NOT NULL DEFAULT 1');
     }
+    const delCols = this.db.prepare('PRAGMA table_info(delegate_tasks)').all() as Array<{ name?: string }>;
+    if (!delCols.some((c) => c.name === 'trust_origin')) {
+      this.db.exec("ALTER TABLE delegate_tasks ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'trusted'");
+    }
+    this.markInterruptedDelegates();
+  }
+
+  private markInterruptedDelegates(): void {
+    this.db
+      .prepare(`UPDATE delegate_tasks SET status = 'failed', error_text = '进程重启中断', finished_at = ? WHERE status = 'running'`)
+      .run(this.nowFn());
   }
 
   close(): void {
@@ -669,7 +735,7 @@ export class LifeStore {
     return null;
   }
 
-  getCounts(nowMs = this.nowFn()): { pendingIntents: number; readyThoughts: number; handedOffThoughts: number } {
+  getCounts(nowMs = this.nowFn()): { pendingIntents: number; readyThoughts: number; handedOffThoughts: number; runningDelegates: number } {
     this.expireStaleThoughts(nowMs);
     const pendingIntents = Number(
       (this.db.prepare("SELECT COUNT(*) AS c FROM self_intents WHERE status = 'pending'").get() as Record<string, unknown>).c ?? 0,
@@ -680,7 +746,74 @@ export class LifeStore {
     const handedOffThoughts = Number(
       (this.db.prepare("SELECT COUNT(*) AS c FROM self_thoughts WHERE status = 'handed_off'").get() as Record<string, unknown>).c ?? 0,
     );
-    return { pendingIntents, readyThoughts, handedOffThoughts };
+    const runningDelegates = Number(
+      (this.db.prepare("SELECT COUNT(*) AS c FROM delegate_tasks WHERE status = 'running'").get() as Record<string, unknown>).c ?? 0,
+    );
+    return { pendingIntents, readyThoughts, handedOffThoughts, runningDelegates };
+  }
+
+  createDelegateTask(input: {
+    title: string;
+    prompt: string;
+    trustOrigin?: TrustTier;
+    engine: BrainEngineId;
+    model: string;
+    cwd: string;
+    notifyTargetKey?: string;
+    conversationId?: string;
+  }): DelegateTaskRow {
+    const now = this.nowFn();
+    const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
+    const info = this.db
+      .prepare(
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+      )
+      .run(
+        input.title.slice(0, 120),
+        input.prompt.slice(0, 24_000),
+        trustOrigin,
+        input.engine,
+        input.model.slice(0, 120),
+        input.cwd.slice(0, 400),
+        String(input.notifyTargetKey ?? '').trim().slice(0, 80),
+        String(input.conversationId ?? '').trim().slice(0, 120),
+        now,
+      );
+    return this.getDelegateTask(Number(info.lastInsertRowid))!;
+  }
+
+  getDelegateTask(id: number): DelegateTaskRow | null {
+    const raw = this.db.prepare('SELECT * FROM delegate_tasks WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return raw ? mapDelegate(raw) : null;
+  }
+
+  finishDelegateTask(
+    id: number,
+    patch: { status: Exclude<DelegateTaskStatus, 'running'>; summary?: string; errorText?: string; conversationId?: string },
+  ): DelegateTaskRow | null {
+    const cur = this.getDelegateTask(id);
+    if (!cur) return null;
+    this.db
+      .prepare(
+        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ? WHERE id = ?`,
+      )
+      .run(
+        patch.status,
+        String(patch.summary ?? '').slice(0, 4000),
+        String(patch.errorText ?? '').slice(0, 2000),
+        patch.conversationId !== undefined ? patch.conversationId : cur.conversationId,
+        this.nowFn(),
+        id,
+      );
+    return this.getDelegateTask(id);
+  }
+
+  listDelegateTasks(limit = 20): DelegateTaskRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM delegate_tasks ORDER BY id DESC LIMIT ?')
+      .all(Math.min(50, Math.max(1, limit))) as Array<Record<string, unknown>>;
+    return rows.map(mapDelegate);
   }
 
   getRoutineState(id: LifeRoutineId): LifeRoutineStateRow {

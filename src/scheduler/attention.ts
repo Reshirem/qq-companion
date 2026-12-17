@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
 import type { CompanionConfig } from '../config.ts';
-import type { DelegateTaskRow } from '../evolution/store.ts';
 import {
   formatLocalClockLabel,
+  type DelegateTaskRow,
   type LifeStore,
   type SelfIntentRow,
   type SelfThoughtRow,
@@ -228,7 +228,7 @@ export function formatDelegateDonePrompt(task: DelegateTaskRow, opts?: WakePromp
   const isWebui = !task.notifyTargetKey || task.notifyTargetKey === 'webui';
   const bodyText = (task.summary || task.errorText || '无摘要输出').slice(0, 1400);
   const guide = isWebui
-    ? '后台异步委派的任务做完了。在这里自然地把结果告诉号主；没做成也照实说，需要追改可带 conversationId 再调 sys_delegate。'
+    ? '后台异步委派的任务做完了。在这里自然地把结果告诉号主；没做成也照实说，需要追改可带 conversationId 再调 self_delegate。'
     : `后台异步委派的任务做完了。先用 qq_get_conversation_history 看一眼 ${task.notifyTargetKey} 现在的气氛，再用 qq_send_message 把结果告诉对方。`;
   return [
     ...(header ? [header] : []),
