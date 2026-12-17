@@ -62,7 +62,6 @@ export const ALWAYS_TRUSTED_MCP_TOOLS = new Set([
   'sys_reload',
   'sys_deploy',
   'sys_rollback',
-  'sys_delegate',
   'evo_begin_run',
   'evo_checkpoint',
   'evo_review',
@@ -392,7 +391,7 @@ const WRITE_TOOLS = new Set([
   'create_file', 'delete_file', 'apply_patch', 'multi_replace_file_content',
 ]);
 const TRUSTED_ONLY_TOOLS = new Set([
-  'sys_verify', 'sys_reload', 'sys_deploy', 'sys_rollback', 'sys_delegate',
+  'sys_verify', 'sys_reload', 'sys_deploy', 'sys_rollback',
   'evo_begin_run', 'evo_checkpoint', 'evo_review',
 ]);
 const MCP_PLUGIN_NAMESPACES = ['qq-companion', 'qq-companion-runtime'];

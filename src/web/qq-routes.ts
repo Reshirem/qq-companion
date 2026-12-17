@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  normalizeProviderWireApi,
   saveConfig,
   type CompanionConfig,
   type LlmProviderConfig,
@@ -128,6 +129,7 @@ export function serializeSafeProviders(cfg: CompanionConfig): Array<Record<strin
       id: p.id,
       name: p.name,
       preset: p.preset,
+      wireApi: normalizeProviderWireApi(p.wireApi, 'openai-completions'),
       baseUrl: p.baseUrl,
       systemOneUrl: p.systemOneUrl,
       apiKeyEnv: p.apiKeyEnv,
@@ -410,6 +412,9 @@ export async function handleQQRoutes(
       id,
       name,
       preset: presetRaw,
+      wireApi: presetRaw === 'custom'
+        ? normalizeProviderWireApi(body.wireApi, existing?.wireApi ?? 'openai-completions')
+        : 'openai-completions',
       baseUrl,
       systemOneUrl,
       apiKey: finalKey,

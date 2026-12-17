@@ -90,6 +90,58 @@ test('system MCP server boots and advertises full self-evolution toolset over Co
   }
 });
 
+test('system MCP server scopes foreground to 4 core tools and keeps all 5 foreground MCP schemas within lean wire budget', async () => {
+  const queryTools = (scriptRel: string, extraEnv: Record<string, string> = {}) =>
+    new Promise<Array<{ name: string }>>((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(ROOT, scriptRel)], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, QQ_COMPANION_ROOT: ROOT, ...extraEnv },
+      });
+      let out = '';
+      child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`MCP timeout: ${scriptRel}`));
+      }, 5000);
+      const finish = () => {
+        const lines = out.trim().split(/\r?\n/).filter(Boolean);
+        for (const l of lines) {
+          try {
+            const msg = JSON.parse(l) as { id?: number; result?: { tools?: Array<{ name: string }> } };
+            if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+              clearTimeout(timer);
+              child.kill();
+              resolve(msg.result.tools);
+              return;
+            }
+          } catch {}
+        }
+      };
+      child.stdout.on('data', finish);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    });
+
+  const fgSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'foreground' });
+  assert.deepEqual(
+    fgSystem.map((t) => t.name).sort(),
+    ['evo_list', 'evo_propose', 'sys_delegate', 'sys_introspect'],
+  );
+
+  const evoSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'evolution' });
+  assert.equal(evoSystem.length, 13);
+
+  // Verify total foreground 5-group MCP wire JSON stays lean (< 20 KB)
+  const [qq, mem, web, life] = await Promise.all([
+    queryTools('src/qq/mcp-server.ts'),
+    queryTools('src/memory/mcp-server.ts'),
+    queryTools('src/web-search/mcp-server.ts'),
+    queryTools('src/life/mcp-server.ts', { LIFE_MCP_ACTOR: 'foreground' }),
+  ]);
+  const totalBytes = Buffer.byteLength(JSON.stringify([...qq, ...mem, ...web, ...life, ...fgSystem]), 'utf8');
+  assert.ok(totalBytes < 20_000, `Expected foreground MCP schema < 20KB, got ${totalBytes}B`);
+});
+
 test('ExtensionRegistry hot-discovers SKILL.md + MCP extensions, separates trust tiers, and toggles cleanly', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-ext-reg-'));
   try {

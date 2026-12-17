@@ -331,9 +331,9 @@ export function EvolutionPanel({ statusData, liveEvoTurn, onRefresh, onError }) 
             </label>
             <label>演进引擎
               <select value=${evoEngine} onChange=${(e) => setEvoEngine(e.target.value)}>
-                <option value="agy">Antigravity CLI (agy · Claude Opus 5.5 / Gemini 4)</option>
-                <option value="grok">Grok ACP</option>
-                <option value="native">Native API (内置多步工具循环)</option>
+                <option value="agy">Antigravity CLI（agy · Claude Opus 5.5 / Gemini 4）</option>
+                <option value="native">Native（Pi 引擎 · 全协议零折叠）</option>
+                <option value="grok">Grok ACP（兼容旧版，可逐步弃用）</option>
               </select>
             </label>
             ${evoEngine !== 'agy'

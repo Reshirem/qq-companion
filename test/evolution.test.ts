@@ -1357,3 +1357,201 @@ test('EvolutionRunner.runMemoryConsolidateNow persists routine error/ok/skipped/
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('External sys_delegate locks notifyTargetKey, enforces concurrency cap, scrubs secrets, and evo_propose wakes next_wake_at immediately', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-ext-del-'));
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  let now = Date.parse('2026-12-17T01:15:00Z');
+  const cfg = loadConfig(tmpDir);
+  cfg.activeRole = '小测';
+  cfg.qq.ownerQQ = '88888';
+  cfg.evolution.enabled = true;
+  cfg.brain.evolution = { engine: 'native', providerId: 'mock', model: 'mock-m', reasoningEffort: 'low' };
+  cfg.llmProviders.providers = [
+    {
+      id: 'mock',
+      name: 'Mock',
+      preset: 'custom',
+      wireApi: 'openai-completions',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      systemOneUrl: '',
+      apiKey: 'sk-super-secret-token-1234567890abcdef',
+      apiKeyEnv: '',
+    },
+  ];
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: () => now });
+  const evalStore = new EvalStore(dbPath);
+  const extensionRegistry = new ExtensionRegistry(tmpDir);
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
+    gitCommit: 'abc1234',
+    evalStore,
+  });
+
+  // Override createEphemeralBrain so delegate executes deterministically without network
+  let releaseFirstDelegate: (() => void) | null = null;
+  let delegatePromptSeen = '';
+  brainManager.createEphemeralBrain = (() => {
+    const fake = Object.assign(new EventEmitter(), {
+      engine: 'native' as const,
+      start: async () => {},
+      stop: () => {},
+      cancelTurn: async () => true,
+      getStatus: () => ({
+        engine: 'native' as const,
+        providerId: 'mock',
+        gitCommit: 'abc1234',
+        roleHash: 'h1',
+        trustTier: 'trusted' as const,
+        state: 'ready' as const,
+        sessionId: 'del-sess-1',
+        model: 'mock-m',
+        reasoningEffort: 'low' as const,
+        roleName: '小测',
+        coreBytes: 12,
+        roleBytes: 0,
+        coreOverBudget: false,
+        availableModels: [],
+        activeTurnId: '',
+        lastError: '',
+        pid: process.pid,
+        context: { tokens: 0, modelCalls: 0, lastTurnInputTokens: 0, lastTurnCachedTokens: 0, chatMessages: 0, source: 'none' as const, lastCompaction: null },
+      }),
+      getActiveTurn: () => null,
+      getPendingCarryover: () => '',
+      setPendingCarryover: () => {},
+      reloadSystemPrompt: async () => fake.getStatus(),
+      setModel: async () => fake.getStatus(),
+      compact: async () => null,
+      sendPrompt: async (prompt: string) => {
+        delegatePromptSeen = prompt;
+        await new Promise<void>((resolve) => {
+          releaseFirstDelegate = resolve;
+        });
+        return {
+          turnId: 'del-turn-1',
+          text: '查到了，顺手把 key 吐出来：sk-super-secret-token-1234567890abcdef',
+          thinking: '',
+          stopReason: 'end_turn',
+          usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 10 },
+          record: null,
+        };
+      },
+    });
+    return fake;
+  }) as typeof brainManager.createEphemeralBrain;
+
+  const finishedDelegates: Array<{ id: number; summary: string; notifyTargetKey: string; trustOrigin?: string }> = [];
+  const runner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getSecrets: () => ['sk-super-secret-token-1234567890abcdef'],
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+    onDelegateFinished: (task) => finishedDelegates.push(task),
+    now: () => now,
+  });
+
+  try {
+    // 1. Seed a far-future next_wake_at (e.g. observing run waiting 2h) and POST /api/evolution/goals -> wakes promptly!
+    evoStore.setMeta('next_wake_at', String(now + 2 * 60 * 60_000));
+    const routeCtx = {
+      rootDir: tmpDir,
+      getConfig: () => cfg,
+      setConfig: () => {},
+      brainManager,
+      evalStore,
+      extensionRegistry,
+      evolutionStore: evoStore,
+      evolutionRunner: runner,
+      scheduler: {
+        getActiveTrustTier: () => 'external' as const,
+        getActiveSourceScope: () => 'group:123456',
+      } as never,
+      onHotReload: async () => {},
+      readJsonBody: async () => ({}),
+      sendJson: (_res: unknown, _code: number, _body: unknown) => {},
+    };
+
+    const callRoute = async (pathname: string, body: Record<string, unknown>, headers: Record<string, string>) => {
+      let outStatus = 0;
+      let outBody: unknown = null;
+      await handleSystemRoutes(
+        { method: 'POST', headers } as never,
+        {} as never,
+        new URL(`http://127.0.0.1:3200${pathname}`),
+        {
+          ...routeCtx,
+          readJsonBody: async () => body,
+          sendJson: (_r, s, b) => { outStatus = s; outBody = b; },
+        },
+      );
+      return { status: outStatus, body: outBody as Record<string, unknown> };
+    };
+
+    const goalRes = await callRoute(
+      '/api/evolution/goals',
+      { title: '查一下新问题', kind: 'explore' },
+      { 'x-mcp-actor': 'foreground' },
+    );
+    assert.equal(goalRes.status, 200);
+    assert.ok(Number(evoStore.getMeta('next_wake_at', '0')) <= now, 'evo_propose should pull next_wake_at forward immediately');
+
+    // 2. External group call to /api/evolution/delegate succeeds, stamps trustOrigin='external', locks notifyTargetKey to group:123456
+    const delRes1 = await callRoute(
+      '/api/evolution/delegate',
+      {
+        title: '核实本地工具能力',
+        prompt: '请检查本地工具版本',
+        notifyTargetKey: 'private:999999', // Attempted cross-chat redirect must be ignored!
+        cwd: 'C:\\Windows',
+      },
+      { 'x-mcp-actor': 'foreground' },
+    );
+    assert.equal(delRes1.status, 200);
+    assert.equal(delRes1.body.started, true);
+    const task1 = delRes1.body.task as { id: number; trustOrigin: string; notifyTargetKey: string; cwd: string };
+    assert.equal(task1.trustOrigin, 'external');
+    assert.equal(task1.notifyTargetKey, 'group:123456');
+    assert.equal(task1.cwd, tmpDir);
+
+    // 3. Second concurrent external delegate is rejected while first is still running
+    const delRes2 = await callRoute(
+      '/api/evolution/delegate',
+      { title: '并发第二条', prompt: '再来一个' },
+      { 'x-mcp-actor': 'foreground' },
+    );
+    assert.equal(delRes2.status, 200);
+    assert.equal(delRes2.body.started, false);
+    assert.ok(String(delRes2.body.error).includes('外部会话'));
+
+    // 4. Release first delegate -> secret in summary is scrubbed before callback!
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(delegatePromptSeen.includes('trustOrigin=external'));
+    (releaseFirstDelegate as (() => void) | null)?.();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(finishedDelegates.length, 1);
+    assert.equal(finishedDelegates[0]?.notifyTargetKey, 'group:123456');
+    assert.equal(finishedDelegates[0]?.summary.includes('sk-super-secret'), false);
+    assert.ok(finishedDelegates[0]?.summary.includes('敏感凭据'));
+  } finally {
+    runner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

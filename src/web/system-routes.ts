@@ -415,11 +415,12 @@ export async function handleSystemRoutes(
       hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
     });
-    ctx.evolutionRunner.notifyNewActivity();
     let startedNow = false;
     if (body.runNow === true && trust.trustTier === 'trusted' && !ctx.evolutionRunner.getStatus().running) {
       startedNow = true;
       void ctx.evolutionRunner.runNow(`直派任务：${goal.title}`, true);
+    } else {
+      ctx.evolutionRunner.wakeForNewGoal({ trustOrigin: trust.trustTier, title: goal.title });
     }
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, { ok: true, goal, startedNow });
@@ -548,17 +549,24 @@ export async function handleSystemRoutes(
   }
 
   if (req.method === 'POST' && pathname === '/api/evolution/delegate') {
-    if (!requireTrusted(req, res, ctx, 'sys_delegate')) return true;
+    const trust = resolveRequestTrust(req, ctx.scheduler);
     const body = await ctx.readJsonBody(req);
+    const isExternal = trust.trustTier === 'external';
+    const notifyTargetKey = isExternal
+      ? (trust.sourceScope || 'webui')
+      : (typeof body.notifyTargetKey === 'string' && body.notifyTargetKey.trim()
+          ? body.notifyTargetKey.trim()
+          : trust.sourceScope || 'webui');
     const resDel = await ctx.evolutionRunner.startDelegate({
       title: String(body.title ?? ''),
       prompt: String(body.prompt ?? ''),
-      engine: body.engine ? normalizeBrainEngineId(body.engine) : undefined,
-      model: typeof body.model === 'string' ? body.model.trim() : undefined,
-      cwd: typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
-      notifyTargetKey: typeof body.notifyTargetKey === 'string' ? body.notifyTargetKey.trim() : undefined,
+      trustOrigin: trust.trustTier,
+      engine: !isExternal && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
+      model: !isExternal && typeof body.model === 'string' ? body.model.trim() : undefined,
+      cwd: !isExternal && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
+      notifyTargetKey,
       conversationId: typeof body.conversationId === 'string' ? body.conversationId.trim() : undefined,
-      ignoreQuota: body.ignoreQuota === true,
+      ignoreQuota: !isExternal && body.ignoreQuota === true,
     });
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, resDel);

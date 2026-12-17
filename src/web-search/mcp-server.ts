@@ -11,15 +11,14 @@ const callCompanionApi = createCompanionApiClient(ROOT);
 const TOOLS: readonly McpToolDef[] = [
   {
     name: 'web_search',
-    description:
-      '联网搜索最新资料、新闻、攻略、梗或百科信息（后台已按配置自动优先 Tavily → DeepSeek → Bing 路由并控制返回精简度，直接调用即可）。',
+    description: '联网搜索最新资料、新闻、攻略或百科信息。',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', minLength: 1, maxLength: 300, description: '搜索关键词或自然语言问题' },
-        maxResults: { type: 'integer', minimum: 1, maximum: 10, description: '可选，默认 5 条' },
-        topic: { type: 'string', enum: ['general', 'news'], description: '默认 general；查近期新闻时可传 news' },
-        timeRange: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: '可选时效过滤（Tavily 支持）' },
+        query: { type: 'string', minLength: 1, maxLength: 300, description: '搜索词或问题' },
+        maxResults: { type: 'integer', minimum: 1, maximum: 10 },
+        topic: { type: 'string', enum: ['general', 'news'] },
+        timeRange: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
       },
       required: ['query'],
       additionalProperties: false,
@@ -27,13 +26,12 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'web_fetch',
-    description:
-      '读取指定公网网页链接（http/https）的精简正文，适合打开群友分享的链接或搜索结果里的具体页面；遇到动态渲染或反爬页会自动走 Tavily 提取。',
+    description: '读取指定公网 http/https 网页的精简正文。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', minLength: 8, description: '目标公网网页 URL（http:// 或 https://）' },
-        maxChars: { type: 'integer', minimum: 500, maximum: 12000, description: '可选最大返回字数，默认 5000' },
+        url: { type: 'string', minLength: 8, description: '网页 URL' },
+        maxChars: { type: 'integer', minimum: 500, maximum: 12000 },
       },
       required: ['url'],
       additionalProperties: false,

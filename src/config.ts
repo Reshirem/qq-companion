@@ -12,6 +12,11 @@ import type { BrainEngineId, BrainProfileConfig } from './runtime/brain.ts';
  */
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type LlmProviderPreset = 'opencode-go' | 'opencode-console' | 'custom';
+export type ProviderWireApi =
+  | 'openai-completions'
+  | 'openai-responses'
+  | 'anthropic-messages'
+  | 'google-generative-ai';
 
 export interface BrainConfig {
   grokCli: string;
@@ -106,6 +111,7 @@ export interface LlmProviderConfig {
   id: string;
   name: string;
   preset: LlmProviderPreset;
+  wireApi?: ProviderWireApi;
   baseUrl: string;
   systemOneUrl: string;
   apiKey: string;
@@ -226,7 +232,18 @@ export const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const EXT_ROLE_RE = /\.ext\.md$/i;
 const VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
+const VALID_WIRE_APIS = new Set<ProviderWireApi>([
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+]);
 const VALID_ENGINES = new Set<BrainEngineId>(['grok', 'agy', 'native']);
+
+export function normalizeProviderWireApi(val: unknown, fallback: ProviderWireApi = 'openai-completions'): ProviderWireApi {
+  const s = String(val ?? '').trim().toLowerCase() as ProviderWireApi;
+  return VALID_WIRE_APIS.has(s) ? s : fallback;
+}
 
 export function normalizeBrainEngineId(val: unknown, fallback: BrainEngineId = 'grok'): BrainEngineId {
   const s = String(val ?? '').trim().toLowerCase() as BrainEngineId;
@@ -487,6 +504,7 @@ function normalizeProviders(raw: unknown): LlmProviderConfig[] {
       id,
       name: str(o.name, id),
       preset,
+      wireApi: normalizeProviderWireApi(o.wireApi, 'openai-completions'),
       baseUrl: preset === 'custom' ? str(o.baseUrl) : '',
       systemOneUrl: preset === 'custom' ? str(o.systemOneUrl) : '',
       apiKey: str(o.apiKey),

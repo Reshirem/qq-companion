@@ -12,36 +12,33 @@ const callCompanionApi = createCompanionApiClient(ROOT);
 const TOOLS: readonly McpToolDef[] = [
   {
     name: 'self_state_get',
-    description:
-      '查看自己当前的自然语言状态、待办预约（self_intents）、待交接念头（self_thoughts）以及允许主动开新话题的群白名单元数据。',
+    description: '查看当下自记生活状态、待办预约、念头卡片与主动发话群白名单。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'self_state_update',
-    description:
-      '用一两句自然的口语更新自己当下的状态或正在琢磨的小事（会轻量附在后续唤醒的时间头里，用于保持连续生活感）。',
+    description: '更新当下自然语言生活状态或近期关注点。',
     inputSchema: {
       type: 'object',
       properties: {
-        statusText: { type: 'string', maxLength: 120, description: '当下状态，例如“刚翻了会儿新游戏评价，挺有意思”' },
-        focus: { type: 'string', maxLength: 80, description: '可选，近期在追的话题或活动焦点' },
+        statusText: { type: 'string', maxLength: 120, description: '当下状态短句' },
+        focus: { type: 'string', maxLength: 80, description: '近期关注焦点' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'self_schedule_create',
-    description:
-      '给自己定一个未来的内部提醒/预约，或立刻把后台任务派给自主活动（inMinutes=0）。答应别人的事用 reminder（兑现承诺，不受主动开话题群白名单限制）；事后关心用 followup；跨天活动节点用 activity；独自查资料/写笔记/动手写代码与开发协作（含查 agy 额度与进度）用 solo。',
+    description: '创建内部预约提醒（reminder 承诺提醒 / followup 事后关心 / activity 活动 / solo 后台定时；dueAt 与 inMinutes 二选一）。',
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['reminder', 'followup', 'activity', 'solo'], description: '默认 reminder' },
-        title: { type: 'string', minLength: 1, maxLength: 100, description: '简短标题，例如“喊哥哥打本”或“写个倒计时小工具”' },
-        reason: { type: 'string', maxLength: 1200, description: '醒来或后台执行时的具体原因、需求摘要或上下文线索' },
-        targetKey: { type: 'string', description: '可选目标会话（private:QQ号、group:群号 或 webui；kind=solo 若是替对方交办任务以便回报请填原会话，纯独处自查留空）' },
-        dueAt: { type: 'string', description: '触发时间 ISO 8601（带时区如 2026-12-13T19:45:00+08:00），与 inMinutes 二选一' },
-        inMinutes: { type: 'number', minimum: 0, maximum: 525600, description: '多少分钟后触发（传 0 立即触发），与 dueAt 二选一' },
+        kind: { type: 'string', enum: ['reminder', 'followup', 'activity', 'solo'] },
+        title: { type: 'string', minLength: 1, maxLength: 100, description: '简短标题' },
+        reason: { type: 'string', maxLength: 1200, description: '原因或上下文' },
+        targetKey: { type: 'string', description: '目标会话：private:QQ号 / group:群号 / webui' },
+        dueAt: { type: 'string', description: 'ISO 8601 触发时间（带时区）' },
+        inMinutes: { type: 'number', minimum: 0, maximum: 525600, description: '多少分钟后触发（0 立即）' },
       },
       required: ['title'],
       additionalProperties: false,
@@ -49,7 +46,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_schedule_list',
-    description: '列出自己的预约提醒列表（默认只看 pending 待触发项）。',
+    description: '列出预约提醒（默认 pending）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -62,12 +59,12 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_schedule_cancel',
-    description: '将指定 ID 的预约标记为已完成（done）或取消（canceled）。',
+    description: '将预约标记为已完成（done）或取消（canceled）。',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'integer', minimum: 1 },
-        status: { type: 'string', enum: ['done', 'canceled'], description: '默认 canceled' },
+        status: { type: 'string', enum: ['done', 'canceled'] },
       },
       required: ['id'],
       additionalProperties: false,
@@ -75,16 +72,15 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_thought_push',
-    description:
-      '在独处逛网/整理笔记后，如果真的攒出值得分享或发起小活动的念头，提交一张简短念头卡片（≤ 400 字，别抄大段网页正文）交由前台在合适时机决定是否发出；没什么想说的就不要硬推。',
+    description: '提交一条简短念头卡片（≤400 字）交前台择机分享。',
     inputSchema: {
       type: 'object',
       properties: {
-        summary: { type: 'string', minLength: 1, maxLength: 400, description: '浓缩后的想法或想吐槽的点（口语简述）' },
-        targetKey: { type: 'string', description: '可选建议对象（private:QQ号、group:群号，留空默认号主私聊）' },
-        mood: { type: 'string', maxLength: 40, description: '可选当下情绪/语气提示，例如“觉得好玩”“想吐槽”' },
-        kind: { type: 'string', enum: ['share', 'activity', 'checkin'], description: '默认 share' },
-        ttlHours: { type: 'number', minimum: 0.25, maximum: 168, description: '可选有效小时数，过期自动失效' },
+        summary: { type: 'string', minLength: 1, maxLength: 400, description: '想法简述' },
+        targetKey: { type: 'string', description: '可选目标会话（留空默认号主私聊）' },
+        mood: { type: 'string', maxLength: 40, description: '语气提示' },
+        kind: { type: 'string', enum: ['share', 'activity', 'checkin'] },
+        ttlHours: { type: 'number', minimum: 0.25, maximum: 168 },
       },
       required: ['summary'],
       additionalProperties: false,
@@ -92,7 +88,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_thought_resolve',
-    description: '将已交接给前台的念头卡片标记为已发送（sent）或略过（dismissed）。',
+    description: '将念头卡片标记为已发送（sent）或略过（dismissed）。',
     inputSchema: {
       type: 'object',
       properties: {

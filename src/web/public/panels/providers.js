@@ -15,6 +15,7 @@ const EMPTY_PROVIDER = {
   id: '',
   name: '',
   preset: 'custom',
+  wireApi: 'openai-completions',
   baseUrl: '',
   systemOneUrl: '',
   apiKey: '',
@@ -110,6 +111,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
       id: p.id,
       name: p.name,
       preset: p.preset,
+      wireApi: p.wireApi || 'openai-completions',
       baseUrl: p.baseUrl || '',
       systemOneUrl: p.systemOneUrl || '',
       apiKey: '',
@@ -131,6 +133,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
           id: provForm.id,
           name: provForm.name,
           preset: provForm.preset,
+          wireApi: provForm.wireApi,
           baseUrl: provForm.baseUrl,
           systemOneUrl: provForm.systemOneUrl,
           apiKey: provForm.apiKey,
@@ -427,7 +430,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
               <div class="role-btn ${provForm.id === p.id ? 'active' : ''}" onClick=${() => selectProviderForEdit(p)}>
                 <div>
                   <div style="font-weight:500">${p.name} <span class="mono" style="color:var(--muted);font-size:12px">(${p.id})</span></div>
-                  <div style="font-size:12px;color:var(--muted)">预设：${p.preset}${p.baseUrl ? ` · ${p.baseUrl}` : ''}</div>
+                  <div style="font-size:12px;color:var(--muted)">预设：${p.preset}${p.preset === 'custom' ? ` · ${p.wireApi || 'openai-completions'}` : ''}${p.baseUrl ? ` · ${p.baseUrl}` : ''}</div>
                 </div>
                 <div class="topbar-group">
                   <span class="pill ${p.hasApiKey ? 'ok' : 'warn'}">
@@ -466,7 +469,16 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
           </label>
           ${provForm.preset === 'custom' ? html`
             <label class="field">
-              <span>OpenAI 兼容接口地址（baseUrl，自动补 /chat/completions）</span>
+              <span>接口协议（Native Pi 引擎使用）</span>
+              <select value=${provForm.wireApi || 'openai-completions'} onChange=${(e) => setProvForm({ ...provForm, wireApi: e.target.value })}>
+                <option value="openai-completions">openai-completions（标准 /chat/completions）</option>
+                <option value="openai-responses">openai-responses（OpenAI Responses /responses）</option>
+                <option value="anthropic-messages">anthropic-messages（Anthropic /messages）</option>
+                <option value="google-generative-ai">google-generative-ai（Google Gemini）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>接口基础地址（baseUrl，如 https://api.example.com/v1）</span>
               <input class="mono" placeholder="https://api.example.com/v1" value=${provForm.baseUrl} onInput=${(e) => setProvForm({ ...provForm, baseUrl: e.target.value })} />
             </label>
             <label class="field">

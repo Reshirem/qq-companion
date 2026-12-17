@@ -11,28 +11,23 @@ const callCompanionApi = createCompanionApiClient(ROOT);
 const TOOLS: readonly McpToolDef[] = [
   {
     name: 'memory_index',
-    description:
-      '列出本地长期活页纸记忆目录（self.md、scopes/{group,private}-<id>.md、people/<userId>.md、diary/YYYY-MM.md）及大小/更新时间。传 scope 可仅看当前场合可见的笔记。',
+    description: '列出长期记忆活页纸目录（self/scopes/people/diary）；传 scope 仅看当前场合可见笔记。',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', description: '可选作用域过滤：self、group:<群号> 或 private:<QQ号>' },
+        scope: { type: 'string', description: '可选：self / group:<群号> / private:<QQ号>' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'memory_read',
-    description:
-      '整页读取指定长期活页纸笔记。读取 person:<QQ号> 时强烈建议附带当前 scope（group:<群号> 或 private:<QQ号>），只取基本印象与当前场合小节，避免跨群串台。',
+    description: '读取整页长期记忆；读 person:<QQ号> 时建议带当前 scope 防跨群串台。',
     inputSchema: {
       type: 'object',
       properties: {
-        target: {
-          type: 'string',
-          description: '目标：self、group:<群号>、private:<QQ号>、person:<QQ号> 或 diary:<YYYY-MM>',
-        },
-        scope: { type: 'string', description: '可选作用域过滤：self、group:<群号> 或 private:<QQ号>' },
+        target: { type: 'string', description: 'self / group:<群号> / private:<QQ号> / person:<QQ号> / diary:<YYYY-MM>' },
+        scope: { type: 'string', description: '可选作用域过滤' },
       },
       required: ['target'],
       additionalProperties: false,
@@ -40,15 +35,14 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'memory_search',
-    description:
-      '按关键词检索本地长期记忆与月度记录。交流涉及跨天旧事、约定、偏好或对方问“还记得吗”时主动调用；建议在群聊/私聊里传 scope 避免跨场合泄漏。',
+    description: '关键词检索长期记忆与月记；群聊/私聊建议传 scope 防跨场合串台。',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', minLength: 1, maxLength: 400, description: '关键词（空格分隔多词）' },
-        scope: { type: 'string', description: '可选作用域过滤：self、group:<群号> 或 private:<QQ号>' },
-        kind: { type: 'string', enum: ['self', 'scope', 'person', 'diary'], description: '可选文档分类' },
-        limit: { type: 'integer', minimum: 1, maximum: 30, description: '最多返回篇数，默认 10' },
+        query: { type: 'string', minLength: 1, maxLength: 400, description: '关键词（空格分词）' },
+        scope: { type: 'string', description: '可选作用域过滤' },
+        kind: { type: 'string', enum: ['self', 'scope', 'person', 'diary'] },
+        limit: { type: 'integer', minimum: 1, maximum: 30 },
       },
       required: ['query'],
       additionalProperties: false,
@@ -56,17 +50,13 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'memory_note',
-    description:
-      '向指定活页纸追加一条带日期的简短笔记。仅用于当下明确要求“记住这个”或立刻需要落盘的重要约定/结论；常规日常对话无需打断节奏，留给后台夜间爬楼统一整理。',
+    description: '向指定活页纸追加一条带日期短记（重要约定或明确要求记住时用；禁写凭据）。',
     inputSchema: {
       type: 'object',
       properties: {
-        target: {
-          type: 'string',
-          description: '目标：self、group:<群号>、private:<QQ号>、person:<QQ号> 或 diary:<YYYY-MM>',
-        },
-        text: { type: 'string', minLength: 1, maxLength: 1200, description: '精炼的单条事实/约定/偏好（不含凭据密钥）' },
-        scope: { type: 'string', description: '写入 person:<QQ号> 或 diary:<YYYY-MM> 时必填当前来源：self、group:<群号> 或 private:<QQ号>' },
+        target: { type: 'string', description: 'self / group:<群号> / private:<QQ号> / person:<QQ号> / diary:<YYYY-MM>' },
+        text: { type: 'string', minLength: 1, maxLength: 1200, description: '精炼事实/约定/偏好' },
+        scope: { type: 'string', description: '写 person/diary 时必填当前来源 scope' },
       },
       required: ['target', 'text'],
       additionalProperties: false,

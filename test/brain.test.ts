@@ -6,11 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { createAssistantMessageEventStream, type AssistantMessage, type SystemMessage, type ToolResultMessage } from '@earendil-works/pi-ai';
 import { loadConfig } from '../src/config.ts';
 import type { SystemPromptBundle } from '../src/runtime/brain.ts';
 import { BrainManager, HotReloadCoordinator, mergeHotReloadTarget } from '../src/runtime/brain-manager.ts';
 import { AgyBrain, buildAgyTurnArgs, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
-import { NativeApiBrain } from '../src/runtime/drivers/native-brain.ts';
+import { NativeApiBrain, pruneOldImages, resolvePiModelAndStream } from '../src/runtime/drivers/native-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import { ensureTrustGuardScript, evaluateToolTrust, writeTurnTrustState } from '../src/runtime/trust-gate.ts';
 
@@ -48,6 +49,10 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
     );
     assert.equal(
       evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'external', toolName: 'mcp__system__evo_propose' }).allowed,
+      true,
+    );
+    assert.equal(
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'external', toolName: 'mcp__system__sys_delegate' }).allowed,
       true,
     );
     assert.equal(
@@ -519,22 +524,91 @@ test('AgyBrain merges real step_index tool updates, extracts tool_info parameter
   }
 });
 
-test('NativeApiBrain runs multi-step OpenAI tool-calling loop with TrustTier enforcement', async () => {
+test('NativeApiBrain (Pi engine) streams thinking/text, filters tools by TrustTier, passes MCP multimodal images, and prunes stale images', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-native-brain-'));
   const evalStore = new EvalStore(':memory:');
   const cfg = loadConfig(tmpDir);
   cfg.llmProviders.providers = [
     {
+      id: 'opencode-go',
+      name: 'OpenCode Go',
+      preset: 'opencode-go',
+      wireApi: 'openai-completions',
+      baseUrl: '',
+      systemOneUrl: '',
+      apiKey: 'oc-test-secret-1234567890',
+      apiKeyEnv: '',
+    },
+    {
       id: 'mock',
       name: 'Mock Provider',
       preset: 'custom',
-      baseUrl: 'http://127.0.0.1:9999/v1',
+      wireApi: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:9999/v1/responses',
       systemOneUrl: '',
       apiKey: 'sk-test-secret-key-1234567890',
       apiKeyEnv: '',
     },
   ];
+
+  // 1. Verify resolvePiModelAndStream resolves OpenCode catalog native protocols and custom wireApi cleanly
+  const ocResolved = resolvePiModelAndStream(cfg.llmProviders.providers[0]!, 'claude-haiku-5-5', 'medium');
+  assert.equal(ocResolved.model.api, 'anthropic-messages');
+  const customResolved = resolvePiModelAndStream(cfg.llmProviders.providers[1]!, 'mock-gpt', 'low');
+  assert.equal(customResolved.model.api, 'openai-responses');
+  assert.equal(customResolved.model.baseUrl, 'http://127.0.0.1:9999/v1');
+
+  // 2. Write a tiny real stdio MCP server returning a multimodal image block
+  const mcpScript = path.join(tmpDir, 'mock-img-mcp.mjs');
+  fs.writeFileSync(
+    mcpScript,
+    `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock-img', version: '0.1.0' } } }) + '\\n');
+  } else if (req.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'fetch_pic', description: 'return test image', inputSchema: { type: 'object', properties: {} } }] } }) + '\\n');
+  } else if (req.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: 'image ready' }, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }] } }) + '\\n');
+  }
+});
+`,
+    'utf8',
+  );
+
+  const seenToolLists: string[][] = [];
+  let sawImageInToolResult = false;
   let step = 0;
+
+  const makeAssistant = (
+    modelId: string,
+    content: AssistantMessage['content'],
+    stopReason: AssistantMessage['stopReason'],
+    inputTokens: number,
+    cacheRead: number,
+  ): AssistantMessage => ({
+    role: 'assistant',
+    content,
+    api: 'openai-responses',
+    provider: 'mock',
+    model: modelId,
+    usage: {
+      input: inputTokens,
+      output: 20,
+      cacheRead,
+      cacheWrite: 0,
+      reasoning: 10,
+      totalTokens: inputTokens + cacheRead + 20,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 },
+    },
+    stopReason,
+    timestamp: Date.now(),
+  });
+
   try {
     const brain = new NativeApiBrain({
       rootDir: tmpDir,
@@ -548,57 +622,116 @@ test('NativeApiBrain runs multi-step OpenAI tool-calling loop with TrustTier enf
       coreBytes: 30,
       roleBytes: 0,
       coreOverBudget: false,
+      mcpServers: {
+        pic: { command: process.execPath, args: [mcpScript], env: {} },
+      },
       evalStore,
-      fetchImpl: (async () => {
+      streamFn: (model, context) => {
         step += 1;
-        if (step === 1) {
-          return new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    role: 'assistant',
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: 'call_1',
-                        type: 'function',
-                        function: {
-                          name: 'file_write',
-                          arguments: JSON.stringify({ path: 'hello.txt', content: 'from native brain' }),
-                        },
-                      },
-                    ],
-                  },
-                  finish_reason: 'tool_calls',
-                },
-              ],
-              usage: { prompt_tokens: 100, completion_tokens: 20 },
-            }),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
+        const sysMsg = context.messages.find((m): m is SystemMessage => m.role === 'system');
+        seenToolLists.push((sysMsg?.toolsAdded ?? []).map((t) => t.name));
+
+        const toolResults = context.messages.filter((m): m is ToolResultMessage => m.role === 'toolResult');
+        if (toolResults.some((tr) => tr.content.some((b) => b.type === 'image' && b.data === 'iVBORw0KGgo='))) {
+          sawImageInToolResult = true;
         }
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: { role: 'assistant', content: '已写完 hello.txt' },
-                finish_reason: 'stop',
-              },
-            ],
-            usage: { prompt_tokens: 150, completion_tokens: 15 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }) as typeof fetch,
+
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (step === 1) {
+            const msg = makeAssistant(
+              model.id,
+              [
+                { type: 'thinking', thinking: '先写入文件' },
+                { type: 'toolCall', id: 'call_1', name: 'file_write', arguments: { path: 'hello.txt', content: 'from pi native brain' } },
+              ],
+              'toolUse',
+              100,
+              50,
+            );
+            stream.push({ type: 'start', partial: msg });
+            stream.push({ type: 'thinking_delta', contentIndex: 0, delta: '先写入文件', partial: msg });
+            stream.push({ type: 'done', reason: 'toolUse', message: msg });
+            return;
+          }
+          if (step === 2) {
+            const msg = makeAssistant(model.id, [{ type: 'text', text: '已写完 hello.txt' }], 'stop', 180, 120);
+            stream.push({ type: 'start', partial: msg });
+            stream.push({ type: 'text_delta', contentIndex: 0, delta: '已写完 ', partial: msg });
+            stream.push({ type: 'text_delta', contentIndex: 0, delta: 'hello.txt', partial: msg });
+            stream.push({ type: 'done', reason: 'stop', message: msg });
+            return;
+          }
+          if (step === 3) {
+            // External turn: call MCP image tool
+            const msg = makeAssistant(
+              model.id,
+              [{ type: 'toolCall', id: 'call_img', name: 'fetch_pic', arguments: {} }],
+              'toolUse',
+              220,
+              100,
+            );
+            stream.push({ type: 'start', partial: msg });
+            stream.push({ type: 'done', reason: 'toolUse', message: msg });
+            return;
+          }
+          const msg = makeAssistant(model.id, [{ type: 'text', text: '看清图片了' }], 'stop', 300, 150);
+          stream.push({ type: 'start', partial: msg });
+          stream.push({ type: 'text_delta', contentIndex: 0, delta: '看清图片了', partial: msg });
+          stream.push({ type: 'done', reason: 'stop', message: msg });
+        });
+        return stream;
+      },
     });
 
+    const streamedText: string[] = [];
+    const streamedThinking: string[] = [];
+    brain.on('text_delta', (e: { text: string }) => streamedText.push(e.text));
+    brain.on('thought_delta', (e: { text: string }) => streamedThinking.push(e.text));
+
     await brain.start();
-    const res = await brain.sendPrompt('写个文件', { trigger: 'webui', trustTier: 'trusted' });
-    assert.equal(res.text, '已写完 hello.txt');
-    assert.equal(fs.readFileSync(path.join(tmpDir, 'hello.txt'), 'utf8'), 'from native brain');
-    assert.equal(res.record?.brainEngine, 'native');
-    assert.equal(res.record?.toolCallCount, 1);
+    // Turn 1: trusted -> sees host tools + MCP tools
+    const res1 = await brain.sendPrompt('写个文件', { trigger: 'webui', trustTier: 'trusted' });
+    assert.equal(res1.text, '已写完 hello.txt');
+    assert.equal(res1.thinking, '先写入文件');
+    assert.deepEqual(streamedThinking, ['先写入文件']);
+    assert.deepEqual(streamedText, ['已写完 ', 'hello.txt']);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'hello.txt'), 'utf8'), 'from pi native brain');
+    assert.equal(res1.record?.brainEngine, 'native');
+    assert.equal(res1.record?.toolCallCount, 1);
+    assert.ok(seenToolLists[0]?.includes('shell_pwsh'));
+    assert.ok(seenToolLists[0]?.includes('file_write'));
+    assert.ok(seenToolLists[0]?.includes('fetch_pic'));
+    // Last step context tokens = input (180) + cacheRead (120) = 300
+    assert.equal(brain.getStatus().context.tokens, 300);
+
+    // Turn 2: external -> host tools are physically omitted, MCP image passes through natively
+    const res2 = await brain.sendPrompt('帮我看看图', { trigger: 'qq-p1', trustTier: 'external' });
+    assert.equal(res2.text, '看清图片了');
+    assert.equal(seenToolLists[2]?.includes('shell_pwsh'), false);
+    assert.equal(seenToolLists[2]?.includes('file_write'), false);
+    assert.equal(seenToolLists[2]?.includes('file_read'), false);
+    assert.ok(seenToolLists[2]?.includes('fetch_pic'));
+    assert.equal(sawImageInToolResult, true);
+
+    // Verify stale image pruning helper
+    const pruned = pruneOldImages(
+      [
+        { role: 'user', content: [{ type: 'text', text: 't1' }, { type: 'image', data: 'AAA', mimeType: 'image/png' }], timestamp: 1 },
+        { role: 'user', content: 't2', timestamp: 2 },
+        { role: 'user', content: [{ type: 'text', text: 't3' }, { type: 'image', data: 'BBB', mimeType: 'image/png' }], timestamp: 3 },
+      ],
+      2,
+    );
+    assert.equal(
+      Array.isArray(pruned[0]?.content) && pruned[0].content.some((b) => b.type === 'image'),
+      false,
+    );
+    assert.equal(
+      Array.isArray(pruned[2]?.content) && pruned[2].content.some((b) => b.type === 'image'),
+      true,
+    );
+
     brain.stop();
   } finally {
     evalStore.close();

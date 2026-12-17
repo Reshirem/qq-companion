@@ -16,6 +16,8 @@
     "smoke:acp": "node scripts/smoke-acp.ts"
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
     "htm": "^3.1.1",
     "preact": "^10.26.4"
   },

@@ -1,10 +1,41 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
-import type { LlmProviderConfig, ReasoningEffort } from '../../config.ts';
+import {
+  Agent,
+  type AgentEvent,
+  type AgentMessage,
+  type AgentTool,
+  type AgentToolResult,
+  type StreamFn,
+  type ThinkingLevel,
+} from '@earendil-works/pi-agent-core';
+import type {
+  Api,
+  AssistantMessage,
+  ImageContent,
+  Message,
+  Model,
+  ProviderStreams,
+  SimpleStreamOptions,
+  TextContent,
+  TranscriptContext,
+} from '@earendil-works/pi-ai';
+import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
+import { googleGenerativeAIApi } from '@earendil-works/pi-ai/api/google-generative-ai.lazy';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
+import { opencodeProvider } from '@earendil-works/pi-ai/providers/opencode';
+import { opencodeGoProvider } from '@earendil-works/pi-ai/providers/opencode-go';
+import { withOpenCodeSessionHeader } from '@earendil-works/pi-ai/providers/opencode-headers';
+import {
+  normalizeProviderWireApi,
+  type LlmProviderConfig,
+  type ProviderWireApi,
+  type ReasoningEffort,
+} from '../../config.ts';
 import {
   computeRoleHash,
   type ActiveTurnSnapshot,
@@ -21,36 +52,9 @@ import {
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from '../eval-store.ts';
 import { buildCarryoverPrompt, stripCompactionWrapper } from '../grok-acp.ts';
 import { resolveProviderApiKey, resolveProviderUrls } from '../llm-providers.ts';
+import { connectMcpServer, type McpClientHandle, type McpToolSpec } from '../mcp-client.ts';
 import type { McpServerEntry } from '../plugin-bundle.ts';
 import { evaluateToolTrust } from '../trust-gate.ts';
-
-interface ChatMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: { name: string; arguments: string };
-  }>;
-  tool_call_id?: string;
-  name?: string;
-}
-
-interface OpenAiToolSchema {
-  type: 'function';
-  function: {
-    name: string;
-    description: string;
-    parameters: Record<string, unknown>;
-  };
-}
-
-interface McpClientHandle {
-  serverId: string;
-  tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-  callTool: (name: string, args: Record<string, unknown>) => Promise<string>;
-  close: () => void;
-}
 
 export interface NativeBrainOptions {
   rootDir: string;
@@ -73,157 +77,255 @@ export interface NativeBrainOptions {
   maxSteps?: number;
   evalStore?: EvalStore;
   fetchImpl?: typeof fetch;
+  /** Optional pi-agent-core StreamFn override for deterministic unit tests. */
+  streamFn?: StreamFn;
   onSessionIdChange?: (sessionId: string) => void;
   onCarryoverChange?: (summary: string) => void;
   onTrustTierChange?: (tier: TrustTier, turnId: string) => void;
 }
 
-const HOST_TOOLS: readonly OpenAiToolSchema[] = [
+interface HostToolDef {
+  name: string;
+  label: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+const HOST_TOOL_DEFS: readonly HostToolDef[] = [
   {
-    type: 'function',
-    function: {
-      name: 'shell_pwsh',
-      description: '在专用 Windows 主机执行 PowerShell 命令并返回标准输出与退出码（仅 trusted 回合可用）。',
-      parameters: {
-        type: 'object',
-        properties: {
-          command: { type: 'string', description: '要执行的 PowerShell 命令' },
-          cwd: { type: 'string', description: '可选工作目录，默认当前项目目录' },
-          timeoutSec: { type: 'number', description: '超时秒数，默认 60' },
-        },
-        required: ['command'],
+    name: 'shell_pwsh',
+    label: 'PowerShell',
+    description: '在本机执行 PowerShell 命令并返回输出与退出码。',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'PowerShell 命令' },
+        cwd: { type: 'string', description: '可选工作目录' },
+        timeoutSec: { type: 'number', description: '超时秒数，默认 60' },
       },
+      required: ['command'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'file_read',
-      description: '读取本机文本文件（支持按行范围切片）。',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: '文件绝对路径或相对当前目录路径' },
-          startLine: { type: 'integer', description: '可选起始行（1-based）' },
-          endLine: { type: 'integer', description: '可选结束行（inclusive）' },
-        },
-        required: ['path'],
+    name: 'file_read',
+    label: '读取文件',
+    description: '读取本机文本文件（支持按行切片）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '文件路径' },
+        startLine: { type: 'integer', description: '起始行(1-based)' },
+        endLine: { type: 'integer', description: '结束行' },
       },
+      required: ['path'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'file_write',
-      description: '创建或覆写文本文件。',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: '目标文件路径' },
-          content: { type: 'string', description: '完整文件内容' },
-        },
-        required: ['path', 'content'],
+    name: 'file_write',
+    label: '写入文件',
+    description: '创建或覆写文本文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '文件路径' },
+        content: { type: 'string', description: '完整内容' },
       },
+      required: ['path', 'content'],
     },
   },
   {
-    type: 'function',
-    function: {
-      name: 'file_edit',
-      description: '对现有文件执行精确文本替换。',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: '目标文件路径' },
-          target: { type: 'string', description: '需唯一匹配的旧文本片段' },
-          replacement: { type: 'string', description: '替换后的新文本' },
-        },
-        required: ['path', 'target', 'replacement'],
+    name: 'file_edit',
+    label: '编辑文件',
+    description: '对文件执行唯一匹配文本替换。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '文件路径' },
+        target: { type: 'string', description: '唯一匹配的旧文本' },
+        replacement: { type: 'string', description: '替换后的新文本' },
       },
+      required: ['path', 'target', 'replacement'],
     },
   },
 ];
 
-async function connectMcpServer(serverId: string, entry: McpServerEntry): Promise<McpClientHandle | null> {
-  const child = spawn(entry.command, entry.args, {
-    env: { ...process.env, ...(entry.env ?? {}) },
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  let nextId = 1;
-  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  const rl = readline.createInterface({ input: child.stdout });
-  rl.on('line', (line) => {
-    const t = line.trim();
-    if (!t || !t.startsWith('{')) return;
-    try {
-      const msg = JSON.parse(t) as Record<string, unknown>;
-      const id = Number(msg.id);
-      const slot = pending.get(id);
-      if (!slot) return;
-      pending.delete(id);
-      clearTimeout(slot.timer);
-      if (msg.error) slot.reject(new Error(String((msg.error as Record<string, unknown>).message ?? 'MCP error')));
-      else slot.resolve(msg.result);
-    } catch {}
-  });
+// Lazy cached API stream instances so SDKs only load when invoked.
+const lazyStreams: Partial<Record<ProviderWireApi, ProviderStreams>> = {};
+function getWireStream(api: ProviderWireApi): ProviderStreams {
+  if (!lazyStreams[api]) {
+    if (api === 'openai-responses') lazyStreams[api] = openAIResponsesApi();
+    else if (api === 'anthropic-messages') lazyStreams[api] = anthropicMessagesApi();
+    else if (api === 'google-generative-ai') lazyStreams[api] = googleGenerativeAIApi();
+    else lazyStreams[api] = openAICompletionsApi();
+  }
+  return lazyStreams[api]!;
+}
 
-  const rpc = (method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> =>
-    new Promise((resolve, reject) => {
-      const id = nextId++;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP ${serverId}.${method} 超时`));
-      }, timeoutMs);
-      timer.unref();
-      pending.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      } catch (err) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+let cachedOpencodeGo: ReturnType<typeof opencodeGoProvider> | null = null;
+let cachedOpencodeZen: ReturnType<typeof opencodeProvider> | null = null;
 
-  const close = () => {
-    for (const s of pending.values()) {
-      clearTimeout(s.timer);
-      s.reject(new Error('MCP 已关闭'));
-    }
-    pending.clear();
-    try { rl.close(); } catch {}
-    try {
-      if (process.platform === 'win32' && child.pid) {
-        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
-      } else {
-        child.kill('SIGTERM');
-      }
-    } catch {}
+function getOpenCodeCatalogProvider(preset: 'opencode-go' | 'opencode-console') {
+  if (preset === 'opencode-go') {
+    if (!cachedOpencodeGo) cachedOpencodeGo = opencodeGoProvider();
+    return cachedOpencodeGo;
+  }
+  if (!cachedOpencodeZen) cachedOpencodeZen = opencodeProvider();
+  return cachedOpencodeZen;
+}
+
+export function toPiThinkingLevel(effort: ReasoningEffort): ThinkingLevel {
+  return effort === 'none' ? 'off' : effort;
+}
+
+export function normalizeBaseUrlForWireApi(rawUrl: string, wireApi: ProviderWireApi): string {
+  const clean = String(rawUrl ?? '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (wireApi === 'openai-completions') {
+    return clean.replace(/\/chat\/completions$/i, '');
+  }
+  if (wireApi === 'openai-responses') {
+    return clean.replace(/\/responses$/i, '');
+  }
+  if (wireApi === 'anthropic-messages') {
+    return clean.replace(/\/v1\/messages$/i, '').replace(/\/messages$/i, '').replace(/\/v1$/i, '');
+  }
+  return clean;
+}
+
+export function resolvePiModelAndStream(
+  provider: LlmProviderConfig,
+  modelId: string,
+  reasoningEffort: ReasoningEffort,
+  fetchImpl?: typeof fetch,
+): { model: Model<Api>; streamFn: StreamFn } {
+  const trimmedModel = String(modelId ?? '').trim();
+  const wrapFetch = (baseStream: StreamFn): StreamFn => {
+    if (!fetchImpl) return baseStream;
+    return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
+      baseStream(model, context, { ...options, fetch: fetchImpl });
   };
 
-  try {
-    await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'native-brain', version: '0.2.0' } }, 10_000);
-    const listRes = (await rpc('tools/list', {}, 10_000)) as { tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> };
-    const tools = Array.isArray(listRes?.tools) ? listRes.tools : [];
-    return {
-      serverId,
-      tools,
-      callTool: async (name, args) => {
-        const res = (await rpc('tools/call', { name, arguments: args }, 60_000)) as {
-          content?: Array<{ type: string; text?: string }>;
-          isError?: boolean;
-        };
-        const text = (res?.content ?? []).map((b) => b.text || `[${b.type}]`).join('\n');
-        if (res?.isError) throw new Error(text || '工具执行失败');
-        return text || '{}';
-      },
-      close,
+  if (provider.preset === 'opencode-go' || provider.preset === 'opencode-console') {
+    const oc = getOpenCodeCatalogProvider(provider.preset);
+    const catalogModels = oc.getModels();
+    const matched =
+      catalogModels.find((m) => m.id === trimmedModel) ??
+      catalogModels.find((m) => m.id.toLowerCase() === trimmedModel.toLowerCase());
+    if (matched) {
+      return {
+        model: matched,
+        streamFn: wrapFetch((m, ctx, opts) => oc.streamSimple(m as never, ctx, opts)),
+      };
+    }
+    // Fallback for newly released OpenCode models not yet in static catalog
+    const urls = resolveProviderUrls(provider);
+    const wireApi = normalizeProviderWireApi(provider.wireApi, 'openai-completions');
+    const baseUrl = normalizeBaseUrlForWireApi(urls.chatCompletionsUrl, wireApi);
+    const streams = withOpenCodeSessionHeader(getWireStream(wireApi));
+    const model: Model<Api> = {
+      id: trimmedModel,
+      name: `${provider.name}/${trimmedModel}`,
+      api: wireApi,
+      provider: provider.preset === 'opencode-go' ? 'opencode-go' : 'opencode',
+      baseUrl,
+      reasoning: reasoningEffort !== 'none',
+      input: ['text', 'image'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 256_000,
+      maxTokens: 32_768,
     };
-  } catch {
-    close();
-    return null;
+    return {
+      model,
+      streamFn: wrapFetch((m, ctx, opts) => streams.streamSimple(m, ctx, opts)),
+    };
   }
+
+  const wireApi = normalizeProviderWireApi(provider.wireApi, 'openai-completions');
+  const rawBase = provider.baseUrl.trim() || resolveProviderUrls(provider).chatCompletionsUrl;
+  const baseUrl = normalizeBaseUrlForWireApi(rawBase, wireApi);
+  if (!baseUrl) {
+    throw new Error(`供应商「${provider.name}」未配置有效接口地址`);
+  }
+  const streams = getWireStream(wireApi);
+  const model: Model<Api> = {
+    id: trimmedModel,
+    name: `${provider.name}/${trimmedModel}`,
+    api: wireApi,
+    provider: provider.id,
+    baseUrl,
+    reasoning: reasoningEffort !== 'none',
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+  };
+  return {
+    model,
+    streamFn: wrapFetch((m, ctx, opts) => streams.streamSimple(m, ctx, opts)),
+  };
+}
+
+/**
+ * Replaces base64 image blocks older than the most recent `keepRecentUserTurns` user turns
+ * with lightweight text placeholders to avoid bloating persisted sessions or re-billing stale images.
+ */
+export function pruneOldImages(messages: readonly AgentMessage[], keepRecentUserTurns = 2): AgentMessage[] {
+  let userIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === 'user') userIndices.push(i);
+  }
+  const cutoffIdx =
+    userIndices.length > keepRecentUserTurns
+      ? userIndices[userIndices.length - keepRecentUserTurns]!
+      : 0;
+  if (cutoffIdx <= 0) return messages.slice();
+
+  return messages.map((msg, idx) => {
+    if (idx >= cutoffIdx) return msg;
+    if (msg.role !== 'user' && msg.role !== 'toolResult') return msg;
+    if (!Array.isArray(msg.content)) return msg;
+    const hasImg = msg.content.some((b) => b.type === 'image');
+    if (!hasImg) return msg;
+    const replaced: (TextContent | ImageContent)[] = msg.content.map((b) =>
+      b.type === 'image' ? { type: 'text', text: '[历史图片已省略]' } : b,
+    );
+    return { ...msg, content: replaced } as AgentMessage;
+  });
+}
+
+/** Keeps at most `maxMessages` conversational messages aligned on a `user` message boundary. */
+export function trimHistoryToUserBoundary(messages: readonly AgentMessage[], maxMessages = 160): AgentMessage[] {
+  const conv = messages.filter(
+    (m) => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult'),
+  );
+  if (conv.length <= maxMessages) return conv;
+  let start = conv.length - maxMessages;
+  while (start < conv.length && conv[start]?.role !== 'user') {
+    start++;
+  }
+  return start < conv.length ? conv.slice(start) : [];
+}
+
+function isPersistedPiMessage(raw: unknown): raw is AgentMessage {
+  if (!raw || typeof raw !== 'object') return false;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.timestamp !== 'number') return false;
+  return o.role === 'user' || o.role === 'assistant' || o.role === 'toolResult';
+}
+
+function extractResultErrorText(result: unknown): string {
+  if (!result || typeof result !== 'object') return String(result ?? '工具执行失败');
+  const r = result as { content?: Array<{ type?: string; text?: string }>; message?: string };
+  if (Array.isArray(r.content)) {
+    const txt = r.content
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (txt) return txt;
+  }
+  if (typeof r.message === 'string' && r.message.trim()) return r.message.trim();
+  return '工具执行失败';
 }
 
 function emptyContext(): ContextUsageSnapshot {
@@ -244,12 +346,13 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
   private state: RuntimeConnectionState = 'stopped';
   private sessionId: string;
   private pendingCarryover: string;
-  private history: ChatMessage[] = [];
+  private history: AgentMessage[] = [];
   private mcpClients: McpClientHandle[] = [];
-  private mcpToolMap = new Map<string, { serverId: string; client: McpClientHandle }>();
+  private mcpToolMap = new Map<string, { serverId: string; spec: McpToolSpec; client: McpClientHandle }>();
   private activeTurnId = '';
   private activeTrustTier: TrustTier = 'trusted';
-  private activeAbort: AbortController | null = null;
+  private activeAgent: Agent | null = null;
+  private activeCancelReason: 'none' | 'canceled' | 'timeout' = 'none';
   private lastError = '';
   private context: ContextUsageSnapshot = emptyContext();
   private currentTurnBuffer: {
@@ -274,22 +377,32 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     try {
       const raw = fs.readFileSync(this.sessionFilePath(), 'utf8');
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.history = parsed as ChatMessage[];
+      if (Array.isArray(parsed) && parsed.every(isPersistedPiMessage)) {
+        this.history = trimHistoryToUserBoundary(parsed);
         this.context.chatMessages = this.history.length;
+      } else {
+        this.history = [];
+        this.context.chatMessages = 0;
       }
     } catch {
       this.history = [];
+      this.context.chatMessages = 0;
     }
   }
 
   private saveHistory(): void {
     const file = this.sessionFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    // Keep bounded transcript tail so single-session JSON never balloons unbounded
-    const trimmed = this.history.length > 160 ? this.history.slice(-160) : this.history;
-    this.history = trimmed;
-    fs.writeFileSync(file, JSON.stringify(trimmed, null, 2) + '\n', 'utf8');
+    const clean = pruneOldImages(trimHistoryToUserBoundary(this.history, 160), 2);
+    this.history = clean;
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+      fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+    }
   }
 
   private setState(next: RuntimeConnectionState, err = ''): void {
@@ -312,7 +425,13 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
   getStatus(): BrainStatusSnapshot {
     const available: AvailableModelOption[] = this.opts.model
-      ? [{ id: this.opts.model, name: `${this.opts.providerId}/${this.opts.model}`, efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] }]
+      ? [
+          {
+            id: this.opts.model,
+            name: `${this.opts.providerId}/${this.opts.model}`,
+            efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          },
+        ]
       : [];
     return {
       engine: 'native',
@@ -332,7 +451,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       activeTurnId: this.activeTurnId,
       lastError: this.lastError,
       pid: process.pid,
-      context: { ...this.context, lastCompaction: this.context.lastCompaction ? { ...this.context.lastCompaction } : null },
+      context: {
+        ...this.context,
+        lastCompaction: this.context.lastCompaction ? { ...this.context.lastCompaction } : null,
+      },
     };
   }
 
@@ -371,8 +493,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     for (const client of connected) {
       if (!client) continue;
       this.mcpClients.push(client);
-      for (const tool of client.tools) {
-        this.mcpToolMap.set(tool.name, { serverId: client.serverId, client });
+      for (const spec of client.tools) {
+        this.mcpToolMap.set(spec.name, { serverId: client.serverId, spec, client });
       }
     }
     this.setState('ready');
@@ -402,38 +524,20 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     return this.getStatus();
   }
 
-  private buildOpenAiTools(): OpenAiToolSchema[] {
-    const out: OpenAiToolSchema[] = [...HOST_TOOLS];
-    for (const c of this.mcpClients) {
-      for (const t of c.tools) {
-        out.push({
-          type: 'function',
-          function: {
-            name: t.name,
-            description: t.description,
-            parameters: t.inputSchema || { type: 'object', properties: {} },
-          },
-        });
-      }
-    }
-    return out;
-  }
-
-  private async executeToolCall(name: string, args: Record<string, unknown>, trustTier: TrustTier): Promise<string> {
+  private executeHostTool(
+    name: string,
+    args: Record<string, unknown>,
+    trustTier: TrustTier,
+  ): AgentToolResult<{ tool: string }> {
     const workspaceRoot = this.opts.workspaceDir || this.opts.rootDir;
     const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
-    const trustedServerSet = new Set((this.opts.trustedExtensionIds ?? []).map((s) => s.toLowerCase()));
-    const mapped = this.mcpToolMap.get(name);
-    const qualifiedName = mapped ? `mcp__${mapped.serverId}__${name}` : name;
-
     const decision = evaluateToolTrust({
       rootDir: this.opts.rootDir,
       workspaceDir: scratchDir,
       cwd: workspaceRoot,
       trustTier,
-      toolName: qualifiedName,
+      toolName: name,
       toolInput: args,
-      extraTrustedServerPrefixes: trustedServerSet,
     });
     if (!decision.allowed) {
       throw new Error(decision.reason);
@@ -451,7 +555,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         windowsHide: true,
       });
       const out = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
-      return JSON.stringify({ code: res.status, output: out.slice(-12_000) });
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ code: res.status, output: out.slice(-12_000) }) }],
+        details: { tool: name },
+      };
     }
     if (name === 'file_read') {
       const target = path.resolve(workspaceRoot, String(args.path ?? ''));
@@ -459,13 +566,22 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       const lines = raw.split(/\r?\n/);
       const start = Math.max(1, Number(args.startLine) || 1);
       const end = Math.min(lines.length, Number(args.endLine) || start + 400);
-      return lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n').slice(0, 32_000);
+      const sliced = lines
+        .slice(start - 1, end)
+        .map((l, i) => `${start + i}: ${l}`)
+        .join('\n')
+        .slice(0, 32_000);
+      return { content: [{ type: 'text', text: sliced }], details: { tool: name } };
     }
     if (name === 'file_write') {
       const target = path.resolve(workspaceRoot, String(args.path ?? ''));
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, String(args.content ?? ''), 'utf8');
-      return JSON.stringify({ ok: true, path: target, bytes: Buffer.byteLength(String(args.content ?? ''), 'utf8') });
+      const text = String(args.content ?? '');
+      fs.writeFileSync(target, text, 'utf8');
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, path: target, bytes: Buffer.byteLength(text, 'utf8') }) }],
+        details: { tool: name },
+      };
     }
     if (name === 'file_edit') {
       const target = path.resolve(workspaceRoot, String(args.path ?? ''));
@@ -475,12 +591,82 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       const parts = old.split(needle);
       if (parts.length !== 2) throw new Error(`target 命中 ${parts.length - 1} 次（要求唯一命中 1 次）`);
       fs.writeFileSync(target, parts[0] + rep + parts[1], 'utf8');
-      return JSON.stringify({ ok: true, path: target });
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, path: target }) }], details: { tool: name } };
     }
-    if (mapped) {
-      return await mapped.client.callTool(name, args);
+    throw new Error(`未知宿主机工具：${name}`);
+  }
+
+  /**
+   * Builds per-turn executable Pi AgentTool[] with dynamic TrustTier visibility:
+   * - `trusted`: full host tools + all connected MCP servers.
+   * - `external`: omits host shell/file tools and trusted-only MCP/extensions completely so
+   *   the model never wastes turns hitting denied boundaries.
+   */
+  private buildTurnTools(trustTier: TrustTier): AgentTool<any>[] {
+    const out: AgentTool<any>[] = [];
+    const workspaceRoot = this.opts.workspaceDir || this.opts.rootDir;
+    const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
+    const trustedServerSet = new Set((this.opts.trustedExtensionIds ?? []).map((s) => s.toLowerCase()));
+
+    if (trustTier === 'trusted') {
+      for (const def of HOST_TOOL_DEFS) {
+        out.push({
+          name: def.name,
+          label: def.label,
+          description: def.description,
+          parameters: def.parameters,
+          execute: async (_callId, params) => {
+            const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+            return this.executeHostTool(def.name, args, trustTier);
+          },
+        });
+      }
     }
-    throw new Error(`未知工具：${name}`);
+
+    for (const [toolName, mapped] of this.mcpToolMap.entries()) {
+      const qualifiedName = `mcp__${mapped.serverId}__${toolName}`;
+      if (trustTier === 'external') {
+        const preCheck = evaluateToolTrust({
+          rootDir: this.opts.rootDir,
+          workspaceDir: scratchDir,
+          cwd: workspaceRoot,
+          trustTier: 'external',
+          toolName: qualifiedName,
+          extraTrustedServerPrefixes: trustedServerSet,
+        });
+        if (!preCheck.allowed) continue;
+      }
+
+      out.push({
+        name: toolName,
+        label: toolName,
+        description: mapped.spec.description,
+        parameters: mapped.spec.inputSchema || { type: 'object', properties: {} },
+        execute: async (_callId, params, signal) => {
+          const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+          const decision = evaluateToolTrust({
+            rootDir: this.opts.rootDir,
+            workspaceDir: scratchDir,
+            cwd: workspaceRoot,
+            trustTier,
+            toolName: qualifiedName,
+            toolInput: args,
+            extraTrustedServerPrefixes: trustedServerSet,
+          });
+          if (!decision.allowed) {
+            throw new Error(decision.reason);
+          }
+          const res = await mapped.client.callTool(toolName, args, { signal });
+          return {
+            content: res.content,
+            details: { serverId: mapped.serverId },
+            isError: res.isError,
+          };
+        },
+      });
+    }
+
+    return out;
   }
 
   async sendPrompt(text: string, options: BrainTurnOptions = {}): Promise<BrainTurnResult> {
@@ -493,8 +679,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     if (!provider) throw new Error(`找不到 Native 大脑配置的供应商：${this.opts.providerId || '(空)'}`);
     const apiKey = resolveProviderApiKey(provider);
     if (!apiKey) throw new Error(`供应商「${provider.name}」未配置 API Key`);
-    const urls = resolveProviderUrls(provider);
-    if (!urls.chatCompletionsUrl) throw new Error(`供应商「${provider.name}」未配置有效接口地址`);
+
+    const resolved = resolvePiModelAndStream(provider, this.opts.model, this.opts.reasoningEffort, this.opts.fetchImpl);
+    const streamFn: StreamFn = this.opts.streamFn ?? resolved.streamFn;
+    const model = resolved.model;
 
     const trigger: EvalTrigger = options.trigger ?? 'webui';
     const trustTier: TrustTier = options.trustTier ?? 'trusted';
@@ -512,8 +700,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     this.activeTurnId = turnId;
     this.activeTrustTier = trustTier;
     this.currentTurnBuffer = turnBuf;
-    const abort = new AbortController();
-    this.activeAbort = abort;
+    this.activeCancelReason = 'none';
     this.opts.onTrustTierChange?.(trustTier, turnId);
     this.setState('busy');
     this.emit('turn_start', {
@@ -526,21 +713,13 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       effort: this.opts.reasoningEffort,
     });
 
-    const timeoutMs = Math.max(15_000, options.timeoutMs ?? 300_000);
-    const timer = setTimeout(() => abort.abort(new Error('timeout')), timeoutMs);
-    timer.unref();
-
-    const workingMessages: ChatMessage[] = [
-      { role: 'system', content: this.opts.systemPrompt },
-      ...this.history,
-      { role: 'user', content: wirePrompt },
-    ];
-    const tools = trigger === 'compact' ? [] : this.buildOpenAiTools();
     const maxSteps = trigger === 'compact' ? 1 : Math.max(1, this.opts.maxSteps ?? 25);
-    const fetchFn = this.opts.fetchImpl ?? fetch;
+    const turnTools = trigger === 'compact' ? [] : this.buildTurnTools(trustTier);
+    const initialHistory = pruneOldImages(trimHistoryToUserBoundary(this.history, 160), 2);
 
-    let stopReason = 'end_turn';
-    let errorText = '';
+    let modelCalls = 0;
+    let lastStepInputTokens = 0;
+    let lastAssistantMsg: AssistantMessage | null = null;
     const usage: TurnUsage = {
       inputTokens: 0,
       cachedReadTokens: 0,
@@ -549,114 +728,141 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       costUsdTicks: 0,
       apiDurationMs: 0,
     };
-    let modelCalls = 0;
 
-    try {
-      for (let step = 0; step < maxSteps; step++) {
-        modelCalls++;
-        const payload: Record<string, unknown> = {
-          model: this.opts.model,
-          messages: workingMessages,
-          ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
-          ...(this.opts.reasoningEffort && this.opts.reasoningEffort !== 'none'
-            ? { reasoning_effort: this.opts.reasoningEffort }
-            : {}),
+    const agent = new Agent({
+      initialState: {
+        systemPrompt: this.opts.systemPrompt,
+        model,
+        thinkingLevel: toPiThinkingLevel(this.opts.reasoningEffort),
+        tools: turnTools,
+        messages: initialHistory,
+      },
+      streamFn,
+      getApiKey: () => apiKey,
+      sessionId: `qq-companion-${this.opts.slot}-${this.sessionId}`,
+      toolExecution: 'sequential',
+      identity: { attribution: null },
+      transformContext: async (msgs) => pruneOldImages(msgs, 2),
+      finishTurn: () => {
+        if (modelCalls >= maxSteps) return { action: 'end' };
+      },
+    });
+    this.activeAgent = agent;
+
+    const unsubscribe = agent.subscribe((event: AgentEvent) => {
+      if (event.type === 'message_update') {
+        const ae = event.assistantMessageEvent;
+        if (ae.type === 'text_delta' && ae.delta) {
+          turnBuf.text += ae.delta;
+          this.emit('text_delta', { turnId, text: ae.delta });
+        } else if (ae.type === 'thinking_delta' && ae.delta) {
+          turnBuf.thinking += ae.delta;
+          this.emit('thought_delta', { turnId, text: ae.delta });
+        }
+        return;
+      }
+
+      if (event.type === 'tool_execution_start') {
+        const rec: RecordedToolCall = {
+          id: event.toolCallId,
+          name: event.toolName,
+          status: 'running',
+          inputPreview: JSON.stringify(event.args ?? {}).slice(0, 1200),
         };
-        const tApi = Date.now();
-        const res = await fetchFn(urls.chatCompletionsUrl, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${apiKey}`,
-            ...(urls.isOpenCode ? { 'x-opencode-session': `qq-companion-${this.opts.slot}` } : {}),
-          },
-          body: JSON.stringify(payload),
-          signal: abort.signal,
-        });
-        usage.apiDurationMs += Date.now() - tApi;
-        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!res.ok) {
-          const errObj = body.error as Record<string, unknown> | undefined;
-          throw new Error(String(errObj?.message ?? body.message ?? `HTTP ${res.status}`));
+        turnBuf.tools.set(event.toolCallId, rec);
+        this.emit('tool_call', { turnId, tool: { ...rec } });
+        return;
+      }
+
+      if (event.type === 'tool_execution_end') {
+        const existing = turnBuf.tools.get(event.toolCallId) ?? {
+          id: event.toolCallId,
+          name: event.toolName,
+          status: 'running',
+        };
+        existing.status = event.isError ? 'failed' : 'done';
+        if (event.isError) {
+          existing.error = extractResultErrorText(event.result).slice(0, 400);
         }
-        const u = (body.usage ?? {}) as Record<string, unknown>;
-        usage.inputTokens += Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
-        usage.outputTokens += Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
-        const detail = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
-        usage.cachedReadTokens += Number(detail.cached_tokens ?? 0) || 0;
-        const outDetail = (u.completion_tokens_details ?? {}) as Record<string, unknown>;
-        usage.reasoningTokens += Number(outDetail.reasoning_tokens ?? 0) || 0;
+        turnBuf.tools.set(event.toolCallId, existing);
+        this.emit('tool_update', { turnId, tool: { ...existing } });
+        return;
+      }
 
-        const choice = (Array.isArray(body.choices) ? body.choices[0] : {}) as Record<string, unknown>;
-        const msg = (choice?.message ?? {}) as Record<string, unknown>;
-        const reasoning = String(msg.reasoning_content ?? msg.reasoning ?? '').trim();
-        if (reasoning) {
-          turnBuf.thinking += (turnBuf.thinking ? '\n' : '') + reasoning;
-          this.emit('thought_delta', { turnId, text: reasoning });
+      if (event.type === 'message_end' && event.message.role === 'assistant') {
+        const am = event.message as AssistantMessage;
+        lastAssistantMsg = am;
+        modelCalls += 1;
+        const u = am.usage;
+        if (u) {
+          const stepInput = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+          usage.inputTokens += stepInput;
+          usage.cachedReadTokens += u.cacheRead || 0;
+          usage.outputTokens += u.output || 0;
+          usage.reasoningTokens += u.reasoning || 0;
+          usage.costUsdTicks += Math.round((u.cost?.total || 0) * 1e10);
+          if (stepInput > 0) lastStepInputTokens = stepInput;
         }
-        const content = typeof msg.content === 'string' ? msg.content : '';
-        const calls = Array.isArray(msg.tool_calls)
-          ? (msg.tool_calls as Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>)
-          : [];
-
-        workingMessages.push({
-          role: 'assistant',
-          content: content || null,
-          ...(calls.length ? { tool_calls: calls } : {}),
-        });
-
-        if (content) {
-          turnBuf.text += (turnBuf.text ? '\n' : '') + content;
-          this.emit('text_delta', { turnId, text: content });
-        }
-
-        if (!calls.length) {
-          stopReason = String(choice?.finish_reason ?? 'end_turn') === 'length' ? 'max_tokens' : 'end_turn';
-          break;
-        }
-
-        for (const call of calls) {
-          const callId = call.id || `tc-${Date.now()}-${turnBuf.tools.size}`;
-          const toolName = call.function?.name || 'unknown';
-          let parsedArgs: Record<string, unknown> = {};
-          try { parsedArgs = JSON.parse(call.function?.arguments || '{}') as Record<string, unknown>; } catch {}
-          const rec: RecordedToolCall = {
-            id: callId,
-            name: toolName,
-            status: 'running',
-            inputPreview: JSON.stringify(parsedArgs).slice(0, 1200),
-          };
-          turnBuf.tools.set(callId, rec);
-          this.emit('tool_call', { turnId, tool: rec });
-
-          let toolResult = '';
-          try {
-            toolResult = await this.executeToolCall(toolName, parsedArgs, trustTier);
-            rec.status = 'done';
-          } catch (err) {
-            rec.status = 'failed';
-            rec.error = (err instanceof Error ? err.message : String(err)).slice(0, 400);
-            toolResult = `错误：${rec.error}`;
-          }
-          this.emit('tool_update', { turnId, tool: { ...rec } });
-          workingMessages.push({
-            role: 'tool',
-            tool_call_id: callId,
-            name: toolName,
-            content: toolResult.slice(0, 24_000),
-          });
+        if (typeof am.durationMs === 'number' && am.durationMs > 0) {
+          usage.apiDurationMs += Math.round(am.durationMs);
         }
       }
-      if (trigger !== 'compact') {
-        this.history = workingMessages.slice(1);
+    });
+
+    const timeoutMs = Math.max(15_000, options.timeoutMs ?? 300_000);
+    const timer = setTimeout(() => {
+      this.activeCancelReason = 'timeout';
+      agent.abort();
+    }, timeoutMs);
+    timer.unref();
+
+    let stopReason = 'end_turn';
+    let errorText = '';
+
+    try {
+      await agent.prompt(wirePrompt);
+      const finalMsg = lastAssistantMsg as AssistantMessage | null;
+      const finalStop = finalMsg?.stopReason;
+      const cancelReason = this.activeCancelReason as 'none' | 'canceled' | 'timeout';
+      if (cancelReason === 'timeout') {
+        stopReason = 'error';
+        errorText = `请求超时 (${Math.round(timeoutMs / 1000)}s)`;
+      } else if (cancelReason === 'canceled' || finalStop === 'aborted') {
+        stopReason = 'canceled';
+      } else if (finalStop === 'error' || agent.state.errorMessage) {
+        stopReason = 'error';
+        errorText = finalMsg?.errorMessage || agent.state.errorMessage || '模型请求返回 error';
+      } else if (finalStop === 'length') {
+        stopReason = 'max_tokens';
+      } else {
+        stopReason = 'end_turn';
+      }
+
+      // Fallback extract final text/thinking if stream emitted complete blocks without deltas
+      if (!turnBuf.text && finalMsg) {
+        const texts = finalMsg.content
+          .filter((b): b is TextContent => b.type === 'text' && Boolean(b.text))
+          .map((b) => b.text);
+        if (texts.length) turnBuf.text = texts.join('\n');
+      }
+
+      if (trigger !== 'compact' && (stopReason === 'end_turn' || stopReason === 'max_tokens')) {
+        const conversational = agent.state.messages.filter(
+          (m): m is Exclude<Message, { role: 'system' }> =>
+            m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
+        );
+        this.history = conversational;
         this.saveHistory();
       }
     } catch (err) {
       errorText = err instanceof Error ? err.message : String(err);
-      stopReason = abort.signal.aborted && errorText !== 'timeout' ? 'canceled' : 'error';
+      const cancelReason = this.activeCancelReason as 'none' | 'canceled' | 'timeout';
+      stopReason = cancelReason === 'canceled' ? 'canceled' : 'error';
     } finally {
       clearTimeout(timer);
-      if (this.activeAbort === abort) this.activeAbort = null;
+      unsubscribe();
+      if (this.activeAgent === agent) this.activeAgent = null;
+      this.activeCancelReason = 'none';
     }
 
     const durationMs = Date.now() - startedAt;
@@ -664,10 +870,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     const thinkingText = turnBuf.thinking.trim();
     const toolCalls = [...turnBuf.tools.values()];
 
-    if (usage.inputTokens > 0) {
+    if (lastStepInputTokens > 0 || usage.inputTokens > 0) {
       this.context = {
         ...this.context,
-        tokens: Math.round(usage.inputTokens / Math.max(1, modelCalls)),
+        tokens: lastStepInputTokens || Math.round(usage.inputTokens / Math.max(1, modelCalls)),
         modelCalls,
         lastTurnInputTokens: usage.inputTokens,
         lastTurnCachedTokens: usage.cachedReadTokens,
@@ -703,7 +909,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         })
       : null;
 
-    if (carryingSummary && stopReason === 'end_turn') {
+    if (carryingSummary && (stopReason === 'end_turn' || stopReason === 'max_tokens')) {
       this.setPendingCarryover('');
     }
     this.emit('turn_end', { turnId, trigger, stopReason, errorText, durationMs, usage, record });
@@ -712,8 +918,9 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
   }
 
   async cancelTurn(): Promise<boolean> {
-    if (!this.activeAbort) return false;
-    this.activeAbort.abort(new Error('canceled'));
+    if (!this.activeAgent) return false;
+    this.activeCancelReason = 'canceled';
+    this.activeAgent.abort();
     return true;
   }
 
@@ -742,8 +949,11 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
   }
 
   stop(): void {
-    try { this.activeAbort?.abort(new Error('stopped')); } catch {}
-    this.activeAbort = null;
+    if (this.activeAgent) {
+      this.activeCancelReason = 'canceled';
+      try { this.activeAgent.abort(); } catch {}
+    }
+    this.activeAgent = null;
     this.closeMcpClients();
     this.activeTurnId = '';
     this.currentTurnBuffer = null;

@@ -161,9 +161,9 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
                 if (next === 'agy' && (!model || model.startsWith('grok'))) setModel('claude-opus-5-5-medium');
                 if (next === 'grok' && (!model || model.startsWith('claude') || model.startsWith('gemini'))) setModel('grok-4.7');
               }}>
-                <option value="grok">Grok ACP（grok agent stdio）</option>
+                <option value="native">Native（Pi 引擎 · 全协议零折叠推荐）</option>
                 <option value="agy">Antigravity CLI（agy · Claude Opus 5.5 / Gemini 4）</option>
-                <option value="native">Native API（内置零 CLI 多步工具循环）</option>
+                <option value="grok">Grok ACP（兼容旧版，可逐步弃用）</option>
               </select>
             </label>
             ${engine !== 'agy'

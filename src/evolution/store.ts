@@ -50,6 +50,7 @@ export interface DelegateTaskRow {
   id: number;
   title: string;
   prompt: string;
+  trustOrigin?: TrustTier;
   engine: BrainEngineId;
   model: string;
   cwd: string;
@@ -111,6 +112,7 @@ function mapDelegate(r: Record<string, unknown>): DelegateTaskRow {
     id: Number(r.id),
     title: String(r.title ?? ''),
     prompt: String(r.prompt ?? ''),
+    trustOrigin: r.trust_origin === 'external' ? 'external' : 'trusted',
     engine: (r.engine === 'agy' || r.engine === 'native' ? r.engine : 'grok') as BrainEngineId,
     model: String(r.model ?? ''),
     cwd: String(r.cwd ?? ''),
@@ -179,6 +181,7 @@ export class EvolutionStore {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
         prompt TEXT NOT NULL,
+        trust_origin TEXT NOT NULL DEFAULT 'trusted',
         engine TEXT NOT NULL DEFAULT 'agy',
         model TEXT NOT NULL DEFAULT '',
         cwd TEXT NOT NULL DEFAULT '',
@@ -196,7 +199,15 @@ export class EvolutionStore {
         value TEXT NOT NULL
       );
     `);
+    this.ensureColumn('delegate_tasks', 'trust_origin', "TEXT NOT NULL DEFAULT 'trusted'");
     this.markInterruptedDelegates();
+  }
+
+  private ensureColumn(table: string, col: string, ddl: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    }
   }
 
   private markInterruptedDelegates(): void {
@@ -425,6 +436,7 @@ export class EvolutionStore {
   createDelegateTask(input: {
     title: string;
     prompt: string;
+    trustOrigin?: TrustTier;
     engine: BrainEngineId;
     model: string;
     cwd: string;
@@ -432,14 +444,16 @@ export class EvolutionStore {
     conversationId?: string;
   }): DelegateTaskRow {
     const now = Date.now();
+    const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
     const info = this.db
       .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, engine, model, cwd, notify_target_key, conversation_id, status, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
       )
       .run(
         input.title.slice(0, 120),
         input.prompt.slice(0, 24_000),
+        trustOrigin,
         input.engine,
         input.model.slice(0, 120),
         input.cwd.slice(0, 400),
