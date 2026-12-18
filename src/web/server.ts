@@ -508,6 +508,12 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       }
 
       if (req.method === 'GET' && pathname === '/api/eval/turns') {
+        const turnId = Number(url.searchParams.get('id'));
+        if (turnId > 0) {
+          const item = deps.evalStore.getTurn(turnId);
+          sendJson(res, 200, { items: item ? [item] : [], stats: deps.evalStore.getStats() });
+          return;
+        }
         const result = deps.evalStore.listTurns({
           sessionId: url.searchParams.get('sessionId') || undefined,
           model: url.searchParams.get('model') || undefined,
@@ -580,6 +586,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (
         await handleLifeRoutes(req, res, url, {
+          memoryStore: deps.memoryStore,
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,

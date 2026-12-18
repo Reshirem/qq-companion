@@ -211,6 +211,12 @@ export class EvolutionStore {
     return row;
   }
 
+  lifeFeedback(): string {
+    return this.db.prepare(`SELECT title, progress_note FROM evolution_goals
+      WHERE source_scope = 'free_solo' AND status = 'completed' ORDER BY updated_at DESC LIMIT 3`)
+      .all().map(row => String(row.title).slice(0, 60) + ' 已完成 ' + String(row.progress_note).slice(0, 100)).join('\n');
+  }
+
   getGoal(id: number): EvolutionGoalRow | null {
     const raw = this.db.prepare('SELECT * FROM evolution_goals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return raw ? mapGoal(raw) : null;

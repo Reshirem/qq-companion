@@ -28,6 +28,12 @@ export interface DelegateTaskRow {
 
 export type RoutineRunStatus = '' | 'ok' | 'skipped' | 'error' | 'canceled';
 
+const initialSolo = {
+  nextAt: 0, reason: '', planned: false, failures: 0, startedAt: 0,
+  lastAt: 0, lastStatus: '' as RoutineRunStatus, lastSummary: '', lastError: '', lastEvalId: 0,
+};
+export type SoloState = typeof initialSolo;
+
 export interface LifeRoutineStateRow {
   id: LifeRoutineId;
   lastAutoDate: string;
@@ -288,6 +294,10 @@ export class LifeStore {
       );
       CREATE INDEX IF NOT EXISTS idx_thoughts_status_exp ON self_thoughts(status, expires_at);
 
+      CREATE TABLE IF NOT EXISTS free_solo (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS life_events (
+        id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, eval_id INTEGER
+      );
       CREATE TABLE IF NOT EXISTS self_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         status_text TEXT NOT NULL DEFAULT '',
@@ -382,6 +392,28 @@ export class LifeStore {
     this.db.close();
   }
 
+  getSolo(): SoloState {
+    const row = this.db.prepare('SELECT data FROM free_solo WHERE id=1').get();
+    return { ...initialSolo, ...(row ? JSON.parse(String(row.data)) : {}) };
+  }
+
+  saveSolo(change: Partial<SoloState>): SoloState {
+    const state = { ...this.getSolo(), ...change };
+    this.db.prepare('INSERT OR REPLACE INTO free_solo VALUES (1, ?)').run(JSON.stringify(state));
+    return state;
+  }
+
+  recordLife(kind: 'solo' | 'focus' | 'growth', summary: string, at: number, evalId = 0): void {
+    this.db.prepare('INSERT INTO life_events(at, kind, summary, eval_id) VALUES (?, ?, ?, ?)')
+      .run(at, kind, summary.slice(0, 800).toWellFormed(), evalId || null);
+  }
+
+  timeline(limit = 100) {
+    return this.db.prepare(`SELECT at, kind, summary, eval_id AS evalId FROM life_events
+      UNION ALL SELECT created_at, 'thought', summary, NULL FROM self_thoughts
+      ORDER BY 1 DESC LIMIT ?`).all(limit);
+  }
+
   getState(): SelfStateRecord {
     const row = this.db
       .prepare('SELECT status_text, focus, updated_by, updated_at FROM self_state WHERE id = 1')
@@ -414,6 +446,7 @@ export class LifeStore {
            updated_at = excluded.updated_at`,
       )
       .run(statusText, focus, updatedBy, now);
+    if (focus && focus !== prev.focus) this.recordLife('focus', focus, now);
     return { statusText, focus, updatedBy, updatedAt: now };
   }
 
@@ -578,6 +611,16 @@ export class LifeStore {
       .prepare('SELECT * FROM self_thoughts WHERE id = ?')
       .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
     return mapThought(row);
+  }
+
+  foregroundSummary(scope: string, ownerQQ: string, now = this.nowFn()): string {
+    const { focus, statusText, updatedAt } = this.getState();
+    const target = scope === 'webui' ? 'private:' + ownerQQ : scope;
+    const shares = this.db.prepare(`SELECT summary FROM self_thoughts WHERE
+      ((target_key = ? AND target_key <> '') OR (target_key = '' AND ? = 1)) AND status IN ('ready','sent','handed_off')
+      AND expires_at > ? ORDER BY created_at DESC LIMIT 2`).all(target, scope === 'webui' || (!!ownerQQ && scope === 'private:' + ownerQQ) ? 1 : 0, now);
+    return [focus && '近期关注 ' + focus, statusText && now - updatedAt < 6 * 3600000 && '近况 ' + statusText,
+      ...shares.map(r => '可聊的经历 ' + String(r.summary).slice(0, 180))].filter(Boolean).join('。');
   }
 
   getThought(id: number): SelfThoughtRow | null {
@@ -1116,7 +1159,7 @@ export function listWorkspaceFiles(workspaceDir: string): WorkspaceFileEntry[] {
   return out;
 }
 
-export function readWorkspaceFile(workspaceDir: string, relPath: string): { path: string; bytes: number; truncated: boolean; content: string } {
+export function readWorkspaceFile(workspaceDir: string, relPath: string, tail = false): { path: string; bytes: number; truncated: boolean; content: string } {
   if (!fs.existsSync(workspaceDir)) throw new Error('工作区目录尚未创建');
   const target = resolveInsideWorkspace(workspaceDir, relPath);
   const st = fs.statSync(target);
@@ -1125,7 +1168,7 @@ export function readWorkspaceFile(workspaceDir: string, relPath: string): { path
   try {
     const readLen = Math.min(st.size, MAX_WORKSPACE_PREVIEW_BYTES);
     const buf = Buffer.alloc(readLen);
-    fs.readSync(fd, buf, 0, readLen, 0);
+    fs.readSync(fd, buf, 0, readLen, tail ? st.size - readLen : 0);
     if (buf.includes(0)) throw new Error('不支持预览二进制文件');
     return {
       path: path.relative(fs.realpathSync(workspaceDir), target).replace(/\\/g, '/'),

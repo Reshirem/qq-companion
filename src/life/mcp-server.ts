@@ -9,7 +9,12 @@ const ROOT = process.env.QQ_COMPANION_ROOT
 const ACTOR = process.env.LIFE_MCP_ACTOR === 'solo' ? 'solo' : 'foreground';
 const callCompanionApi = createCompanionApiClient(ROOT);
 
+const origin = process.env.LIFE_ORIGIN || ACTOR;
 const TOOLS: readonly McpToolDef[] = [
+  ...(origin === 'free_solo' ? [{
+    name: 'self_next_solo', description: '安排下次独处，dueAt 为带时区的 ISO 时间，至少 15 分钟后。',
+    inputSchema: { type: 'object' as const, properties: { dueAt: { type: 'string' }, reason: { type: 'string' } }, required: ['dueAt'] },
+  }] : []),
   {
     name: 'self_state_get',
     description: '查看当下自记生活状态、待办预约、念头卡片与主动发话群白名单。',
@@ -137,12 +142,13 @@ async function callApi(
   return await callCompanionApi<Record<string, unknown>>(apiPath, {
     method: opts.method,
     body: opts.body,
-    headers: { 'x-mcp-actor': ACTOR },
+    headers: { 'x-mcp-actor': origin, 'x-life-target': process.env.LIFE_TARGET || '' },
     timeoutMs: opts.timeoutMs ?? 20_000,
   });
 }
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (origin === 'free_solo' && name === 'self_next_solo') return callApi('/api/life/solo/next', { method: 'POST', body: args });
   if (name === 'self_state_get') {
     const [status, intents, thoughts] = await Promise.all([
       callApi('/api/life/status'),

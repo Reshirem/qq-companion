@@ -174,7 +174,16 @@ export interface AutonomyRoutinesConfig {
   memory_consolidate: MemoryConsolidateRoutineConfig;
 }
 
+export interface FreeSoloConfig {
+  enabled: boolean;
+  minIntervalMin: number;
+  maxIntervalMin: number;
+  timeoutMin: number;
+  brain: BrainProfileConfig | null;
+}
+
 export interface AutonomyConfig {
+  freeSolo: FreeSoloConfig;
   proactiveAllowPrivate: boolean;
   proactiveAllowGroups: string[];
   proactiveCooldownMin: number;
@@ -404,6 +413,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
     timeoutMs: 25_000,
   },
   autonomy: {
+    freeSolo: { enabled: true, minIntervalMin: 180, maxIntervalMin: 360, timeoutMin: 30, brain: null },
     proactiveAllowPrivate: true,
     proactiveAllowGroups: [],
     proactiveCooldownMin: 180,
@@ -573,6 +583,19 @@ function normalizeBrainProfile(raw: unknown, fallback: BrainProfileConfig): Brai
   };
 }
 
+export function normalizeFreeSolo(raw: unknown, base = DEFAULT_CONFIG.autonomy.freeSolo): FreeSoloConfig {
+  const o = asObj(raw);
+  const minIntervalMin = clampInt(o.minIntervalMin, base.minIntervalMin, 15, 1440);
+  return {
+    enabled: typeof o.enabled === 'boolean' ? o.enabled : base.enabled,
+    minIntervalMin,
+    maxIntervalMin: clampInt(o.maxIntervalMin, Math.max(minIntervalMin, base.maxIntervalMin), minIntervalMin, 1440),
+    timeoutMin: clampInt(o.timeoutMin, base.timeoutMin, 1, 240),
+    brain: o.brain === undefined ? base.brain : str(asObj(o.brain).model)
+      ? normalizeBrainProfile(o.brain, DEFAULT_CONFIG.brain.foreground) : null,
+  };
+}
+
 export function loadConfig(rootDir: string): CompanionConfig {
   const raw = readJsonFile(path.join(rootDir, 'config.json')) ?? {};
   const rawGrok = asObj(raw.grok);
@@ -711,6 +734,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
       },
     },
     autonomy: {
+      freeSolo: normalizeFreeSolo(rawAuto.freeSolo),
       proactiveAllowPrivate: rawAuto.proactiveAllowPrivate !== false,
       proactiveAllowGroups: groupIdList(rawAuto.proactiveAllowGroups),
       proactiveCooldownMin: clampInt(rawAuto.proactiveCooldownMin, DEFAULT_CONFIG.autonomy.proactiveCooldownMin, 5, 1_440),
@@ -958,7 +982,7 @@ export function readRoleCard(
 export function buildSystemPrompt(
   rootDir: string,
   cfg: CompanionConfig,
-  options: { includeExtended?: boolean; extraAppendix?: string; corePromptRootDir?: string } = {},
+  options: { includeExtended?: boolean; extraAppendix?: string; corePromptRootDir?: string; coreOverride?: string } = {},
 ): {
   prompt: string;
   coreBytes: number;
@@ -978,6 +1002,7 @@ export function buildSystemPrompt(
   } catch {
     core = '你是下方角色卡所描述的角色，不是编程助手或客服界面。';
   }
+  core = options.coreOverride ?? core;
   const coreBytes = Buffer.byteLength(core, 'utf8');
   const roleName = cfg.activeRole.trim();
   const includeExtended = options.includeExtended !== false;

@@ -46,6 +46,8 @@ function resolveRequestTrust(req: IncomingMessage, scheduler?: AttentionSchedule
   sourceScope: string;
 } {
   const actorHeader = String(req.headers['x-mcp-actor'] ?? '').trim().toLowerCase();
+  if (actorHeader === 'external') return { actor: 'foreground', trustTier: 'external', sourceScope: String(req.headers['x-life-target'] || 'external') };
+  if (actorHeader === 'free_solo' || actorHeader === 'solo') return { actor: 'foreground', trustTier: 'trusted', sourceScope: actorHeader };
   if (actorHeader === 'evolution') {
     return { actor: 'evolution', trustTier: 'trusted', sourceScope: 'evolution' };
   }
@@ -433,7 +435,7 @@ export async function handleSystemRoutes(
       text: typeof body.text === 'string' ? body.text : '',
       kind: (body.kind as EvolutionGoalKind) || 'explore',
       trustOrigin: trust.trustTier,
-      sourceScope: typeof body.sourceScope === 'string' && body.sourceScope.trim() ? body.sourceScope.trim() : trust.sourceScope,
+      sourceScope: trust.sourceScope,
       priority: body.priority !== undefined ? Number(body.priority) : undefined,
       hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',

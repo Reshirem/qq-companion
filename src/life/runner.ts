@@ -1,3 +1,4 @@
+import { SOLO_CORE, soloContext } from './solo.ts';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -49,12 +50,17 @@ export interface LifeRunnerOptions {
   onThoughtsReady?: (count: number) => void;
   onDelegateFinished?: (task: DelegateTaskRow) => void;
   now?: () => number;
+  foregroundBusy?: () => boolean;
+  getGrowthFeedback?: () => string;
+  random?: () => number;
   tickMs?: number;
 }
 
 export interface LifeRunnerStatusSnapshot {
   runningRoutine: boolean;
-  routineKind: 'solo_intent' | 'memory_consolidate' | '';
+  solo: ReturnType<LifeStore['getSolo']>;
+  live?: { text: string; tools: string[] };
+  routineKind: 'free_solo' | 'solo_intent' | 'memory_consolidate' | '';
   routineReason: string;
   runningDelegates: number;
   effectiveDelegateBrain: BrainProfileConfig;
@@ -85,7 +91,8 @@ const SOLO_INTENT_ADDENDUM = `
  * Independent runner for Life & Memory background work:
  * 1. Daily async subagent delegation (`self_delegate` / `delegate_tasks`)
  * 2. Due `solo` self-intents (`self_intents`)
- * 3. Daily `04:00` memory consolidation routine (`memory_consolidate`)
+ * 3. Free personal time with durable next wake and optional follow-up
+ * 4. Daily `04:00` memory consolidation routine (`memory_consolidate`)
  *
  * Completely decoupled from `EvolutionRunner` so pausing, quota-gating, or long worktree
  * coding in Self-Evolution never blocks daily investigations, solo reminders, or memory cleanup.
@@ -132,12 +139,23 @@ export class LifeRunner extends EventEmitter {
 
   getStatus(): LifeRunnerStatusSnapshot {
     return {
+      solo: this.opts.lifeStore.getSolo(),
+      live: this.liveSolo(),
       runningRoutine: this.routineRunning,
       routineKind: this.routineKind,
       routineReason: this.routineReason,
       runningDelegates: this.activeDelegates.size,
       effectiveDelegateBrain: this.getDefaultDelegateProfile(),
     };
+  }
+
+  private liveSolo() {
+    if (this.routineKind !== 'free_solo') return;
+    const active = this.activeRoutineBrain?.getActiveTurn?.();
+    if (!active) return;
+    const text = active.text.slice(-3000);
+    return { text: checkKnownSecretLeak(text, this.opts.getSecrets?.() ?? []).ok ? text : '内容已隐藏',
+      tools: active.tools.slice(-20).map(t => t.name + ' · ' + t.status) };
   }
 
   emitStatus(): void {
@@ -149,6 +167,9 @@ export class LifeRunner extends EventEmitter {
     this.started = true;
     this.stopped = false;
     ensureWorkspaceScaffold(path.join(this.opts.rootDir, 'state', 'workspace'));
+    const solo = this.opts.lifeStore.getSolo();
+    if (!solo.nextAt) this.resetNaturalWake();
+    if (solo.startedAt) this.opts.lifeStore.saveSolo({ startedAt: 0, lastStatus: 'canceled', lastError: '运行时重启' });
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, this.tickMs);
@@ -171,6 +192,11 @@ export class LifeRunner extends EventEmitter {
       clearTimeout(this.bootTimer);
       this.bootTimer = null;
     }
+    if (this.routineKind === 'free_solo') {
+      const current = this.opts.lifeStore.getSolo();
+      this.opts.lifeStore.saveSolo({ startedAt: 0, lastStatus: 'canceled', lastError: '运行时停止' });
+      if (!current.planned) this.resetNaturalWake();
+    }
     this.routineCanceling = true;
     try { this.activeRoutineAbort?.abort(new Error('stopped')); } catch {}
     try { this.activeRoutineBrain?.stop(); } catch {}
@@ -191,11 +217,12 @@ export class LifeRunner extends EventEmitter {
     if (!this.routineRunning) return false;
     this.routineCanceling = true;
     try { this.activeRoutineAbort?.abort(new Error('canceled')); } catch {}
-    if (this.activeRoutineBrain) {
-      try { await this.activeRoutineBrain.cancelTurn(); } catch {}
-      try { this.activeRoutineBrain.stop(); } catch {}
+    const brain = this.activeRoutineBrain;
+    if (brain) {
+      try { await brain.cancelTurn(); } catch {}
+      try { brain.stop(); } catch {}
     }
-    this.emitStatus();
+    if (!this.stopped) this.emitStatus();
     return true;
   }
 
@@ -254,7 +281,7 @@ export class LifeRunner extends EventEmitter {
     // 1. Due explicit solo intents from Life & Memory
     const dueIntent = this.opts.lifeStore.claimNextDueIntent({ soloOnly: true, nowMs: now });
     if (dueIntent) {
-      void this.runSoloIntent(dueIntent);
+      void this.runSolo(dueIntent);
       return;
     }
 
@@ -264,7 +291,7 @@ export class LifeRunner extends EventEmitter {
     if (isRoutineDueToday(memCfg, memState.lastAutoDate, now)) {
       this.opts.lifeStore.markRoutineAutoDate('memory_consolidate', formatLocalDateKey(now));
       void this.runMemoryConsolidateNow('auto');
-    }
+    } else this.startFreeSolo(false);
   }
 
   async startDelegate(input: {
@@ -330,7 +357,7 @@ export class LifeRunner extends EventEmitter {
       includeExtended: false,
       extraAppendix: this.resolveSkillIndexAppendix(),
     });
-    const mcp = this.opts.getMcpSnapshot('delegate');
+    const mcp = this.backgroundTools(task.trustOrigin === 'external' ? 'external' : 'solo', task.notifyTargetKey);
     const brain = this.opts.brainManager.createEphemeralBrain({
       profile,
       slot: `delegate-${task.id}`,
@@ -367,7 +394,7 @@ export class LifeRunner extends EventEmitter {
       await brain.start({ resetSession: !task.conversationId });
       const res = await brain.sendPrompt(wirePrompt, {
         trigger: 'delegate',
-        trustTier: 'trusted',
+        trustTier: task.trustOrigin ?? 'external',
         timeoutMs: cfg.evolution.timeoutMs,
       });
       summary = res.text.trim() || '任务已完成';
@@ -403,86 +430,125 @@ export class LifeRunner extends EventEmitter {
     }
   }
 
-  private async runSoloIntent(intent: SelfIntentRow): Promise<void> {
-    if (this.routineRunning || this.stopped) return;
-    const cfg = this.opts.getConfig();
-    const resolved = await this.resolveDelegateBrain();
-    if (!resolved.ok || this.stopped || this.routineRunning) {
-      if (!this.stopped && !resolved.ok) {
-        try { this.opts.lifeStore.updateIntentStatus(intent.id, 'expired'); } catch {}
-      }
-      return;
-    }
+  resetNaturalWake(): void {
+    const { minIntervalMin, maxIntervalMin } = this.opts.getConfig().autonomy.freeSolo;
+    const min = minIntervalMin + (this.opts.random ?? Math.random)() * (maxIntervalMin - minIntervalMin);
+    this.opts.lifeStore.saveSolo({ nextAt: this.nowFn() + Math.round(min * 60000), reason: '自然醒', planned: false });
+  }
 
-    const t0 = this.nowFn();
+  planNextSolo(dueAt: number, reason: string) {
+    if (this.routineKind !== 'free_solo' || this.routineCanceling || !this.activeRoutineBrain) throw Error('当前没有自由独处');
+    if (!Number.isSafeInteger(dueAt) || dueAt < this.nowFn() + 900000 || dueAt > 8640000000000000) throw Error('请安排在至少 15 分钟后');
+    const next = { nextAt: dueAt, reason: reason.trim().slice(0, 160) || '自己安排', planned: true };
+    this.opts.lifeStore.saveSolo(next);
+    this.emitStatus();
+    return next;
+  }
+
+  startFreeSolo(manual = true): boolean {
+    const cfg = this.opts.getConfig();
+    if (!this.started || this.stopped || this.routineRunning || this.opts.foregroundBusy?.()) return false;
+    const now = this.nowFn();
+    const store = this.opts.lifeStore;
+    if (manual) {
+      if (store.listIntents({ status: 'pending', kind: 'solo', limit: 1 })[0]?.dueAt <= now ||
+        isRoutineDueToday(cfg.autonomy.routines.memory_consolidate, store.getRoutineState('memory_consolidate').lastAutoDate, now)) return false;
+    } else if (!cfg.autonomy.freeSolo.enabled || store.getSolo().nextAt > now) return false;
+    void this.runSolo(null, manual);
+    return true;
+  }
+
+  private async runSolo(intent: SelfIntentRow | null, manual = false): Promise<void> {
+    const cfg = this.opts.getConfig();
+    const store = this.opts.lifeStore;
+    const start = this.nowFn();
+    const prev = store.getSolo();
+    const trusted = !intent || intent.allowAgy;
     this.routineRunning = true;
     this.routineCanceling = false;
-    this.routineKind = 'solo_intent';
-    this.routineReason = `到期自预约：${intent.title}`;
+    this.routineKind = intent ? 'solo_intent' : 'free_solo';
+    this.routineReason = intent ? '到期自预约：' + intent.title : manual ? '手动独处' : prev.reason;
+    if (!intent) store.saveSolo({ startedAt: start, planned: manual && prev.planned && prev.nextAt > start });
     this.emitStatus();
 
-    const beforeReadyIds = new Set(
-      this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: t0 }).map((t) => t.id),
-    );
-    const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
-      includeExtended: false,
-      extraAppendix: this.resolveSkillIndexAppendix(),
-    });
-    const mcp = this.opts.getMcpSnapshot('delegate');
-    const brain = this.opts.brainManager.createEphemeralBrain({
-      profile: resolved.profile,
-      slot: 'life-solo',
-      cwd: this.opts.rootDir,
-      systemPrompt: `${promptInfo.prompt}${SOLO_INTENT_ADDENDUM}`,
-      roleName: promptInfo.roleName,
-      mcpServers: mcp.mcpServers,
-      skills: mcp.skills,
-      trustedExtensionIds: mcp.trustedExtensionIds,
-    });
-    this.activeRoutineBrain = brain;
-
+    let status: RoutineRunStatus = 'error';
+    let summary = '';
+    let error = '';
+    let liveTimer: NodeJS.Timeout | undefined;
+    let evalId = 0;
     try {
-      await brain.start({ resetSession: true });
-      const wsFiles = listWorkspaceFiles(path.join(this.opts.rootDir, 'state', 'workspace')).map((f) => f.path);
-      const wakePrompt = [
-        `【后台独处预约 #${intent.id}｜${formatLocalClockLabel(t0)}】`,
-        `标题：${intent.title}`,
-        ...(intent.reason ? [`说明：${intent.reason}`] : []),
-        ...(intent.targetKey ? [`来源会话：${intent.targetKey}（完成后可建一条 inMinutes=0 的 reminder 交回前台回报）`] : []),
-        ...(wsFiles.length ? [`工作区文件：${wsFiles.slice(0, 15).join(', ')}`] : []),
-      ].join('\n');
-      const res = await brain.sendPrompt(wakePrompt, {
-        trigger: 'solo-life',
-        trustTier: 'trusted',
-        timeoutMs: cfg.evolution.timeoutMs,
+      const resolved = await this.resolveDelegateBrain({ override: !intent ? cfg.autonomy.freeSolo.brain ?? undefined : undefined });
+      if (this.stopped || this.routineCanceling) return;
+      if (!resolved.ok) throw Error(resolved.reason);
+      const dir = path.join(this.opts.rootDir, 'state', 'workspace');
+      const info = buildSystemPrompt(this.opts.rootDir, cfg, {
+        includeExtended: false, extraAppendix: this.resolveSkillIndexAppendix(),
+        coreOverride: intent ? undefined : SOLO_CORE,
       });
-      if (!this.stopped) {
-        if (res.stopReason === 'error') {
-          this.opts.lifeStore.updateIntentStatus(intent.id, 'expired');
-        } else if (!this.routineCanceling && res.stopReason !== 'canceled') {
-          this.opts.lifeStore.updateIntentStatus(intent.id, 'done');
-        }
+      const mcp = this.backgroundTools(intent ? trusted ? 'solo' : 'external' : 'free_solo', intent?.targetKey);
+      const brain = this.opts.brainManager.createEphemeralBrain({
+        ...mcp, profile: resolved.profile, slot: intent ? 'life-solo' : 'free-solo',
+        cwd: dir, roleName: info.roleName, systemPrompt: info.prompt + (intent ? SOLO_INTENT_ADDENDUM : ''),
+      });
+      this.activeRoutineBrain = brain;
+      await brain.start({ resetSession: true });
+      if (this.stopped || this.routineCanceling) return;
+      const prompt = intent ? [
+        '【预约活动 #' + intent.id + '】' + formatLocalClockLabel(start),
+        '标题：' + intent.title, '来源：' + (intent.targetKey || intent.createdBy), '说明：' + intent.reason,
+        trusted ? '书桌：' + listWorkspaceFiles(dir).slice(0, 15).map(f => f.path).join('、') : '',
+      ].join('\n') : soloContext(store, dir, cfg, start, this.opts.getGrowthFeedback?.(), this.routineReason);
+      if (!intent) {
+        liveTimer = setInterval(() => { if (!this.stopped) this.emitStatus(); }, 1200);
+        liveTimer.unref();
       }
-    } catch {
-      if (!this.routineCanceling && !this.stopped) {
-        try { this.opts.lifeStore.updateIntentStatus(intent.id, 'expired'); } catch {}
-      }
+      const result = await brain.sendPrompt(prompt, {
+        trigger: intent ? 'solo-life' : 'free-solo', trustTier: trusted ? 'trusted' : 'external',
+        timeoutMs: intent ? cfg.evolution.timeoutMs : cfg.autonomy.freeSolo.timeoutMin * 60000,
+      });
+      evalId = result.record?.id ?? 0;
+      if (/^(error|timeout|failed)$/.test(result.stopReason)) throw Error(result.record?.errorText || result.stopReason);
+      status = /^cancel/.test(result.stopReason) ? 'canceled' : 'ok';
+      summary = result.text.trim().slice(0, 800).toWellFormed();
+      if (!checkKnownSecretLeak(summary, this.opts.getSecrets?.() ?? []).ok) summary = '内容已隐藏';
+    } catch (e) {
+      error = String(e).slice(0, 400);
+      if (!checkKnownSecretLeak(error, this.opts.getSecrets?.() ?? []).ok) error = '独处失败';
     } finally {
-      try { brain.stop(); } catch {}
-      if (this.activeRoutineBrain === brain) this.activeRoutineBrain = null;
-      this.routineRunning = false;
-      this.routineCanceling = false;
+      clearInterval(liveTimer);
+      try { this.activeRoutineBrain?.stop(); } catch {}
+      this.activeRoutineBrain = null;
+      if (this.routineCanceling) status = 'canceled';
+      this.routineRunning = this.routineCanceling = false;
       this.routineKind = '';
       this.routineReason = '';
       if (!this.stopped) {
-        const afterReady = this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: this.nowFn() });
-        const createdThoughts = afterReady.filter((t) => !beforeReadyIds.has(t.id)).length;
-        if (createdThoughts > 0) {
-          try { this.opts.onThoughtsReady?.(createdThoughts); } catch {}
+        const now = this.nowFn();
+        if (intent) store.updateIntentStatus(intent.id, status === 'ok' ? 'done' : status === 'canceled' ? 'canceled' : 'expired');
+        else {
+          const failures = status === 'error' ? prev.failures + 1 : 0;
+          const state = store.saveSolo({ startedAt: 0, lastAt: now, lastStatus: status, failures,
+            lastError: failures ? error : '', lastSummary: summary, lastEvalId: evalId });
+          if (failures) {
+            const retry = now + Math.min(360, 15 * 2 ** (failures - 1)) * 60000;
+            if (!state.planned || state.nextAt < retry) store.saveSolo({ nextAt: retry, planned: false, reason: '失败后重试' });
+          } else if (!state.planned) this.resetNaturalWake();
+          store.recordLife('solo', status === 'ok' ? summary || '安静休息' : failures ? error : '已中止', now, evalId);
         }
         this.emitStatus();
+        if (store.listThoughts({ status: 'ready', nowMs: now, limit: 1 }).length) this.opts.onThoughtsReady?.(1);
       }
     }
+  }
+
+  private backgroundTools(actor: 'free_solo' | 'solo' | 'external', target = '') {
+    const snap = this.opts.getMcpSnapshot('delegate');
+    const mcpServers = { ...snap.mcpServers };
+    for (const key of ['life', 'system']) {
+      const entry = mcpServers[key];
+      if (entry) mcpServers[key] = { ...entry, env: { ...entry.env, LIFE_ORIGIN: actor, LIFE_TARGET: target } };
+    }
+    return { ...snap, mcpServers };
   }
 
   private invokeRoutineModel(routineCfg: LifeRoutineScheduleConfig): RoutineInvokeFn {

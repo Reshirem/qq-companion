@@ -126,6 +126,7 @@ const runtime = new BrainManager({
   rootDir: ROOT,
   getConfig: () => config,
   getMcpSnapshot,
+  getLifeContext: scope => lifeStore.foregroundSummary(scope, config.qq.ownerQQ),
   initialPrompt,
   gitCommit,
   sessions: savedState.sessions,
@@ -238,6 +239,11 @@ const lifeRunner = new LifeRunner({
   qqChannel,
   evalStore,
   onThoughtsReady: () => scheduler.notifyProactiveReady(),
+  getGrowthFeedback: () => evolutionStore.lifeFeedback(),
+  foregroundBusy: () => {
+    const s = scheduler.getStatus();
+    return runtime.getStatus().state === 'busy' || s.flushing || (!s.sleeping && s.pendingCount > 0);
+  },
   onDelegateFinished: (task) => scheduler.enqueueDelegateCompletion(task),
 });
 

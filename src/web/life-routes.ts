@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { MemoryStore } from '../memory/store.ts';
+import { reviewSelf } from '../life/memory-review.ts';
 import path from 'node:path';
 import {
+  normalizeFreeSolo,
   HHMM_RE,
   normalizeBrainEngineId,
   normalizeOptionalEffort,
@@ -30,6 +33,7 @@ export interface LifeRouteContext {
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
   evalStore?: EvalStore;
+  memoryStore?: MemoryStore;
   lifeStore?: LifeStore;
   lifeRunner?: LifeRunner;
   qqChannel?: QQChannel;
@@ -111,6 +115,7 @@ export function buildLifeStatusSnapshot(deps: {
   const memCfg = cfg.autonomy.routines.memory_consolidate;
   const runnerStatus = deps.lifeRunner?.getStatus() ?? null;
   return {
+    freeSolo: cfg.autonomy.freeSolo,
     memoryRoutine: {
       id: 'memory_consolidate',
       label: '夜间爬楼与记忆整理',
@@ -146,6 +151,38 @@ export async function handleLifeRoutes(
 
   if (!ctx.lifeStore) {
     ctx.sendJson(res, 503, { error: '生活账本未初始化' });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/life/memory-review' && ctx.memoryStore) {
+    const body = await ctx.readJsonBody(req);
+    try {
+      const result = reviewSelf(ctx.memoryStore, body.apply === true ? {
+        revision: String(body.revision), lines: Array.isArray(body.lines) ? body.lines.map(Number) : [],
+      } : undefined);
+      ctx.sendJson(res, 200, result);
+    } catch (e) { ctx.sendJson(res, 409, { error: String(e) }); }
+    return true;
+  }
+  const actor = req.headers['x-mcp-actor'];
+  const external = actor === 'external' || (actor === 'foreground' && ctx.scheduler?.getActiveTrustTier() === 'external');
+  const source = actor === 'external' ? String(req.headers['x-life-target'] || '') : ctx.scheduler?.getActiveSourceScope();
+  if (req.method === 'GET' && pathname === '/api/life/timeline') {
+    ctx.sendJson(res, 200, { items: ctx.lifeStore.timeline() });
+    return true;
+  }
+  if (req.method === 'POST' && ['/api/life/solo/run', '/api/life/solo/cancel', '/api/life/solo/next'].includes(pathname) && ctx.lifeRunner) {
+    if (pathname.endsWith('/next') && actor === 'free_solo') {
+      const body = await ctx.readJsonBody(req);
+      try {
+        ctx.sendJson(res, 200, ctx.lifeRunner.planNextSolo(Date.parse(String(body.dueAt)), String(body.reason || '')));
+      } catch (e) { ctx.sendJson(res, 400, { error: String(e) }); }
+      return true;
+    }
+    if (actor) { ctx.sendJson(res, 403, { error: '仅可在控制台手动操作' }); return true; }
+    const ok = pathname.endsWith('/run') ? ctx.lifeRunner.startFreeSolo()
+      : pathname.endsWith('/cancel') && ctx.lifeRunner.getStatus().routineKind === 'free_solo' && await ctx.lifeRunner.cancelRoutine();
+    ctx.sendJson(res, ok ? 200 : 409, ok ? { ok } : { error: '当前忙碌、有到期任务或没有正在独处的会话' });
     return true;
   }
 
@@ -201,6 +238,7 @@ export async function handleLifeRoutes(
     }
 
     const nextAutonomy: AutonomyConfig = {
+      freeSolo: normalizeFreeSolo(body.freeSolo, prev.freeSolo),
       proactiveAllowPrivate: typeof body.proactiveAllowPrivate === 'boolean' ? body.proactiveAllowPrivate : prev.proactiveAllowPrivate,
       proactiveAllowGroups,
       proactiveCooldownMin: clampInt(body.proactiveCooldownMin, prev.proactiveCooldownMin, 5, 1_440),
@@ -234,6 +272,9 @@ export async function handleLifeRoutes(
 
     saveConfig(ctx.rootDir, nextCfg);
     ctx.setConfig(nextCfg);
+    const solo = ctx.lifeStore.getSolo();
+    if (!solo.planned && !solo.failures && (prev.freeSolo.minIntervalMin !== nextAutonomy.freeSolo.minIntervalMin ||
+      prev.freeSolo.maxIntervalMin !== nextAutonomy.freeSolo.maxIntervalMin)) ctx.lifeRunner?.resetNaturalWake();
     ctx.onLifeChange?.();
     ctx.sendJson(res, 200, {
       ok: true,
@@ -278,13 +319,13 @@ export async function handleLifeRoutes(
   if (req.method === 'POST' && pathname === '/api/life/intents') {
     const body = await ctx.readJsonBody(req);
     const createdBy: LifeActor = typeof body.createdBy === 'string' ? (body.createdBy as LifeActor) : 'webui';
-    const allowAgy = createdBy === 'foreground' ? (ctx.scheduler ? ctx.scheduler.isCurrentTurnOwnerAuthorized() : true) : true;
+    const allowAgy = !external && (createdBy !== 'foreground' || (ctx.scheduler?.isCurrentTurnOwnerAuthorized() ?? true));
     try {
       const item = ctx.lifeStore.createIntent({
         kind: typeof body.kind === 'string' ? body.kind : 'reminder',
         title: String(body.title ?? ''),
         reason: typeof body.reason === 'string' ? body.reason : '',
-        targetKey: typeof body.targetKey === 'string' ? body.targetKey : '',
+        targetKey: external ? source || '' : typeof body.targetKey === 'string' ? body.targetKey : '',
         allowAgy,
         dueAt: typeof body.dueAt === 'string' || typeof body.dueAt === 'number' ? body.dueAt : undefined,
         inMinutes: body.inMinutes !== undefined && body.inMinutes !== null && body.inMinutes !== '' ? Number(body.inMinutes) : undefined,
@@ -349,7 +390,7 @@ export async function handleLifeRoutes(
       const item = ctx.lifeStore.pushThought({
         kind: typeof body.kind === 'string' ? body.kind : 'share',
         summary: String(body.summary ?? ''),
-        targetKey: typeof body.targetKey === 'string' ? body.targetKey : '',
+        targetKey: external ? source || '' : typeof body.targetKey === 'string' ? body.targetKey : '',
         mood: typeof body.mood === 'string' ? body.mood : '',
         ttlHours: body.ttlHours !== undefined && body.ttlHours !== null && body.ttlHours !== '' ? Number(body.ttlHours) : undefined,
         defaultTtlHours: cfg.autonomy.defaultThoughtTtlHours,
@@ -418,10 +459,8 @@ export async function handleLifeRoutes(
       ctx.sendJson(res, 503, { error: '生活后台委派引擎未初始化' });
       return true;
     }
-    const actorHeader = String(req.headers['x-mcp-actor'] ?? '').trim().toLowerCase();
-    const isForegroundMcp = actorHeader === 'foreground';
-    const trustTier: TrustTier = isForegroundMcp ? (ctx.scheduler?.getActiveTrustTier() ?? 'trusted') : 'trusted';
-    const sourceScope = isForegroundMcp ? (ctx.scheduler?.getActiveSourceScope() || 'webui') : 'webui';
+    const trustTier: TrustTier = external ? 'external' : 'trusted';
+    const sourceScope = external || actor === 'foreground' ? source || '' : 'webui';
     const isExternal = trustTier === 'external';
     const body = await ctx.readJsonBody(req);
     const notifyTargetKey = isExternal

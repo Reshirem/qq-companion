@@ -320,7 +320,7 @@ test('EvalStore.countRecentErrorsSince can exclude normal-completion background 
   };
   const add = (
     turnId: string,
-    trigger: 'qq-p1' | 'qq-p3' | 'webui' | 'evolution' | 'delegate' | 'solo-life',
+    trigger: 'qq-p1' | 'qq-p3' | 'webui' | 'evolution' | 'delegate' | 'solo-life' | 'free-solo',
     opts: { stopReason?: string; errorText?: string; toolFailed?: boolean } = {},
   ) =>
     store.recordTurn({
@@ -359,5 +359,8 @@ test('EvalStore.countRecentErrorsSince can exclude normal-completion background 
   assert.equal(store.countRecentErrorsSince(0), 6);
   assert.equal(store.countRecentErrorsSince(0, { excludeBackgroundToolOnly: true }), 3);
 
+  add('own', 'free-solo');
+  add('chat', 'webui');
+  assert.deepEqual(store.listSelfTurnsSince(0).map(t => t.turnId), ['bg-solo-tool', 'own', 'chat']);
   store.close();
 });

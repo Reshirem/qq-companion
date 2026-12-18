@@ -79,6 +79,13 @@
     }
   },
   "autonomy": {
+    "freeSolo": {
+      "enabled": true,
+      "minIntervalMin": 180,
+      "maxIntervalMin": 360,
+      "timeoutMin": 30,
+      "brain": null
+    },
     "proactiveAllowPrivate": true,
     "proactiveAllowGroups": [],
     "proactiveCooldownMin": 180,

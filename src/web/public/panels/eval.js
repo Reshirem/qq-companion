@@ -148,7 +148,7 @@ export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSav
   `;
 }
 
-export function EvalPanel({ onError }) {
+export function EvalPanel({ onError, initialId }) {
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState({ totalTurns: 0, byModel: [] });
   const [selectedId, setSelectedId] = useState(null);
@@ -156,7 +156,7 @@ export function EvalPanel({ onError }) {
   const [noteDraft, setNoteDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
-  async function load(nextFilter = filter) {
+  async function load(nextFilter = filter, id = null) {
     const qs = new URLSearchParams();
     if (nextFilter.model) qs.set('model', nextFilter.model);
     if (nextFilter.trigger) qs.set('trigger', nextFilter.trigger);
@@ -164,6 +164,7 @@ export function EvalPanel({ onError }) {
     if (nextFilter.reviewTag) qs.set('reviewTag', nextFilter.reviewTag);
     if (nextFilter.q.trim()) qs.set('q', nextFilter.q.trim());
     qs.set('limit', '100');
+    if (id) qs.set('id', String(id));
     try {
       const data = await apiFetch(`/api/eval/turns?${qs.toString()}`);
       setItems(data.items || []);
@@ -177,7 +178,7 @@ export function EvalPanel({ onError }) {
     }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(filter, initialId); }, [initialId]);
 
   const selected = items.find((x) => x.id === selectedId) || null;
 

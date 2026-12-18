@@ -29,6 +29,7 @@ export interface SystemPromptBundle {
 }
 
 export interface BrainTurnOptions {
+  lifeScope?: string;
   trigger?: EvalTrigger;
   trustTier?: TrustTier;
   timeoutMs?: number;

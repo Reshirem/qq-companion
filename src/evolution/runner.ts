@@ -527,7 +527,7 @@ export class EvolutionRunner extends EventEmitter {
         if (g.nextStep) lines.push(`  下一步：${g.nextStep.slice(0, 260)}`);
       }
     } else {
-      lines.push('', '## 当前暂无排队目标', '请调用 `sys_eval_query` 复盘近期真实表现、排查潜伏异常，或结合自身兴趣与专机能力主动立项新目标（如编写新的 `extensions/` 器官、优化交互体验或推进个人作品）。若一切健康且暂无想做的事，可安静收尾并 `pace="idle"` 休息。');
+      lines.push('', '## 当前暂无排队目标', '请调用 `sys_eval_query` 复盘真实缺陷、能力短板或推进已有改进。兴趣探索和个人作品留给自主生活，无需立项时可用 `pace="idle"` 休息。');
     }
 
     if (recentRuns.length) {

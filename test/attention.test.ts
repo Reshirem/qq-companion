@@ -72,6 +72,11 @@ function makeEvent(overrides: Partial<IncomingQQEvent> = {}): IncomingQQEvent {
   };
 }
 
+async function waitForWake(ready: () => boolean) {
+  const end = Date.now() + 2000;
+  while (!ready() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+}
+
 test('formatMetadataWakePrompt contains only metadata and never embeds chat body', () => {
   const prompt = formatMetadataWakePrompt([
     { key: 'group:88888', priority: 1, reason: 'atMention', userId: '20002', messageId: '7001', seq: 2, unreadCount: 3, at: 1 },
@@ -318,7 +323,7 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
 
   // Case 1: Only unread image (id:new-img) should be passed; old-img and new-vid must be excluded.
   channel.emit('incoming', makeEvent({ seq: 1, unreadCount: 2 }));
-  await new Promise((r) => setTimeout(r, 110));
+  await waitForWake(() => runtime.prompts.length >= 1);
   assert.deepEqual(fetchedIds, [['id:new-img']]);
   assert.equal(gateCalls, 1);
   assert.equal(runtime.prompts.length, 1);
@@ -335,7 +340,7 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
     ],
   });
   channel.emit('incoming', makeEvent({ seq: 2, unreadCount: 3 }));
-  await new Promise((r) => setTimeout(r, 110));
+  await waitForWake(() => runtime.prompts.length >= 2);
   assert.deepEqual(fetchedIds, [['id:new-img']]);
   assert.equal(gateCalls, 2);
 
@@ -1137,7 +1142,7 @@ test('AttentionScheduler carries rolling group summary across turns, protects it
     ctxUnread = 3;
     channel.unread.set('group:60003', 3);
     channel.emit('incoming', makeEvent({ key: 'group:60003', userId: '20002', directWakeReason: null, seq: 4, messageId: 'm4', unreadCount: 3 }));
-    await new Promise((r) => setTimeout(r, 80));
+    await waitForWake(() => runtime.prompts.length >= 1);
     assert.equal(runtime.prompts.length, 1);
     assert.ok(runtime.prompts[0].text.includes('这会儿还在聊：群友在讨论自搭小游戏网页房间并问技术细节'));
 

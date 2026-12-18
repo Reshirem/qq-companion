@@ -37,7 +37,7 @@ export interface QueuedWake {
 
 export interface RuntimeLike {
   getStatus(): Pick<AcpStatusSnapshot, 'state' | 'roleName'> & { context?: { tokens: number } };
-  sendPrompt(text: string, options?: { trigger?: EvalTrigger; trustTier?: TrustTier; timeoutMs?: number }): Promise<unknown>;
+  sendPrompt(text: string, options?: { lifeScope?: string; trigger?: EvalTrigger; trustTier?: TrustTier; timeoutMs?: number }): Promise<unknown>;
   compact?(guidance: string): Promise<unknown>;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -971,7 +971,7 @@ export class AttentionScheduler extends EventEmitter {
 
     let failed = false;
     try {
-      const res = (await this.runtime.sendPrompt(prompt, { trigger, trustTier })) as { stopReason?: string; errorText?: string } | undefined;
+      const res = (await this.runtime.sendPrompt(prompt, { trigger, trustTier, lifeScope: batch.length === 1 ? batch[0].key : '' })) as { stopReason?: string; errorText?: string } | undefined;
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
       if (stopReason === 'error') {
         throw new Error(res?.errorText || '模型请求返回 error');
@@ -1171,7 +1171,7 @@ export class AttentionScheduler extends EventEmitter {
 
     let failed = false;
     try {
-      const res = (await this.runtime.sendPrompt(params.prompt, { trigger: params.trigger, trustTier })) as
+      const res = (await this.runtime.sendPrompt(params.prompt, { trigger: params.trigger, trustTier, lifeScope: params.sourceScope })) as
         | { stopReason?: string; errorText?: string }
         | undefined;
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';

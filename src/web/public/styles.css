@@ -130,3 +130,11 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   .sidebar { display: none; }
   .eval-split, .runtime-grid { grid-template-columns: 1fr; }
 }
+.life-home { min-width: 0; overflow-wrap: anywhere; }
+.life-home summary { cursor: pointer; margin: 10px 0; }
+.life-home pre, .life-scroll { max-height: 380px; overflow: auto; white-space: pre-wrap; }
+.life-scroll { white-space: normal; }
+.life-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,160px),1fr)); gap: 12px; margin: 10px 0; }
+.life-entry { border-left: 2px solid var(--border); padding: 4px 12px 12px; }
+.life-entry > div { margin-top: 5px; }
+.life-home .topbar-group { flex-wrap: wrap; }

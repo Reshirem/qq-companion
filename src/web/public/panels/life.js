@@ -1,3 +1,4 @@
+import { PersonalLife } from './personal-life.js';
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -10,7 +11,7 @@ function fmtTime(ms) {
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false }); } catch { return String(ms); }
 }
 
-export function LifePanel({ statusData, onRefresh, onError }) {
+export function LifePanel({ openEval, statusData, onRefresh, onError }) {
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
   const [delegates, setDelegates] = useState([]);
@@ -50,7 +51,7 @@ export function LifePanel({ statusData, onRefresh, onError }) {
     setMemProviderId(memCfg.providerId || '');
     setMemModel(memCfg.model || '');
     setMemEffort(memCfg.reasoningEffort || '');
-  }, [statusData?.config?.autonomy]);
+  }, [JSON.stringify(statusData?.config?.autonomy)]);
 
   useEffect(() => {
     setDelEnabled(Boolean(delCfg && delCfg.model));
@@ -208,8 +209,9 @@ export function LifePanel({ statusData, onRefresh, onError }) {
   return html`
     <div class="runtime-wrap">
       <div class="runtime-grid">
+        <${PersonalLife} life=${life} providers=${providers} fallback=${effectiveDel} openEval=${openEval} onRefresh=${onRefresh} onError=${onError} />
         <div class="card">
-          <h3>日常后台委派大脑（完全独立于「自主成长」）</h3>
+          <h3>日常委派主脑</h3>
           <div class="msg-meta" style="margin-bottom:8px">
             <span class="pill mono">当前生效：${effectiveDel?.engine || 'native'}/${effectiveDel?.model || '-'}</span>
             <span class="pill ${life.counts?.runningDelegates ? 'warn' : ''}">运行中委派：${life.counts?.runningDelegates ?? 0}</span>
@@ -319,6 +321,7 @@ export function LifePanel({ statusData, onRefresh, onError }) {
               </label>
             </div>
           </div>
+          <button class="btn" disabled=${busy} onClick=${saveLifeConfig}>保存整理设置</button>
         </div>
 
         <div class="card" style="grid-column: 1 / -1">

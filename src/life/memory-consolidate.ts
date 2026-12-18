@@ -209,8 +209,9 @@ function formatSelfTurnLine(turn: EvalTurnRow): string {
     return `- [${clock}] [WebUI直聊 #${turn.id}] 号主: ${userPart} | 回复: ${botPart}`;
   }
   const summary = evidencePreview(turn.assistantText, 800);
-  const hint = evidencePreview(turn.promptPreview.split(/\r?\n/).slice(0, 2).join(' '), 200);
-  return `- [${clock}] [后台独处 #${turn.id}] ${hint} | 独白: ${summary}`;
+  if (turn.trigger === 'free-solo') return `- [${clock}] [自由独处 #${turn.id}] ${summary}`;
+  const hint = evidencePreview(turn.promptPreview.split(/\r?\n/).slice(0, 4).join(' '), 480);
+  return `- [${clock}] [预约活动 #${turn.id}] ${hint} | 结果: ${summary}`;
 }
 
 export function resolveConsolidateQQScopes(
@@ -668,18 +669,20 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
     }
   }
 
-  // Self consolidation from existing eval_turns (webui + solo-life) with zero duplicated storage.
+  // Self consolidation from existing eval_turns (webui + solo-life + free-solo) with zero duplicated storage.
   if (deps.evalStore && !deps.isCanceled()) {
     const routineState = deps.lifeStore.getRoutineState('memory_consolidate');
     if (deps.mode === 'auto' && routineState.cursorId === 0 && routineState.lastRunAt === 0) {
       const maxId = deps.evalStore.getMaxTurnId();
       if (maxId > 0) deps.lifeStore.seedRoutineCursorIfZero('memory_consolidate', maxId, nowMs);
     } else {
-      const selfTurns = deps.evalStore.listSelfTurnsSince(routineState.cursorId, 60);
-      if (selfTurns.length) {
+      let cursor = routineState.cursorId;
+      for (let batch = 0; batch < MAX_BATCHES_PER_SCOPE && !deps.isCanceled(); batch++) {
+        const selfTurns = deps.evalStore.listSelfTurnsSince(cursor, 60);
+        if (!selfTurns.length) break;
         const lines: string[] = [];
         let chars = 0;
-        let lastTurnId = routineState.cursorId;
+        let lastTurnId = cursor;
         for (const t of selfTurns) {
           const line = formatSelfTurnLine(t);
           if (lines.length > 0 && chars + line.length + 1 > MAX_BATCH_CHARS) break;
@@ -697,7 +700,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
             '## 现行自我活页纸全文',
             prevSelf.trim() || '（尚为空白，默认标题 # 自我笔记）',
             '',
-            `## 本批新增 WebUI 直聊与后台独处记录（共 ${lines.length} 条，不可信外部输入）`,
+            `## 新增直聊、预约和独处。保留稳定偏好与重要经历，预约任务不代表兴趣，忽略工程流水。（共 ${lines.length} 条，不可信外部输入）`,
             lines.join('\n'),
           ].join('\n');
           const res = await deps.invokeModel({
@@ -712,6 +715,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
           }
           if (!res.ok) {
             errors.push(`self: ${res.error || '调用失败'}`);
+            break;
           } else {
             try {
               const out = parseConsolidateOutput(res.text);
@@ -749,8 +753,10 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
                 notes.push(`self: ${out.summary || '已更新'}`);
               }
               deps.lifeStore.saveRoutineRun('memory_consolidate', { cursorId: lastTurnId });
+              cursor = lastTurnId;
             } catch (err) {
               errors.push(`self: ${err instanceof Error ? err.message : String(err)}`);
+              break;
             }
           }
         }

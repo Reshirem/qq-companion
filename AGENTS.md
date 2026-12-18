@@ -13,7 +13,7 @@
   - **`trusted`**（控制台 WebUI、纯 `private:<ownerQQ>` 私聊、后台 `EvolutionRunner` 与 `LifeRunner`）：放行整机 PowerShell、全盘读写与核心工具（仅锁死 `src/supervisor.ts` 与 `state/identity-anchor.json`）。
   - **`external`**（任何群聊、社交申请、非号主私聊或混批唤醒）：工具声明层 + 钩子/路由双重拦截宿主机终端、核心写入、`trust: "trusted"` 扩展及自演进写工具；**开放聊天、记忆、联网、`trust: "all"` 扩展、日常后台委派 `self_delegate`（锁回流原会话、并发 1、摘要凭据脱敏）与提案箱 `evo_propose`（标 `trustOrigin="external"`）**。
 - **双轨后台引擎彻底解耦**：
-  - **生活与记忆（`src/life/runner.ts` + `LifeStore`）**：专管日常后台委派（`life` MCP `self_delegate`/`self_delegate_list`、`delegate_tasks`）、`solo` 自预约与 `04:00` 记忆整理（`memory_consolidate`），跑在 `brain.delegate ?? brain.foreground`，**绝不占 `agy` 成长配额**，归属「生活与记忆」面板。
+  - **生活与记忆（`src/life/runner.ts` + `LifeStore`）**：管理自由独处（`free_solo`，默认 3～6 小时自然醒，`self_next_solo` 主动安排优先）、日常后台委派（`life` MCP `self_delegate`/`self_delegate_list`、`delegate_tasks`）、`solo` 自预约与 `04:00` 记忆整理（`memory_consolidate`），跑在 `brain.delegate ?? brain.foreground`，**绝不占 `agy` 成长配额**，归属「生活与记忆」面板。
   - **纯自演进（`src/evolution/runner.ts` + `EvolutionStore`）**：唯一持续自我迭代循环（`evolution_goals`/`evolution_runs` + `state/EVOLUTION.md`），归属「自主成长」面板；`system` 前台仅 3 工具（`sys_introspect`/`evo_propose`/`evo_list`）、后台 12 工具，内置 `agy` 配额软熔断、`evo_propose` 秒唤醒与柔性观察窗。
 - **动态器官、MCP 瘦身与全真留底**：`extensions/<id>/`（零内存 `SKILL.md` + 双帧 `mcp.ts`）三脑通用、`sys_reload` 0ms 热挂载；前台 5 组内建 MCP Schema 严格 `< 20 KB`；`eval_turns` 全量判 `tool_failed`（上限 500 条）并打标 `git_commit`、`role_hash`（CRLF 归一化）与 `trust_tier`；后台通过 `sys_qq_history_readonly` 无痕反查 QQ 原文。
 
@@ -23,6 +23,8 @@
 2. **不死恢复入口（`src/supervisor.ts`）**：禁止 AI 在常规自迭代中改写或绕过。
 3. **隐私与凭据底线**：控制台仅绑 `127.0.0.1` + `consoleToken`；全 QQ 通道坚守 `checkKnownSecretLeak`；`config.json`、`state/`、个人 `/roles/*.md` 留在 `.gitignore` 绝不入库。
 4. **不可逆外部行为**：已配额度与本机资源允许自主使用；新增付费、注册新账号或未预设公网不可逆发布须经号主授权。
+
+**2026-12-18 自主生活约定**：恢复自由独处，复用 LifeRunner，保留独立成长通道。私人书桌位于 `state/workspace/`。允许休息或延续兴趣，不要求交付、分享或立项。仅受信任的自主独处使用整机权限，外部委派和预约传递原始信任级别。自我整理只采纳直聊、预约、自由独处，工程和委派结果由角色选择性提炼。
 
 ## 三、开发口径与自演进作业流（SOP）
 

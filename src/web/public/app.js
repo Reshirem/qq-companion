@@ -58,6 +58,7 @@ function upsertTurnTool(prev, ev) {
 function App() {
   const [tokenReady, setTokenReady] = useState(Boolean(bootstrapTokenFromHash()));
   const [tokenInput, setTokenInput] = useState('');
+  const [evalId, setEvalId] = useState(null);
   const [tab, setTab] = useState('chat');
   const [statusData, setStatusData] = useState(null);
   const [turns, setTurns] = useState([]);
@@ -195,7 +196,7 @@ function App() {
             <span>对话</span>
             <span class="pill">${rt?.state === 'busy' ? '生成中' : '在线'}</span>
           </button>
-          <button class=${tab === 'eval' ? 'active' : ''} onClick=${() => setTab('eval')}>
+          <button class=${tab === 'eval' ? 'active' : ''} onClick=${() => { setEvalId(null); setTab('eval'); }}>
             <span>评估留底</span>
             <span class="pill mono">${statusData?.stats?.totalTurns ?? 0}</span>
           </button>
@@ -298,7 +299,7 @@ function App() {
               onError=${setErrorMsg}
             />`
           : tab === 'eval'
-            ? html`<${EvalPanel} onError=${setErrorMsg} />`
+            ? html`<${EvalPanel} initialId=${evalId} onError=${setErrorMsg} />`
             : tab === 'qq'
               ? html`<${QQSettingsPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
               : tab === 'providers'
@@ -310,7 +311,7 @@ function App() {
                     : tab === 'evolution'
                       ? html`<${EvolutionPanel} statusData=${statusData} liveEvoTurn=${liveEvoTurn} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                       : tab === 'life'
-                        ? html`<${LifePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
+                        ? html`<${LifePanel} openEval=${id => { setEvalId(id); setTab('eval'); }} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
                         : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}
       </main>
     </div>
