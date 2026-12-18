@@ -1,6 +1,7 @@
 node_modules/
 config.json
 state/
+/extensions/*/
 /roles/*.md
 !/roles/README.md
 !/roles/傲娇助手.md
