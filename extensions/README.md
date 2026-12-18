@@ -1,6 +1,6 @@
 # `extensions/` 动态生长器官目录
 
-本目录存放角色或号主编写的可热插拔能力器官，**三大主脑（`grok` / `agy` / `native`）全部原生通用**。
+本目录存放角色或号主编写的可热插拔能力器官，**三大主脑（`native` / `agy` / `grok`）全部原生通用**。
 
 ## 目录规范
 
@@ -23,5 +23,6 @@
 }
 ```
 
-- `trust`：`"trusted"`（默认，仅控制台/号主私聊/后台演进可用）或 `"all"`（公群聊也可安全调用）。
-- 新建或修改完成后调用 `sys_verify` 与 `sys_reload(target="extensions")` 即可零重启热挂载生效。
+- `trust`：`"trusted"`（默认，仅控制台 / 号主纯私聊 / 后台 `EvolutionRunner` 与 `LifeRunner` 可用）或 `"all"`（公群聊 `external` 回合也可安全调用）。
+- `test`：可选契约测试脚本，`sys_verify` 验证时会自动扫描执行。
+- 新建或修改完成后调用 `sys_verify(runDryBoot=false)` 与 `sys_reload(target="extensions")` 即可 0ms 零重启热挂载生效。

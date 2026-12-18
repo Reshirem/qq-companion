@@ -3,14 +3,36 @@
   "consoleToken": "",
   "rolesDir": "./roles",
   "activeRole": "",
-  "grok": {
-    "cli": "grok",
-    "providerId": "",
-    "model": "grok-4.7",
-    "reasoningEffort": "low",
-    "readOnlyGuard": true,
+  "brain": {
+    "grokCli": "grok",
+    "agyCli": "agy",
+    "foreground": {
+      "engine": "native",
+      "providerId": "opencode-go",
+      "model": "",
+      "reasoningEffort": "medium"
+    },
+    "delegate": null,
+    "evolution": {
+      "engine": "agy",
+      "providerId": "",
+      "model": "claude-opus-5-5-high",
+      "reasoningEffort": "high"
+    },
+    "fallback": null,
     "compactPrompt": "",
     "autoCompactTokens": 90000
+  },
+  "evolution": {
+    "enabled": false,
+    "reserve5hPct": 25,
+    "reserveWeeklyPct": 20,
+    "idleIntervalMin": 60,
+    "maxContinuousSteps": 5,
+    "observationTurns": 10,
+    "autoTriggerOnErrors": 3,
+    "allowCuriosityProactive": true,
+    "timeoutMs": 900000
   },
   "eval": {
     "enabled": true
@@ -47,8 +69,9 @@
     "hotDebounceMs": 5000,
     "hotExtendMs": 3000,
     "hotMaxDebounceMs": 10000,
-    "coldAggregateMs": 60000,
-    "coldCooldownMs": 1200000,
+    "hotRearmMs": 30000,
+    "coldQuietMs": 300000,
+    "coldMessageThreshold": 20,
     "sleepSchedule": {
       "enabled": false,
       "sleepTime": "",
@@ -56,13 +79,6 @@
     }
   },
   "autonomy": {
-    "enabled": false,
-    "minIntervalMin": 180,
-    "maxIntervalMin": 360,
-    "model": "",
-    "reasoningEffort": "",
-    "readOnlyGuard": true,
-    "timeoutMs": 300000,
     "proactiveAllowPrivate": true,
     "proactiveAllowGroups": [],
     "proactiveCooldownMin": 180,
@@ -78,13 +94,6 @@
         "reasoningEffort": "",
         "useGroupWhitelist": false,
         "groups": []
-      },
-      "prompt_optimize": {
-        "enabled": false,
-        "time": "05:00",
-        "providerId": "",
-        "model": "",
-        "reasoningEffort": ""
       }
     }
   },
@@ -94,6 +103,7 @@
         "id": "opencode-go",
         "name": "OpenCode Go",
         "preset": "opencode-go",
+        "wireApi": "openai-completions",
         "baseUrl": "",
         "systemOneUrl": "",
         "apiKey": "",
@@ -131,18 +141,5 @@
     "maxResults": 5,
     "maxFetchChars": 5000,
     "timeoutMs": 25000
-  },
-  "dev": {
-    "enabled": false,
-    "cli": "agy",
-    "model": "gemini-4-neon-xhigh",
-    "permissionMode": "auto",
-    "sandbox": false,
-    "defaultProjectsDir": "state/grok-workspace/projects",
-    "maxConcurrent": 1,
-    "timeoutMin": 20,
-    "min5hPct": 20,
-    "minWeeklyPct": 15,
-    "usageCacheSec": 60
   }
 }
