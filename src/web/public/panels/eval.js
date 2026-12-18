@@ -1,9 +1,152 @@
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, FLAG_LABELS, fmtCost, fmtTime, GATE_STOP_LABELS, getToken, REVIEW_TAGS, TRIGGER_LABELS } from '../api.js';
+import {
+  apiFetch,
+  FLAG_LABELS,
+  fmtCost,
+  fmtDateTime,
+  GATE_STOP_LABELS,
+  getToken,
+  groupItemsByLocalDate,
+  REVIEW_TAGS,
+  TRIGGER_LABELS,
+} from '../api.js';
 
 const html = htm.bind(h);
+
+export function EvalTurnList({ items, selectedId, onSelect, now }) {
+  if (!items?.length) {
+    return html`<div class="empty">暂无匹配的留底记录</div>`;
+  }
+  const refNow = now || new Date();
+  const groups = groupItemsByLocalDate(items, refNow);
+  return groups.map((group, idx) => html`
+    <div class="eval-date-group" key=${`${group.dateKey}-${idx}`}>
+      <div class="eval-date-divider">
+        <span>${group.heading}</span>
+        <span class="count mono">${group.items.length} 条</span>
+      </div>
+      ${group.items.map((it) => {
+        const rev = REVIEW_TAGS.find((t) => t.id === it.reviewTag);
+        const modelLabel = `#${it.id} · ${it.model}${it.reasoningEffort ? ` (${it.reasoningEffort})` : ''}`;
+        const compactTime = fmtDateTime(it.createdAt, { compact: true, now: refNow });
+        const fullTime = fmtDateTime(it.createdAt, { withWeekday: true });
+        return html`
+          <div
+            key=${it.id}
+            class="eval-item ${it.id === selectedId ? 'selected' : ''}"
+            onClick=${() => onSelect(it)}
+          >
+            <div class="msg-meta eval-item-head">
+              <span class="mono eval-item-model" title=${modelLabel}>${modelLabel}</span>
+              <span class="mono eval-item-time" title=${fullTime}>${compactTime}</span>
+            </div>
+            <div class="snip">${it.promptPreview}</div>
+            <div class="msg-meta">
+              <span>${(it.durationMs / 1000).toFixed(1)}s · ${fmtCost(it.usage?.costUsdTicks)}</span>
+              <span class="pill">${TRIGGER_LABELS[it.trigger] || it.trigger}</span>
+              ${GATE_STOP_LABELS[it.stopReason]
+                ? html`<span class="pill ${GATE_STOP_LABELS[it.stopReason][1]}">${GATE_STOP_LABELS[it.stopReason][0]}</span>`
+                : null}
+              ${rev ? html`<span class="pill ${rev.tone}">${rev.label}</span>` : null}
+              ${(it.flags || []).map((f) => {
+                const [lbl, tone] = FLAG_LABELS[f] || [f, 'muted'];
+                return html`<span class="pill ${tone}">${lbl}</span>`;
+              })}
+            </div>
+          </div>
+        `;
+      })}
+    </div>
+  `);
+}
+
+export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSaveReview }) {
+  if (!selected) {
+    return html`<div class="empty">点击左侧一条留底查看完整上下文与标评</div>`;
+  }
+  const fullTime = fmtDateTime(selected.createdAt, { withWeekday: true }) || '未知时间';
+  return html`
+    <div class="card eval-detail-head">
+      <div class="msg-meta">
+        <span class="mono eval-detail-time">#${selected.id}</span>
+        <span class="mono eval-detail-time">${fullTime}</span>
+        <span class="pill">${TRIGGER_LABELS[selected.trigger] || selected.trigger}</span>
+        ${selected.trustTier ? html`<span class="pill">${selected.trustTier}</span>` : null}
+        ${selected.gitCommit ? html`<span class="pill mono">${String(selected.gitCommit).slice(0, 7)}</span>` : null}
+      </div>
+      <div class="msg-meta mono">
+        <span>模型：${selected.model}${selected.reasoningEffort ? ` (${selected.reasoningEffort})` : ''}</span>
+        ${selected.brainEngine ? html`<span>引擎：${selected.brainEngine}</span>` : null}
+        <span>角色：${selected.roleName || '无'}</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>人工标评（记录是否出现抗拒 / 出戏 / 错字）</h3>
+      <div class="topbar-group">
+        ${REVIEW_TAGS.map((tag) => html`
+          <button
+            class="btn ${selected.reviewTag === tag.id ? 'primary' : ''}"
+            disabled=${saving}
+            onClick=${() => onSaveReview(selected.reviewTag === tag.id ? '' : tag.id)}
+          >${tag.label}</button>
+        `)}
+      </div>
+      <div style="display:flex;gap:8px">
+        <input
+          style="flex:1"
+          placeholder="写一句复盘备注（例如：遇到某类输入开始讲大道理）…"
+          value=${noteDraft}
+          onInput=${(e) => onNoteInput(e.target.value)}
+        />
+        <button class="btn" disabled=${saving} onClick=${() => onSaveReview(selected.reviewTag, noteDraft)}>
+          保存备注
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>输入内容（${TRIGGER_LABELS[selected.trigger] || selected.trigger} · 角色：${selected.roleName || '无'}）</h3>
+      <div class="pre-box">${selected.promptPreview}</div>
+    </div>
+
+    <div class="card">
+      <h3>模型回复（stop=${selected.stopReason || 'n/a'}）</h3>
+      <div class="pre-box">${selected.assistantText || '（空回复）'}</div>
+      ${selected.errorText ? html`<div class="error-banner">${selected.errorText}</div>` : null}
+    </div>
+
+    ${selected.thinkingText
+      ? html`
+        <div class="card">
+          <h3>思考过程</h3>
+          <div class="pre-box mono" style="font-size:12px">${selected.thinkingText}</div>
+        </div>`
+      : null}
+
+    ${selected.toolCalls?.length
+      ? html`
+        <div class="card">
+          <h3>工具调用（${selected.toolCalls.length}）</h3>
+          <div class="pre-box mono" style="font-size:12px">${JSON.stringify(selected.toolCalls, null, 2)}</div>
+        </div>`
+      : null}
+
+    <div class="card">
+      <h3>耗时与用量</h3>
+      <div class="msg-meta mono">
+        <span>耗时 ${selected.durationMs}ms</span>
+        <span>输入 ${selected.usage?.inputTokens || 0}</span>
+        <span>缓存 ${selected.usage?.cachedReadTokens || 0}</span>
+        <span>输出 ${selected.usage?.outputTokens || 0}</span>
+        <span>思考 ${selected.usage?.reasoningTokens || 0}</span>
+        <span>折算 ${fmtCost(selected.usage?.costUsdTicks)}</span>
+      </div>
+    </div>
+  `;
+}
 
 export function EvalPanel({ onError }) {
   const [items, setItems] = useState([]);
@@ -126,103 +269,17 @@ export function EvalPanel({ onError }) {
 
       <div class="eval-split">
         <div class="eval-list">
-          ${!items.length ? html`<div class="empty">暂无匹配的留底记录</div>` : null}
-          ${items.map((it) => {
-            const rev = REVIEW_TAGS.find((t) => t.id === it.reviewTag);
-            return html`
-              <div
-                class="eval-item ${it.id === selectedId ? 'selected' : ''}"
-                onClick=${() => selectItem(it)}
-              >
-                <div class="msg-meta">
-                  <span class="mono">#${it.id} · ${it.model} (${it.reasoningEffort})</span>
-                  <span style="margin-left:auto">${fmtTime(it.createdAt)}</span>
-                </div>
-                <div class="snip">${it.promptPreview}</div>
-                <div class="msg-meta">
-                  <span>${(it.durationMs / 1000).toFixed(1)}s · ${fmtCost(it.usage?.costUsdTicks)}</span>
-                  <span class="pill">${TRIGGER_LABELS[it.trigger] || it.trigger}</span>
-                  ${GATE_STOP_LABELS[it.stopReason]
-                    ? html`<span class="pill ${GATE_STOP_LABELS[it.stopReason][1]}">${GATE_STOP_LABELS[it.stopReason][0]}</span>`
-                    : null}
-                  ${rev ? html`<span class="pill ${rev.tone}">${rev.label}</span>` : null}
-                  ${(it.flags || []).map((f) => {
-                    const [lbl, tone] = FLAG_LABELS[f] || [f, 'muted'];
-                    return html`<span class="pill ${tone}">${lbl}</span>`;
-                  })}
-                </div>
-              </div>
-            `;
-          })}
+          <${EvalTurnList} items=${items} selectedId=${selectedId} onSelect=${selectItem} />
         </div>
 
         <div class="eval-detail">
-          ${!selected
-            ? html`<div class="empty">点击左侧一条留底查看完整上下文与标评</div>`
-            : html`
-              <div class="card">
-                <h3>人工标评（记录是否出现抗拒 / 出戏 / 错字）</h3>
-                <div class="topbar-group">
-                  ${REVIEW_TAGS.map((tag) => html`
-                    <button
-                      class="btn ${selected.reviewTag === tag.id ? 'primary' : ''}"
-                      disabled=${saving}
-                      onClick=${() => saveReview(selected.reviewTag === tag.id ? '' : tag.id)}
-                    >${tag.label}</button>
-                  `)}
-                </div>
-                <div style="display:flex;gap:8px">
-                  <input
-                    style="flex:1"
-                    placeholder="写一句复盘备注（例如：遇到某类输入开始讲大道理）…"
-                    value=${noteDraft}
-                    onInput=${(e) => setNoteDraft(e.target.value)}
-                  />
-                  <button class="btn" disabled=${saving} onClick=${() => saveReview(selected.reviewTag, noteDraft)}>
-                    保存备注
-                  </button>
-                </div>
-              </div>
-
-              <div class="card">
-                <h3>输入内容（${selected.trigger} · 角色：${selected.roleName || '无'}）</h3>
-                <div class="pre-box">${selected.promptPreview}</div>
-              </div>
-
-              <div class="card">
-                <h3>模型回复（stop=${selected.stopReason || 'n/a'}）</h3>
-                <div class="pre-box">${selected.assistantText || '（空回复）'}</div>
-                ${selected.errorText ? html`<div class="error-banner">${selected.errorText}</div>` : null}
-              </div>
-
-              ${selected.thinkingText
-                ? html`
-                  <div class="card">
-                    <h3>思考过程</h3>
-                    <div class="pre-box mono" style="font-size:12px">${selected.thinkingText}</div>
-                  </div>`
-                : null}
-
-              ${selected.toolCalls?.length
-                ? html`
-                  <div class="card">
-                    <h3>工具调用（${selected.toolCalls.length}）</h3>
-                    <div class="pre-box mono" style="font-size:12px">${JSON.stringify(selected.toolCalls, null, 2)}</div>
-                  </div>`
-                : null}
-
-              <div class="card">
-                <h3>耗时与用量</h3>
-                <div class="msg-meta mono">
-                  <span>耗时 ${selected.durationMs}ms</span>
-                  <span>输入 ${selected.usage?.inputTokens || 0}</span>
-                  <span>缓存 ${selected.usage?.cachedReadTokens || 0}</span>
-                  <span>输出 ${selected.usage?.outputTokens || 0}</span>
-                  <span>思考 ${selected.usage?.reasoningTokens || 0}</span>
-                  <span>折算 ${fmtCost(selected.usage?.costUsdTicks)}</span>
-                </div>
-              </div>
-            `}
+          <${EvalTurnDetail}
+            selected=${selected}
+            noteDraft=${noteDraft}
+            saving=${saving}
+            onNoteInput=${setNoteDraft}
+            onSaveReview=${saveReview}
+          />
         </div>
       </div>
     </div>

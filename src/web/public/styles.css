@@ -82,12 +82,20 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 
 .filter-bar { display: flex; gap: 8px; padding: 10px 20px; border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; flex: none; }
 .eval-split { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
-.eval-list { border-right: 1px solid var(--border); overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.eval-list { border-right: 1px solid var(--border); overflow-y: auto; padding: 0 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+.eval-date-group { display: flex; flex-direction: column; gap: 6px; }
+.eval-date-divider { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 8px 6px 6px; font-size: 12px; font-weight: 600; color: #b9c9ff; background: var(--bg); border-bottom: 1px solid var(--border); }
+.eval-date-divider .count { font-size: 11px; font-weight: 400; color: var(--muted); }
 .eval-item { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 5px; }
 .eval-item:hover { border-color: #3e4761; }
 .eval-item.selected { border-color: var(--accent); background: #1c2233; }
+.eval-item-head { flex-wrap: nowrap; justify-content: space-between; align-items: baseline; gap: 8px; }
+.eval-item-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eval-item-time { flex: none; white-space: nowrap; color: #b5bfd6; }
 .eval-item .snip { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .eval-detail { overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
+.eval-detail-head { gap: 6px; }
+.eval-detail-time { color: var(--text); font-weight: 600; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
 .card h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .pre-box { background: #12151e; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.6; max-height: 300px; overflow-y: auto; }

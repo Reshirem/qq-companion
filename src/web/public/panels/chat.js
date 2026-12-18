@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch, FLAG_LABELS, fmtCost, fmtTime, REVIEW_TAGS } from '../api.js';
+import { apiFetch, FLAG_LABELS, fmtCost, fmtDateTime, REVIEW_TAGS } from '../api.js';
 
 const html = htm.bind(h);
 
@@ -327,7 +327,7 @@ export function ChatPanel({
               <div class="msg-divider" title="${prev.model} (${prev.reasoningEffort || '-'}) → ${t.model} (${t.reasoningEffort || '-'})">
                 <span class="divider-pill">
                   <span class="mono">${switchText}</span>
-                  <span>· ${fmtTime(t.createdAt)}</span>
+                  <span title=${fmtDateTime(t.createdAt, { withWeekday: true })}>· ${fmtDateTime(t.createdAt, { compact: true })}</span>
                 </span>
               </div>`
             : null}
@@ -353,7 +353,7 @@ export function ChatPanel({
               ${t.assistantText || (t.errorText ? `（错误：${t.errorText}）` : (t.trigger === 'compact' ? '（上下文压缩已完成）' : '（空回复）'))}
             </div>
             <div class="msg-meta">
-              <span>${fmtTime(t.createdAt)}</span>
+              <span title=${fmtDateTime(t.createdAt, { withWeekday: true })}>${fmtDateTime(t.createdAt, { compact: true })}</span>
               <span class="mono">${t.model} · ${t.reasoningEffort}</span>
               <span>${(t.durationMs / 1000).toFixed(1)}s</span>
               <span>缓存 ${t.usage?.cachedReadTokens || 0} / 输入 ${t.usage?.inputTokens || 0}</span>

@@ -58,10 +58,76 @@ export function fmtCost(ticks) {
   return usd < 0.001 ? `$${usd.toFixed(5)}` : `$${usd.toFixed(4)}`;
 }
 
+const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function parseDateValue(value) {
+  if (value == null || value === '' || value === 0) return null;
+  const d = value instanceof Date ? new Date(value.getTime()) : new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function localDateKey(value) {
+  const d = parseDateValue(value);
+  if (!d) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
 export function fmtTime(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
+  const d = parseDateValue(iso);
+  if (!d) return '';
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function fmtDateTime(value, opts = {}) {
+  const d = parseDateValue(value);
+  if (!d) return '';
+  const now = parseDateValue(opts.now) || new Date();
+  const year = d.getFullYear();
+  const month = pad2(d.getMonth() + 1);
+  const day = pad2(d.getDate());
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const includeYear = opts.compact ? year !== now.getFullYear() : true;
+  const datePart = includeYear ? `${year}-${month}-${day}` : `${month}-${day}`;
+  if (opts.withWeekday) {
+    return `${datePart} ${WEEKDAYS_ZH[d.getDay()]} ${time}`;
+  }
+  return `${datePart} ${time}`;
+}
+
+export function fmtDateHeading(value, now = new Date()) {
+  const d = parseDateValue(value);
+  if (!d) return '';
+  const ref = parseDateValue(now) || new Date();
+  const dateKey = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const base = `${dateKey} ${WEEKDAYS_ZH[d.getDay()]}`;
+  const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const refStart = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate()).getTime();
+  const diffDays = Math.round((refStart - dayStart) / 86_400_000);
+  if (diffDays === 0) return `${base} · 今天`;
+  if (diffDays === 1) return `${base} · 昨天`;
+  return base;
+}
+
+export function groupItemsByLocalDate(items, now = new Date()) {
+  const groups = [];
+  for (const item of items || []) {
+    const key = localDateKey(item?.createdAt) || 'unknown';
+    const last = groups[groups.length - 1];
+    if (last && last.dateKey === key) {
+      last.items.push(item);
+    } else {
+      groups.push({
+        dateKey: key,
+        heading: key === 'unknown' ? '未知日期' : fmtDateHeading(item.createdAt, now),
+        items: [item],
+      });
+    }
+  }
+  return groups;
 }
 
 export const FLAG_LABELS = {
@@ -79,6 +145,9 @@ export const TRIGGER_LABELS = {
   'qq-p2': 'QQ P2 热群',
   'qq-p3': 'QQ P3 冷群',
   'decision-gate': '守门员判定',
+  evolution: '自主成长',
+  delegate: '后台委派',
+  'crash-recovery': '崩溃自修',
   'solo-life': '独处探索',
   'memory-consolidate': '记忆整理',
   'prompt-optimize': '提示词优化',
