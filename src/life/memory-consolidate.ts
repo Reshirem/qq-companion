@@ -173,6 +173,11 @@ function isIgnorableQQText(text: string): boolean {
   return !stripped;
 }
 
+function evidencePreview(text: string, limit: number): string {
+  // A split emoji would serialize as a lone surrogate escape, rejected by strict JSON decoders.
+  return text.replace(/\s+/g, ' ').trim().slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
+
 function formatQQBatchLine(row: { nativeId: string; unixSec: number; message: ModelMessageView }): string {
   const m = row.message;
   const ms = row.unixSec > 0 ? row.unixSec * 1000 : m.time;
@@ -186,12 +191,12 @@ function formatQQBatchLine(row: { nativeId: string; unixSec: number; message: Mo
   let reply = '';
   if (m.replyTo) {
     const rWho = m.replyTo.sender && m.replyTo.sender !== m.replyTo.userId ? m.replyTo.sender : '';
-    const rText = String(m.replyTo.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    const rText = evidencePreview(String(m.replyTo.text ?? ''), 48);
     if (rWho && rText) reply = ` [回复 ${rWho}: ${rText}]`;
     else if (rText) reply = ` [回复: ${rText}]`;
     else if (rWho) reply = ` [回复 ${rWho}]`;
   }
-  const body = String(m.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 800);
+  const body = evidencePreview(String(m.text ?? ''), 800);
   return `- [${clock}] ${who}${reply}: ${body}`;
 }
 
@@ -199,12 +204,12 @@ function formatSelfTurnLine(turn: EvalTurnRow): string {
   const ms = Date.parse(turn.createdAt) || 0;
   const clock = ms > 0 ? formatLocalClockLabel(ms) : turn.createdAt;
   if (turn.trigger === 'webui') {
-    const userPart = turn.promptPreview.replace(/\s+/g, ' ').trim().slice(0, 600);
-    const botPart = turn.assistantText.replace(/\s+/g, ' ').trim().slice(0, 800);
+    const userPart = evidencePreview(turn.promptPreview, 600);
+    const botPart = evidencePreview(turn.assistantText, 800);
     return `- [${clock}] [WebUI直聊 #${turn.id}] 号主: ${userPart} | 回复: ${botPart}`;
   }
-  const summary = turn.assistantText.replace(/\s+/g, ' ').trim().slice(0, 800);
-  const hint = turn.promptPreview.split(/\r?\n/).slice(0, 2).join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const summary = evidencePreview(turn.assistantText, 800);
+  const hint = evidencePreview(turn.promptPreview.split(/\r?\n/).slice(0, 2).join(' '), 200);
   return `- [${clock}] [后台独处 #${turn.id}] ${hint} | 独白: ${summary}`;
 }
 
@@ -455,7 +460,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
   const nowMs = deps.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const secrets = deps.getSecrets();
-  const systemPrompt = buildSystemPromptForConsolidate(deps.rootDir, cfg);
+  const systemPrompt = buildSystemPromptForConsolidate(deps.rootDir, cfg).toWellFormed();
 
   // Lazy single disk-only backup directory shared by all files modified in this run.
   let runBackupDir = '';
@@ -583,7 +588,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
         pluginDirName: 'grok-memory-consolidate-plugin',
         trigger: 'memory-consolidate',
         systemPrompt,
-        userPrompt,
+        userPrompt: userPrompt.toWellFormed(),
         sessionLabel: `consolidate:${scopeKey}`,
       });
       if (res.canceled || deps.isCanceled()) {
@@ -699,7 +704,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
             pluginDirName: 'grok-memory-consolidate-plugin',
             trigger: 'memory-consolidate',
             systemPrompt,
-            userPrompt,
+            userPrompt: userPrompt.toWellFormed(),
             sessionLabel: 'consolidate:self',
           });
           if (res.canceled || deps.isCanceled()) {

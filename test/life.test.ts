@@ -221,7 +221,8 @@ test('memory_consolidate sentinel parsing, negative 64-bit cursor, and direct ru
             userId: '20002',
             sender: '乙',
             isSelf: false,
-            text: '周末一起打怪猎',
+            text: '周末一起打怪猎🎮'.padEnd(799, '甲') + '😀',
+            replyTo: { messageId: '100', userId: '20003', sender: '丙', text: '乙'.repeat(47) + '😀' },
           },
         },
       ],
@@ -235,10 +236,15 @@ test('memory_consolidate sentinel parsing, negative 64-bit cursor, and direct ru
       lifeStore,
       memoryStore,
       qqChannel: fakeChannel,
-      invokeModel: async () => ({
-        ok: true,
-        text: '<<<SUMMARY>>>\n记录周末约打怪猎\n<<<SCOPE>>>\n# 会话笔记：group:10002\n\n- 2026-12-16: 乙约周末一起打怪猎\n<<<END>>>',
-      }),
+      invokeModel: async ({ userPrompt }) => {
+        assert.ok(userPrompt.isWellFormed(), '爬楼请求中不能包含孤立代理项');
+        assert.ok(userPrompt.endsWith('周末一起打怪猎🎮'.padEnd(799, '甲')));
+        assert.ok(userPrompt.includes('乙'.repeat(47) + ']'));
+        return {
+          ok: true,
+          text: '<<<SUMMARY>>>\n记录周末约打怪猎\n<<<SCOPE>>>\n# 会话笔记：group:10002\n\n- 2026-12-16: 乙约周末一起打怪猎\n<<<END>>>',
+        };
+      },
       isCanceled: () => false,
     });
     assert.equal(res.status, 'ok');

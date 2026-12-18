@@ -1536,6 +1536,18 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, e
     assert.equal(goalRes.status, 200);
     assert.ok(Number(evoStore.getMeta('next_wake_at', '0')) <= now, 'evo_propose should pull next_wake_at forward immediately');
 
+    const text = '检查夜间爬楼报错\n保留失败批次的游标';
+    const direct = await callSystemRoute(
+      'POST',
+      '/api/evolution/goals',
+      { text, kind: 'bugfix', priority: 8, runNow: false },
+      {},
+    );
+    assert.equal(direct.status, 200);
+    const assigned = direct.body.goal as { title: string; hypothesis: string };
+    assert.equal(assigned.title, '检查夜间爬楼报错');
+    assert.equal(assigned.hypothesis, text);
+
     // 2. External group call to /api/life/delegates succeeds, stamps trustOrigin='external', locks notifyTargetKey to group:123456
     const delRes1 = await callLifeRoute(
       'POST',

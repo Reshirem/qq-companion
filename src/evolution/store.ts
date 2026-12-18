@@ -169,7 +169,7 @@ export class EvolutionStore {
     nextStep?: string;
     status?: EvolutionGoalStatus;
   }): EvolutionGoalRow {
-    const rawBody = String(input.hypothesis ?? input.text ?? '').trim();
+    const rawBody = String(input.hypothesis ?? '').trim() || String(input.text ?? '').trim();
     const rawTitle = String(input.title ?? '').replace(/\s+/g, ' ').trim();
     const derivedTitle = (() => {
       if (rawTitle) return rawTitle.slice(0, 120);
