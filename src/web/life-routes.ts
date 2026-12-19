@@ -1,3 +1,4 @@
+import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { MemoryStore } from '../memory/store.ts';
 import { reviewSelf } from '../life/memory-review.ts';
@@ -19,12 +20,12 @@ import {
   formatLocalDateKey,
   listWorkspaceFiles,
   readWorkspaceFile,
+  type DelegateTaskRow,
   type IntentStatus,
   type LifeActor,
   type LifeStore,
 } from '../life/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
-import type { TrustTier } from '../runtime/brain.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
@@ -164,9 +165,16 @@ export async function handleLifeRoutes(
     } catch (e) { ctx.sendJson(res, 409, { error: String(e) }); }
     return true;
   }
-  const actor = req.headers['x-mcp-actor'];
-  const external = actor === 'external' || (actor === 'foreground' && ctx.scheduler?.getActiveTrustTier() === 'external');
-  const source = actor === 'external' ? String(req.headers['x-life-target'] || '') : ctx.scheduler?.getActiveSourceScope();
+  const { actor, trustTier, sourceScope: source, parentTaskId, replyTarget } = resolveRequestTrust(req, ctx.scheduler);
+  const external = trustTier === 'external';
+  const background = !['foreground', 'webui'].includes(actor);
+  const scoped = actor !== 'webui' && (background || external);
+  const canAccess = (task: DelegateTaskRow | null) => task && (!scoped ||
+    (task.replyTarget === replyTarget && task.trustOrigin === trustTier && task.sourceScope === source));
+  if (external && !source) {
+    ctx.sendJson(res, 403, { error: '缺少来源' });
+    return true;
+  }
   if (req.method === 'GET' && pathname === '/api/life/timeline') {
     ctx.sendJson(res, 200, { items: ctx.lifeStore.timeline() });
     return true;
@@ -179,7 +187,7 @@ export async function handleLifeRoutes(
       } catch (e) { ctx.sendJson(res, 400, { error: String(e) }); }
       return true;
     }
-    if (actor) { ctx.sendJson(res, 403, { error: '仅可在控制台手动操作' }); return true; }
+    if (actor !== 'webui') { ctx.sendJson(res, 403, { error: '仅可在控制台手动操作' }); return true; }
     const ok = pathname.endsWith('/run') ? ctx.lifeRunner.startFreeSolo()
       : pathname.endsWith('/cancel') && ctx.lifeRunner.getStatus().routineKind === 'free_solo' && await ctx.lifeRunner.cancelRoutine();
     ctx.sendJson(res, ok ? 200 : 409, ok ? { ok } : { error: '当前忙碌、有到期任务或没有正在独处的会话' });
@@ -290,7 +298,12 @@ export async function handleLifeRoutes(
   }
 
   if (req.method === 'GET' && pathname === '/api/life/state') {
-    ctx.sendJson(res, 200, { state: ctx.lifeStore.getState() });
+    const cfg = ctx.getConfig().autonomy;
+    ctx.sendJson(res, 200, external ? ctx.lifeStore.recallLife(source) : {
+      ...ctx.lifeStore.recallLife(),
+      proactiveAllowPrivate: cfg.proactiveAllowPrivate,
+      proactiveAllowGroups: cfg.proactiveAllowGroups,
+    });
     return true;
   }
 
@@ -302,7 +315,7 @@ export async function handleLifeRoutes(
       updatedBy: typeof body.updatedBy === 'string' ? (body.updatedBy as LifeActor) : 'webui',
     });
     ctx.onLifeChange?.();
-    ctx.sendJson(res, 200, { ok: true, state: updated });
+    ctx.sendJson(res, 200, external ? { ok: true } : { ok: true, state: updated });
     return true;
   }
 
@@ -312,7 +325,7 @@ export async function handleLifeRoutes(
       kind: url.searchParams.get('kind') || 'all',
       limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 50,
     });
-    ctx.sendJson(res, 200, { items });
+    ctx.sendJson(res, 200, { items: external ? items.filter(i => i.targetKey === source) : items });
     return true;
   }
 
@@ -352,6 +365,7 @@ export async function handleLifeRoutes(
       return true;
     }
     try {
+      if (external && ctx.lifeStore.getIntent(id)?.targetKey !== source) throw Error('只能操作来源会话预约');
       const item = ctx.lifeStore.updateIntentStatus(id, status);
       if (!item) {
         ctx.sendJson(res, 404, { error: `未找到预约 #${id}` });
@@ -372,7 +386,7 @@ export async function handleLifeRoutes(
       status: url.searchParams.get('status') || 'all',
       limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 40,
     });
-    const items = rawItems.map((it) => ({
+    const items = rawItems.filter(i => !external || i.targetKey === source).map((it) => ({
       ...it,
       eligibility:
         it.status === 'ready'
@@ -415,6 +429,10 @@ export async function handleLifeRoutes(
       ctx.sendJson(res, 400, { error: 'status 仅支持 sent 或 dismissed' });
       return true;
     }
+    if (external && ctx.lifeStore.getThought(id)?.targetKey !== source) {
+      ctx.sendJson(res, 403, { error: '只能操作来源会话念头' });
+      return true;
+    }
     const item = ctx.lifeStore.resolveThought(id, st);
     if (!item) {
       ctx.sendJson(res, 404, { error: `未找到念头 #${id}` });
@@ -447,8 +465,24 @@ export async function handleLifeRoutes(
 
   if (req.method === 'GET' && pathname === '/api/life/delegates') {
     const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+    if (url.searchParams.has('id')) {
+      const id = Number(url.searchParams.get('id'));
+      const task = ctx.lifeStore.getDelegateTask(id);
+      if (!task || !canAccess(task)) {
+        ctx.sendJson(res, 404, { error: '未找到可访问的任务' });
+        return true;
+      }
+      const wait = clampInt(url.searchParams.get('waitSec'), 0, 0, 60);
+      const item = wait && ctx.lifeRunner ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
+      if (item && item.status !== 'running') {
+        if (parentTaskId) ctx.lifeRunner?.collectChild(parentTaskId, item);
+        if (actor === 'foreground') ctx.scheduler?.consumeDelegateReport(item.id, source);
+      }
+      ctx.sendJson(res, 200, { items: item ? [item] : [] });
+      return true;
+    }
     ctx.sendJson(res, 200, {
-      items: ctx.lifeStore.listDelegateTasks(limit),
+      items: ctx.lifeStore.listDelegateTasks(limit, scoped ? source : undefined, scoped ? replyTarget : undefined, scoped ? trustTier : undefined),
       runner: ctx.lifeRunner?.getStatus() ?? null,
     });
     return true;
@@ -459,25 +493,20 @@ export async function handleLifeRoutes(
       ctx.sendJson(res, 503, { error: '生活后台委派引擎未初始化' });
       return true;
     }
-    const trustTier: TrustTier = external ? 'external' : 'trusted';
-    const sourceScope = external || actor === 'foreground' ? source || '' : 'webui';
-    const isExternal = trustTier === 'external';
     const body = await ctx.readJsonBody(req);
-    const notifyTargetKey = isExternal
-      ? sourceScope
-      : (typeof body.notifyTargetKey === 'string' && body.notifyTargetKey.trim()
-          ? body.notifyTargetKey.trim()
-          : sourceScope);
+    const requested = typeof body.notifyTargetKey === 'string' ? body.notifyTargetKey.trim() : '';
+    const notifyTargetKey = external || background ? source : requested || source;
     const resDel = await ctx.lifeRunner.startDelegate({
       title: String(body.title ?? ''),
       prompt: String(body.prompt ?? ''),
       trustOrigin: trustTier,
-      engine: !isExternal && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
-      model: !isExternal && typeof body.model === 'string' ? body.model.trim() : undefined,
-      cwd: !isExternal && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
+      engine: !external && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
+      model: !external && typeof body.model === 'string' ? body.model.trim() : undefined,
+      cwd: !external && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
       notifyTargetKey,
-      conversationId: typeof body.conversationId === 'string' ? body.conversationId.trim() : undefined,
-      ignoreQuota: !isExternal && body.ignoreQuota === true,
+      sourceScope: source, parentTaskId, replyTarget: background ? replyTarget : undefined,
+      resumeId: Number(body.resumeId) || undefined,
+      ignoreQuota: !external && body.ignoreQuota === true,
     });
     ctx.onLifeChange?.();
     ctx.sendJson(res, 200, resDel);
@@ -493,6 +522,10 @@ export async function handleLifeRoutes(
     const id = Number(body.id);
     if (!Number.isInteger(id) || id <= 0) {
       ctx.sendJson(res, 400, { error: '无效的委派任务 id' });
+      return true;
+    }
+    if (!canAccess(ctx.lifeStore.getDelegateTask(id))) {
+      ctx.sendJson(res, 404, { error: '未找到可操作的任务' });
       return true;
     }
     const canceled = await ctx.lifeRunner.cancelDelegate(id);

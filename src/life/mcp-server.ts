@@ -6,10 +6,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.QQ_COMPANION_ROOT
   ? path.resolve(process.env.QQ_COMPANION_ROOT)
   : path.resolve(__dirname, '..', '..');
-const ACTOR = process.env.LIFE_MCP_ACTOR === 'solo' ? 'solo' : 'foreground';
+const ACTOR = (process.env.LIFE_MCP_ACTOR || 'foreground') === 'foreground' ? 'foreground' : 'solo';
 const callCompanionApi = createCompanionApiClient(ROOT);
 
-const origin = process.env.LIFE_ORIGIN || ACTOR;
+const origin = process.env.LIFE_ORIGIN || process.env.LIFE_MCP_ACTOR || ACTOR;
 const TOOLS: readonly McpToolDef[] = [
   ...(origin === 'free_solo' ? [{
     name: 'self_next_solo', description: '安排下次独处，dueAt 为带时区的 ISO 时间，至少 15 分钟后。',
@@ -17,7 +17,7 @@ const TOOLS: readonly McpToolDef[] = [
   }] : []),
   {
     name: 'self_state_get',
-    description: '查看当下自记生活状态、待办预约、念头卡片与主动发话群白名单。',
+    description: '回想近况、关注点和上次独处，查看待办数量与联系范围。外部仅返回本会话可分享的经历。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -106,7 +106,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_delegate',
-    description: '异步派发日常后台子 Agent 执行多步调查、资料深查或排查（独立于自主成长），完成后自动回流结果。',
+    description: '异步委派独立工作，默认交还发起者。可并行，后台能只读查 QQ。续做传 resumeId。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -115,8 +115,8 @@ const TOOLS: readonly McpToolDef[] = [
         engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
         model: { type: 'string' },
         cwd: { type: 'string' },
-        notifyTargetKey: { type: 'string', description: '回报会话：webui / private:QQ / group:群号' },
-        conversationId: { type: 'string' },
+        ...(origin === 'foreground' ? { notifyTargetKey: { type: 'string', description: '受信任回合可指定回报场合' } } : {}),
+        resumeId: { type: 'integer', minimum: 1 },
       },
       required: ['title', 'prompt'],
       additionalProperties: false,
@@ -124,10 +124,13 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_delegate_list',
-    description: '列出近期日常后台委派任务及结果状态。',
+    description: '查委派进度。传 id 取结果，可等待 waitSec 秒或用 cancel 取消任务及其子任务。',
     inputSchema: {
       type: 'object',
       properties: {
+        id: { type: 'integer', minimum: 1 },
+        waitSec: { type: 'integer', minimum: 0, maximum: 60 },
+        cancel: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
       },
       additionalProperties: false,
@@ -142,29 +145,14 @@ async function callApi(
   return await callCompanionApi<Record<string, unknown>>(apiPath, {
     method: opts.method,
     body: opts.body,
-    headers: { 'x-mcp-actor': origin, 'x-life-target': process.env.LIFE_TARGET || '' },
+    headers: { 'x-mcp-actor': origin, 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-life-target': process.env.LIFE_TARGET || '' },
     timeoutMs: opts.timeoutMs ?? 20_000,
   });
 }
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (origin === 'free_solo' && name === 'self_next_solo') return callApi('/api/life/solo/next', { method: 'POST', body: args });
-  if (name === 'self_state_get') {
-    const [status, intents, thoughts] = await Promise.all([
-      callApi('/api/life/status'),
-      callApi('/api/life/intents?status=pending&limit=20'),
-      callApi('/api/life/thoughts?status=ready&limit=15'),
-    ]);
-    return {
-      now: new Date().toISOString(),
-      state: status.state,
-      proactiveAllowPrivate: status.proactiveAllowPrivate,
-      proactiveAllowGroups: status.proactiveAllowGroups,
-      ownerQQ: status.ownerQQ,
-      pendingIntents: intents.items ?? [],
-      readyThoughts: thoughts.items ?? [],
-    };
-  }
+  if (name === 'self_state_get') return callApi('/api/life/state');
   if (name === 'self_state_update') {
     return await callApi('/api/life/state', {
       method: 'POST',
@@ -181,7 +169,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const qs = new URLSearchParams();
     qs.set('status', String(args.status ?? 'pending'));
     if (args.kind) qs.set('kind', String(args.kind));
-    if (args.limit != null) qs.set('limit', String(args.limit));
+    qs.set('limit', String(args.limit ?? 8));
     return await callApi(`/api/life/intents?${qs}`);
   }
   if (name === 'self_schedule_cancel') {
@@ -203,15 +191,21 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     });
   }
   if (name === 'self_delegate') {
-    return await callApi('/api/life/delegates', {
-      method: 'POST',
-      body: args,
-      timeoutMs: 30_000,
-    });
+    const result = await callApi('/api/life/delegates', { method: 'POST', body: args, timeoutMs: 30_000 });
+    if (!result.started) throw Error(String(result.error));
+    const { id, status, replyTarget } = result.task as Record<string, unknown>;
+    return { id, status, replyTarget };
   }
   if (name === 'self_delegate_list') {
-    const qs = args.limit != null ? `?limit=${encodeURIComponent(String(args.limit))}` : '';
-    return await callApi(`/api/life/delegates${qs}`);
+    if (args.cancel) return callApi('/api/life/delegates/cancel', { method: 'POST', body: { id: args.id } });
+    const qs = new URLSearchParams({ limit: String(args.limit ?? 8) });
+    if (args.id) qs.set('id', String(args.id));
+    if (args.waitSec) qs.set('waitSec', String(args.waitSec));
+    const data = await callApi('/api/life/delegates?' + qs, { timeoutMs: 65_000 });
+    const items = data.items as Array<Record<string, unknown>>;
+    return { items: items.map(({ id, title, status, parentTaskId, summary, errorText }) =>
+      ({ id, title, status, parentTaskId: parentTaskId || undefined,
+        result: String(summary || errorText || '').slice(0, args.id ? 8000 : 160) })) };
   }
   throw new Error(`未知 life 工具：${name}`);
 }

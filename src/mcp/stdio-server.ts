@@ -105,7 +105,7 @@ function normalizeToolResult(raw: unknown): McpToolResult {
   if (raw && typeof raw === 'object' && Array.isArray((raw as McpToolResult).content)) {
     return raw as McpToolResult;
   }
-  const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {}, null, 2);
+  const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {});
   return { content: [{ type: 'text', text }] };
 }
 
@@ -169,6 +169,8 @@ export function startStdioMcpServer(options: StdioMcpServerOptions): { close: ()
         ? params.arguments
         : {}) as Record<string, unknown>;
       try {
+        const tools = typeof options.tools === 'function' ? options.tools() : options.tools;
+        if (!tools.some(t => t.name === toolName)) throw Error('当前会话无此工具');
         const res = await options.executeTool(toolName, toolArgs);
         sendFrame({ jsonrpc: '2.0', id, result: normalizeToolResult(res) });
       } catch (err) {

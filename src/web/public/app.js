@@ -12,6 +12,11 @@ import { QQSettingsPanel } from './panels/qq-settings.js';
 import { RuntimePanel } from './panels/runtime.js';
 import { StickersPanel } from './panels/stickers.js';
 
+import { Navigation, parseRoute } from './navigation.js';
+import { Overview } from './panels/overview.js';
+
+const panels = { home: Overview, chat: ChatPanel, life: LifePanel, memory: MemoryPanel, evolution: EvolutionPanel, eval: EvalPanel };
+const settings = { runtime: RuntimePanel, qq: QQSettingsPanel, stickers: StickersPanel };
 const html = htm.bind(h);
 
 function fmtCountdown(untilMs, nowMs) {
@@ -56,10 +61,25 @@ function upsertTurnTool(prev, ev) {
 }
 
 function App() {
-  const [tokenReady, setTokenReady] = useState(Boolean(bootstrapTokenFromHash()));
+  const [tokenReady, setTokenReady] = useState(() => Boolean(bootstrapTokenFromHash()));
   const [tokenInput, setTokenInput] = useState('');
-  const [evalId, setEvalId] = useState(null);
-  const [tab, setTab] = useState('chat');
+  const [{ tab, view, evalId }, setRoute] = useState(() => parseRoute(location.hash));
+  useEffect(() => {
+    let current = location.hash;
+    const navigate = () => {
+      if (document.querySelector('[data-unsaved]') && !window.confirm('离开会放弃未保存的记忆编辑，确定离开？')) {
+        history.replaceState(null, '', location.pathname + location.search + current);
+        return;
+      }
+      current = location.hash;
+      setRoute(parseRoute(current));
+    };
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, []);
+  useEffect(() => {
+    document.querySelector('.page-head [aria-current]')?.scrollIntoView({block:'nearest', inline:'nearest'});
+  }, [tab, view, tokenReady]);
   const [statusData, setStatusData] = useState(null);
   const [turns, setTurns] = useState([]);
   const [liveTurn, setLiveTurn] = useState(null);
@@ -180,92 +200,11 @@ function App() {
   }
 
   const rt = statusData?.runtime;
-  const gateEnabled = Boolean(statusData?.config?.decisionGate?.enabled);
-  const evoSt = statusData?.evolution;
-  const memRoutineOn = Boolean(statusData?.life?.memoryRoutine?.enabled);
-
+  const Panel = tab === 'settings' ? settings[view] || ProvidersPanel :
+    tab === 'memory' && view !== 'library' ? LifePanel : panels[tab];
   return html`
     <div class="shell">
-      <aside class="sidebar">
-        <div class="brand">
-          <span class="dot ${rt?.state || ''}"></span>
-          <span>qq-companion</span>
-        </div>
-        <nav class="nav">
-          <button class=${tab === 'chat' ? 'active' : ''} onClick=${() => setTab('chat')}>
-            <span>对话</span>
-            <span class="pill">${rt?.state === 'busy' ? '生成中' : '在线'}</span>
-          </button>
-          <button class=${tab === 'eval' ? 'active' : ''} onClick=${() => { setEvalId(null); setTab('eval'); }}>
-            <span>评估留底</span>
-            <span class="pill mono">${statusData?.stats?.totalTurns ?? 0}</span>
-          </button>
-          <button class=${tab === 'qq' ? 'active' : ''} onClick=${() => setTab('qq')}>
-            <span>QQ 通道</span>
-            <span class="pill ${statusData?.qq?.connected ? 'ok' : statusData?.qq?.enabled ? 'warn' : ''}">
-              ${statusData?.qq?.connected ? '已连' : statusData?.qq?.enabled ? '等待' : '关闭'}
-            </span>
-          </button>
-          <button class=${tab === 'providers' ? 'active' : ''} onClick=${() => setTab('providers')}>
-            <span>供应商与决策</span>
-            <span class="pill ${gateEnabled ? 'ok' : ''}">
-              ${gateEnabled
-                ? (statusData?.config?.decisionGate?.dryRun ? '影子' : '开启')
-                : '关闭'}
-            </span>
-          </button>
-          <button class=${tab === 'stickers' ? 'active' : ''} onClick=${() => setTab('stickers')}>
-            <span>商城表情</span>
-          </button>
-          <button class=${tab === 'memory' ? 'active' : ''} onClick=${() => setTab('memory')}>
-            <span>长期记忆</span>
-            <span class="pill mono ${statusData?.memory?.enabled ? 'ok' : ''}">
-              ${statusData?.memory?.enabled ? `${statusData?.memory?.docCount ?? 0} 篇` : '关闭'}
-            </span>
-          </button>
-          <button class=${tab === 'evolution' ? 'active' : ''} onClick=${() => setTab('evolution')}>
-            <span>自主成长</span>
-            <span class="pill ${evoSt?.running ? 'warn' : evoSt?.paused ? 'danger' : evoSt?.enabled ? 'ok' : ''}">
-              ${evoSt?.running
-                ? '演进中'
-                : evoSt?.paused
-                  ? '暂停'
-                  : (evoSt?.counts?.observingRuns || 0) > 0
-                    ? `观测${evoSt.counts.observingRuns}`
-                    : evoSt?.enabled
-                      ? '巡航'
-                      : '待命'}
-            </span>
-          </button>
-          <button class=${tab === 'life' ? 'active' : ''} onClick=${() => setTab('life')}>
-            <span>生活与记忆</span>
-            <span class="pill ${(statusData?.life?.counts?.readyThoughts || 0) > 0 ? 'warn' : memRoutineOn ? 'ok' : ''}">
-              ${(statusData?.life?.counts?.readyThoughts || 0) > 0
-                ? `${statusData.life.counts.readyThoughts}念头`
-                : memRoutineOn
-                  ? '定时'
-                  : '就绪'}
-            </span>
-          </button>
-          <button class=${tab === 'runtime' ? 'active' : ''} onClick=${() => setTab('runtime')}>
-            <span>双脑与角色</span>
-          </button>
-        </nav>
-        <div class="side-foot">
-          <div class="mono">[${rt?.engine || 'grok'}] ${rt?.model || 'grok-4.7'} (${rt?.reasoningEffort || 'low'})</div>
-          <div>角色：${rt?.roleName || '未选'}</div>
-          <div class="mono">
-            上下文：${rt?.context?.tokens > 0 ? (rt.context.tokens >= 1000 ? `${(rt.context.tokens / 1000).toFixed(1)}k` : rt.context.tokens) : '-'}
-            ${rt?.context?.chatMessages ? ` · ${rt.context.chatMessages}条` : ''}
-          </div>
-          <div>
-            QQ：${statusData?.qq?.connected ? '已连' : (statusData?.qq?.enabled ? '等待' : '关闭')}
-            ${statusData?.scheduler?.sleeping ? ' · 睡眠中' : ''}
-            ${backoffActive ? ` · 退避(${sched.consecutiveErrors})` : ''}
-          </div>
-        </div>
-      </aside>
-
+      <${Navigation} tab=${tab} view=${view} statusData=${statusData}/>
       <main class="main">
         ${backoffActive
           ? html`
@@ -287,32 +226,16 @@ function App() {
               </div>
             </div>`
           : null}
-        ${tab === 'chat'
-          ? html`<${ChatPanel}
-              runtime=${rt}
-              providers=${statusData?.config?.providers || []}
-              activeProviderId=${statusData?.config?.grok?.providerId || ''}
-              activeConfigModel=${statusData?.config?.grok?.model || ''}
-              turns=${turns}
-              liveTurn=${liveTurn}
-              onRefresh=${refreshAll}
-              onError=${setErrorMsg}
-            />`
-          : tab === 'eval'
-            ? html`<${EvalPanel} initialId=${evalId} onError=${setErrorMsg} />`
-            : tab === 'qq'
-              ? html`<${QQSettingsPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-              : tab === 'providers'
-                ? html`<${ProvidersPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                : tab === 'stickers'
-                  ? html`<${StickersPanel} statusData=${statusData} onError=${setErrorMsg} />`
-                  : tab === 'memory'
-                    ? html`<${MemoryPanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                    : tab === 'evolution'
-                      ? html`<${EvolutionPanel} statusData=${statusData} liveEvoTurn=${liveEvoTurn} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                      : tab === 'life'
-                        ? html`<${LifePanel} openEval=${id => { setEvalId(id); setTab('eval'); }} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`
-                        : html`<${RuntimePanel} statusData=${statusData} onRefresh=${refreshAll} onError=${setErrorMsg} />`}
+        ${statusData?.config ? html`<${Panel}
+          key=${tab + '/' + view}
+          view=${view} statusData=${statusData} runtime=${rt}
+          providers=${statusData.config.providers || []}
+          activeProviderId=${statusData.config.grok?.providerId || ''}
+          activeConfigModel=${statusData.config.grok?.model || ''}
+          turns=${turns} liveTurn=${liveTurn} liveEvoTurn=${liveEvoTurn}
+          openEval=${id => { location.hash = '#/eval/' + id; }} initialId=${evalId}
+          onRefresh=${refreshAll} onError=${setErrorMsg}
+        />` : html`<div class="empty">正在读取工作台…</div>`}
       </main>
     </div>
   `;

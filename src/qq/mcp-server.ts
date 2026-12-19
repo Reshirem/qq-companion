@@ -63,6 +63,7 @@ const TOOLS: readonly McpToolDef[] = [
       type: 'object',
       properties: {
         key: { type: 'string', description: 'group:群号 或 private:QQ号' },
+        continueTurn: { type: 'boolean', description: '普通 QQ 唤醒发送成功即结束，仍有后续操作时设 true' },
         messages: {
           description: '纯文本或多气泡数组（字符串或 {text?,replyToMessageId?,atUserIds?,autoAtReply?}）；群聊纯 @ 可省',
           oneOf: [
@@ -108,7 +109,7 @@ const TOOLS: readonly McpToolDef[] = [
     description: '发戳一戳（群聊必填 targetUserId）。',
     inputSchema: {
       type: 'object',
-      properties: { key: { type: 'string' }, targetUserId: { type: ['string', 'number'] } },
+      properties: { continueTurn: { type: 'boolean' }, key: { type: 'string' }, targetUserId: { type: ['string', 'number'] } },
       required: ['key'],
       additionalProperties: false,
     },
@@ -215,6 +216,7 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        continueTurn: { type: 'boolean' },
         key: { type: 'string' },
         stickerId: { type: 'string', minLength: 1 },
         replyToMessageId: { type: ['string', 'number'] },
@@ -302,6 +304,7 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        continueTurn: { type: 'boolean' },
         key: { type: 'string' },
         mode: {
           type: 'string',
@@ -379,7 +382,7 @@ async function callApi(apiPath: string, init: RequestInit = {}, timeoutMs = 20_0
   const token = getConsoleToken();
   const res = await fetch(`${getApiBase()}${apiPath}`, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(token ? { 'x-console-token': token } : {}) },
+    headers: { 'x-mcp-actor': 'foreground', 'content-type': 'application/json', ...(token ? { 'x-console-token': token } : {}) },
     signal: AbortSignal.timeout(timeoutMs),
   });
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -431,6 +434,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     if (args.reverseOrder !== undefined) qs.set('reverseOrder', args.reverseOrder ? 'true' : 'false');
     if (args.includeSeen === true) qs.set('includeSeen', 'true');
     return { content: [{ type: 'text', text: serializeModelData(await callApi(`/api/qq/history?${qs}`)) }] };
+  }
+  if (name.startsWith('qq_send_')) {
+    args = { ...args };
+    delete args.continueTurn;
   }
   if (name === 'qq_send_message') {
     const data = await callApi('/api/qq/send', { method: 'POST', body: JSON.stringify(args) }, 60_000);

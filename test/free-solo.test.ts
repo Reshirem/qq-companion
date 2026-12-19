@@ -1,4 +1,7 @@
 import test from 'node:test';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AttentionScheduler } from '../src/scheduler/attention.ts';
+import { handleLifeRoutes } from '../src/web/life-routes.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -76,8 +79,10 @@ test('free time survives a restart and connects a personal project, a scoped tho
   assert.equal(calls[0].options.trustTier, 'trusted');
   assert.equal(calls[0].options.timeoutMs, 1800000);
   assert.equal(store.getSolo().nextAt, later);
-  assert.match(store.foregroundSummary('group:12345',''), /一起看星星/);
-  assert.doesNotMatch(store.foregroundSummary('group:66666',''), /一起看星星|日记尾部/);
+  assert.match(JSON.stringify(store.recallLife('group:12345')), /一起看星星/);
+  assert.doesNotMatch(JSON.stringify(store.recallLife('group:12345')), /第一颗星|日记尾部|星空/);
+  assert.match(JSON.stringify(store.recallLife()), /我画好了第一颗星/);
+  assert.doesNotMatch(JSON.stringify(store.recallLife('group:66666')), /一起看星星|日记尾部/);
   assert.ok(store.timeline().some(e => e.summary === '我画好了第一颗星'));
   const goal = growth.createGoal({ title: '星图工具', sourceScope: 'free_solo' });
   growth.updateGoal(goal.id, { status: 'completed', progressNote: '投影功能已就绪' });
@@ -172,4 +177,112 @@ test('memory review is selective, versioned and backed up; failed self batches r
   await run();
   assert.equal(lifeStore.getRoutineState('memory_consolidate').cursorId, 63);
   assert.match(prompts[2], /自由独处 #62/);
+});
+
+test('nested delegates inherit scope, join exactly once, resume their session and cancel together', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nested-life-'));
+  const cfg = loadConfig(rootDir);
+  cfg.brain.foreground.engine = 'native';
+  cfg.brain.delegate = null;
+  const store = new LifeStore(path.join(rootDir, 'state', 'test.sqlite'));
+  const reports: number[] = [];
+  const calls: Array<{id: number; prompt: string; tier?: string; scope: string; session?: string}> = [];
+  const release = new Map<number, (text: string) => void>();
+  const brainManager = {
+    createEphemeralBrain(p: Parameters<BrainManager['createEphemeralBrain']>[0]) {
+      const env = p.mcpServers!.system.env!;
+      const id = Number(env.LIFE_TASK_ID);
+      return {
+        start: async () => {}, stop() {}, getStatus: () => ({ sessionId: p.sessionId || 'session-' + id }),
+        cancelTurn: async () => release.get(id)?.(''),
+        async sendPrompt(prompt: string, options: BrainTurnOptions) {
+          calls.push({ id, prompt, tier: options.trustTier, scope: env.LIFE_TARGET, session: p.sessionId });
+          const text = prompt.includes('子任务回报') ? '汇总完成' :
+            await new Promise<string>(resolve => release.set(id, resolve));
+          return { text, stopReason: 'end_turn' };
+        },
+      };
+    },
+  } as unknown as BrainManager;
+  const runner = new LifeRunner({
+    rootDir, getConfig: () => cfg, brainManager, lifeStore: store,
+    onDelegateFinished: task => reports.push(task.id),
+    getMcpSnapshot: () => ({ mcpServers: { system: { command: 'node', args: [] } }, skills: [], trustedExtensionIds: [] }),
+    getSkillIndexAppendix: () => '',
+  });
+  t.after(() => { runner.stop(); store.close(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  const input = { title: '查资料', prompt: '比较两份资料', trustOrigin: 'external' as const, sourceScope: 'group:12345' };
+  const start = async (extra: Partial<Parameters<LifeRunner['startDelegate']>[0]> = {}) => {
+    const out = await runner.startDelegate({ ...input, ...extra });
+    assert.ok(out.started);
+    return out.task.id;
+  };
+  const parent = await start();
+  assert.equal((await runner.startDelegate(input)).started, false);
+  const [a, b] = await Promise.all([1, 2].map(() => start({
+    parentTaskId: parent, trustOrigin: 'trusted', sourceScope: 'webui', notifyTargetKey: 'private:99999',
+  })));
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(c => c.tier === 'external' && c.scope === input.sourceScope));
+  assert.ok(store.children(parent).every(c => c.replyTarget === 'task:' + parent && !c.notifyTargetKey));
+  release.get(parent)!('等结果');
+  release.get(a)!('甲的资料');
+  assert.equal((await runner.waitForTask(a))?.status, 'completed');
+  assert.equal((await runner.waitForTask(parent, 5))?.status, 'running');
+  assert.deepEqual(reports, []);
+  release.get(b)!('乙的资料');
+  assert.equal((await runner.waitForTask(parent))?.summary, '汇总完成');
+  assert.match(calls.at(-1)!.prompt, /甲的资料/);
+  assert.match(calls.at(-1)!.prompt, /乙的资料/);
+  assert.deepEqual(reports, [parent]);
+  assert.equal((await runner.startDelegate({ ...input, sourceScope: 'group:99999', resumeId: parent })).started, false);
+  const next = await start({ resumeId: parent });
+  assert.equal(calls.at(-1)?.session, 'session-' + parent);
+  const child = await start({ parentTaskId: next });
+  await runner.cancelDelegate(next);
+  assert.equal((await runner.waitForTask(next))?.status, 'canceled');
+  assert.equal((await runner.waitForTask(child))?.status, 'canceled');
+  assert.deepEqual(reports, [parent]);
+});
+
+test('external delegate listing, lookup and cancellation respect the original recipient and scope', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'life-routing-'));
+  const cfg = loadConfig(rootDir);
+  const store = new LifeStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  const source = 'group:88888';
+  const create = (replyTarget: string, trustOrigin: 'external' | 'trusted' = 'external') =>
+    store.createDelegateTask({ title: 'fixture', prompt: 'sample', engine: 'native', model: 'test',
+      cwd: rootDir, sourceScope: source, replyTarget, notifyTargetKey: '', trustOrigin });
+  const root = create(source);
+  const solo = create('solo');
+  store.finishDelegateTask(solo.id, { status: 'completed', summary: 'scheduled activity' });
+  create('solo', 'trusted');
+  const canceled: number[] = [];
+  async function request(actor: string, scope: string, query = '?limit=1', cancelId = 0) {
+    const req: Partial<IncomingMessage> = { method: cancelId ? 'POST' : 'GET', headers: { 'x-mcp-actor': actor, 'x-life-target': scope } };
+    const url = new URL('http://localhost/api/life/delegates' + (cancelId ? '/cancel' : query));
+    let status = 0;
+    let ids: number[] = [];
+    await handleLifeRoutes(req as IncomingMessage, {} as ServerResponse, url, {
+      rootDir, lifeStore: store, getConfig: () => cfg, setConfig() {},
+      scheduler: { getActiveSourceScope: () => scope, getActiveTrustTier: () => 'external' } as AttentionScheduler,
+      lifeRunner: { getStatus: () => null, cancelDelegate: async (id: number) => canceled.push(id) } as unknown as LifeRunner,
+      readJsonBody: async () => ({ id: cancelId }),
+      sendJson: (_, code, data) => {
+        status = code;
+        ids = (data as { items?: Array<{ id: number }> }).items?.map(item => item.id) ?? [];
+      },
+    });
+    return { status, ids };
+  }
+  assert.deepEqual(await request('foreground', source), { status: 200, ids: [root.id] });
+  assert.deepEqual(await request('foreground', source, '?id=' + root.id), { status: 200, ids: [root.id] });
+  assert.deepEqual(await request('external', source), { status: 200, ids: [solo.id] });
+  assert.deepEqual(await request('external', source, '?id=' + solo.id), { status: 200, ids: [solo.id] });
+  assert.equal((await request('external', 'group:99999', '?id=' + solo.id)).status, 404);
+  assert.equal((await request('foreground', source, '?id=' + solo.id)).status, 404);
+  assert.equal((await request('foreground', source, '', solo.id)).status, 404);
+  assert.equal((await request('foreground', source, '', root.id)).status, 200);
+  assert.deepEqual(canceled, [root.id]);
 });

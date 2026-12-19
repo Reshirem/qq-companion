@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, type CompanionConfig } from '../src/config.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
-import { fetchProviderModels, resolveProviderUrls } from '../src/runtime/llm-providers.ts';
+import { clearProviderModelsCache, fetchProviderModels, resolveProviderModelMeta, resolveProviderUrls } from '../src/runtime/llm-providers.ts';
 import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -614,4 +616,109 @@ test('resolveProviderUrls derives /models URLs and fetchProviderModels normalize
     provider: { ...baseProvider, preset: 'custom', baseUrl: '' },
   });
   assert.equal(noUrlRes.ok, false);
+});
+
+test('gate routes Jev and catalog decision models directly through System One for both test and live calls', async () => {
+  const cfg = makeConfig({ model: 'jev-1.16', includeImages: true });
+  const calls: Array<{url: string; body: Record<string, unknown>}> = [];
+  let confidence = 0.9;
+  const gate = new DecisionGate({
+    getConfig: () => cfg,
+    resolveModel: async (_, name) => name === 'catalog-only' ? { type: 'decision', vision: true } : null,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      calls.push({url: String(url), body});
+      if (body.model === 'catalog-only' && confidence === 0) return jsonResponse({error:{type:'RegionError'}},403);
+      if (String(url).endsWith('/chat/completions')) return chatJsonResponse('{"action":"ignore","summary":"聊天摘要","reason":"闲聊"}');
+      return jsonResponse({answers:{ action:{choice:'ignore', confidence} }});
+    },
+  });
+  const event = { scopeKey:'group:12345', mode:'hot' as const, unreadCount:1,
+    messages:[{messageId:'id:1',text:'早上好',time:Date.now(),userId:'12345',sender:'甲'}],
+    roleName:'小雨', lastAiReplyAgo:'30s', images:[{mimeType:'image/jpeg',base64:'AAAA'}] };
+  const conn = await gate.testConnectivity();
+  assert.equal(conn.protocol, 'systemone');
+  assert.equal(conn.confidence, 0.9);
+  let imageLoads = 0;
+  const a = await gate.evaluateGroupWake({ ...event, loadImages: async () => { imageLoads++; return event.images; } });
+  assert.equal(imageLoads, 0);
+  assert.equal(a.usedFallback,false);
+  assert.equal(a.shouldSuppress,true);
+  assert.equal(a.summaryUpdated,false);
+  assert.equal(calls.length,2);
+  for (const {url,body} of calls) {
+    assert.ok(url.endsWith('/systemone'));
+    assert.equal(body.model,'jev-1.16');
+    assert.equal(typeof body.state,'string');
+    assert.ok(body.questions);
+    assert.equal(body.messages, undefined);
+  }
+  confidence = 0.2;
+  cfg.decisionGate.model = 'catalog-only';
+  const b = await gate.evaluateGroupWake(event);
+  assert.equal(b.shouldSuppress,false);
+  assert.equal(b.shouldWake,true);
+  assert.ok(Array.isArray(calls.at(-1)?.body.state));
+  confidence = 0;
+  cfg.decisionGate.fallbackModel = 'muse-ember-1.1';
+  const c = await gate.evaluateGroupWake(event);
+  assert.equal(c.usedFallback,true);
+  assert.equal(c.shouldSuppress,true);
+  assert.equal(c.summaryUpdated,true);
+  assert.equal(c.summary,'聊天摘要');
+  assert.ok(calls.at(-1)?.url.endsWith('/chat/completions'));
+  assert.match((await gate.testConnectivity()).message, /403.*地区/);
+  cfg.decisionGate.fallbackModel = cfg.decisionGate.model;
+  const before = calls.length;
+  assert.equal((await gate.evaluateGroupWake(event)).failOpen,true);
+  assert.equal(calls.length, before+1);
+});
+
+test('gate and connectivity share the provider catalog and respect actual model types on the wire', async t => {
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url!);
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/models') {
+      res.end(JSON.stringify({ data: [
+        { id: 'custom-judge', type: 'System One' },
+        { id: 'my-decision-chat', type: 'chat' },
+      ] }));
+    } else if (req.url === '/systemone/v1/systemone') {
+      res.end(JSON.stringify({ answers: { action: { choice: 'wake', confidence: 0.94 } } }));
+    } else if (req.url === '/v1/chat/completions') {
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"action":"wake","summary":"hello"}' } }] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  const id = 'local-gate-test';
+  t.after(() => { clearProviderModelsCache(id); server.close(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const origin = 'http://127.0.0.1:' + addr.port;
+  const cfg = makeConfig({ model: 'custom-judge' }, {
+    id, preset: 'custom', baseUrl: origin + '/v1', systemOneUrl: origin,
+  });
+  const gate = new DecisionGate({ getConfig: () => cfg, resolveModel: resolveProviderModelMeta });
+  const [a, b] = await Promise.all([gate.testConnectivity(), gate.testConnectivity()]);
+  assert.ok(a.ok && b.ok);
+  assert.equal(a.protocol, 'systemone');
+  const chat = await gate.testConnectivity({ model: 'my-decision-chat' });
+  assert.equal(chat.protocol, 'chat_completions');
+  assert.equal(chat.summary, 'hello');
+  assert.deepEqual(paths, ['/v1/models', '/systemone/v1/systemone', '/systemone/v1/systemone', '/v1/chat/completions']);
+  const provider = cfg.llmProviders.providers[0];
+  provider.systemOneUrl = '';
+  const missing = await gate.testConnectivity({ model: 'jev-1.16' });
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /未配置 System One/);
+  assert.equal(paths.length, 4);
+  provider.baseUrl = '';
+  provider.systemOneUrl = origin;
+  assert.equal((await gate.testConnectivity({ model: 'opaque' })).protocol, 'systemone');
+  assert.equal(paths.at(-1), '/systemone/v1/systemone');
 });

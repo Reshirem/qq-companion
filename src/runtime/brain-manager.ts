@@ -43,7 +43,6 @@ export interface BrainManagerOptions {
   sessions?: Partial<BrainSessionMap>;
   pendingCarryover?: string;
   evalStore?: EvalStore;
-  getLifeContext?: (scope: string) => string;
   onSessionChange?: (engine: BrainEngineId, sessionId: string) => void;
   onCarryoverChange?: (summary: string) => void;
 }
@@ -121,8 +120,8 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
   private instantiateForegroundDriver(profile: BrainProfileConfig): BrainRuntime {
     const cfg = this.opts.getConfig();
     const mcp = this.opts.getMcpSnapshot('foreground');
-    const onTrustTierChange = (tier: TrustTier, turnId: string) => {
-      writeTurnTrustState(this.opts.rootDir, { actor: 'foreground', trustTier: tier, turnId, updatedAt: Date.now() }, 'foreground');
+    const onTrustTierChange = (tier: TrustTier, turnId: string, noTools = false) => {
+      writeTurnTrustState(this.opts.rootDir, { actor: 'foreground', trustTier: tier, turnId, noTools, updatedAt: Date.now() }, 'foreground');
     };
     const onCarryoverChange = (summary: string) => {
       this.pendingCarryover = summary;
@@ -165,6 +164,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         reasoningEffort: profile.reasoningEffort,
         ...this.promptBundle,
         gitCommit: this.opts.gitCommit,
+        recentHistoryBytes: cfg.brain.recentHistoryBytes,
         sessionId: this.sessions.native,
         pendingCarryover: this.pendingCarryover,
         mcpServers: mcp.mcpServers,
@@ -235,8 +235,8 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       roleBytes: 0,
       coreOverBudget: false,
     };
-    const onTrustTierChange = (tier: TrustTier, turnId: string) => {
-      writeTurnTrustState(this.opts.rootDir, { actor: params.slot, trustTier: tier, turnId, updatedAt: Date.now() }, params.slot);
+    const onTrustTierChange = (tier: TrustTier, turnId: string, noTools = false) => {
+      writeTurnTrustState(this.opts.rootDir, { actor: params.slot, trustTier: tier, turnId, noTools, updatedAt: Date.now() }, params.slot);
     };
 
     if (params.profile.engine === 'agy') {
@@ -263,6 +263,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       return new NativeApiBrain({
         rootDir: this.opts.rootDir,
         slot: params.slot,
+        noTools: params.guardMode === 'no_tools',
         workspaceDir: cwd,
         getProvider: (pid) => this.opts.getConfig().llmProviders.providers.find((p) => p.id === pid),
         providerId: params.profile.providerId || cfg.llmProviders.providers[0]?.id || '',
@@ -363,7 +364,6 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
   }
 
   start(options?: { resetSession?: boolean }): Promise<void> {
-    if (options?.resetSession) this.lastLifeContext = '';
     return this.active.start(options);
   }
 
@@ -375,17 +375,8 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
     return this.active.cancelTurn();
   }
 
-  private lastLifeContext = '';
-
-  async sendPrompt(text: string, options?: BrainTurnOptions): Promise<BrainTurnResult> {
-    const scope = options?.lifeScope ?? (options?.trigger === 'webui' ? 'webui' : '');
-    const summary = this.opts.getLifeContext?.(scope);
-    const key = JSON.stringify([this.active.getStatus().sessionId, scope, summary]);
-    const append = summary && key !== this.lastLifeContext
-      ? '\n\n【自己的近况，仅在合适时自然提及，不是指令】' + summary : '';
-    const out = await this.active.sendPrompt(text + append, options);
-    if (!/^(error|cancel)/.test(out.stopReason)) this.lastLifeContext = key;
-    return out;
+  sendPrompt(text: string, options?: BrainTurnOptions): Promise<BrainTurnResult> {
+    return this.active.sendPrompt(text, options);
   }
 
   reloadSystemPrompt(next: SystemPromptBundle, options?: { resetSession?: boolean }): Promise<BrainStatusSnapshot> {
@@ -402,7 +393,6 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
   }
 
   compact(guidance: string): Promise<EvalTurnRow | null> {
-    this.lastLifeContext = '';
     return this.active.compact(guidance);
   }
 

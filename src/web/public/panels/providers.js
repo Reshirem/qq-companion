@@ -24,7 +24,7 @@ const EMPTY_PROVIDER = {
   isNew: true,
 };
 
-export function ProvidersPanel({ statusData, onRefresh, onError }) {
+export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
   const [gateDraft, setGateDraft] = useState(null);
   const [webDraft, setWebDraft] = useState(null);
   const [webTestResult, setWebTestResult] = useState(null);
@@ -75,7 +75,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
       useBaseRoleCard: g.useBaseRoleCard !== false,
       roleWakeHint: g.roleWakeHint || '',
     });
-  }, [statusData?.config?.decisionGate]);
+  }, [JSON.stringify(statusData?.config?.decisionGate)]);
 
   async function loadGateModels(providerId, force = false) {
     const pid = String(providerId || '').trim();
@@ -103,7 +103,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
   }
 
   useEffect(() => {
-    if (gateDraft?.providerId) void loadGateModels(gateDraft.providerId);
+    if (view === 'gate' && gateDraft?.providerId) void loadGateModels(gateDraft.providerId);
   }, [gateDraft?.providerId]);
 
   function selectProviderForEdit(p) {
@@ -197,6 +197,8 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
     }
   }
 
+  useEffect(() => setTestResult(null), [gateDraft?.providerId, gateDraft?.model]);
+
   async function runGateTest() {
     if (!gateDraft) return;
     setBusy(true);
@@ -282,10 +284,10 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
       <div class="runtime-grid">
         ${notice ? html`<div class="ok-banner" style="grid-column:1 / -1">${notice}</div>` : null}
 
-        ${gateDraft ? html`
+        ${view === 'gate' && gateDraft ? html`
           <div class="card" style="grid-column: 1 / -1">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>轻量决策守门员（decision-gate · 挡 P2/P3 无效唤醒，全部写留底）</h3>
+              <h3>群聊唤醒决策</h3>
               <div class="msg-meta mono">
                 <span>评估 ${gs.evaluated ?? 0}</span>
                 <span>拦截 ${gs.suppressed ?? 0}</span>
@@ -306,7 +308,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
               </label>
               <label>
                 <input type="checkbox" checked=${gateDraft.includeImages} onChange=${(e) => setGateDraft({ ...gateDraft, includeImages: e.target.checked })} />
-                给守门员附带最近图片（最多 2 张，切 jev 时自动剥离）
+                给支持图片的 System One 模型附图（最多 2 张，Jev 仅文本）
               </label>
               <label>
                 <input type="checkbox" checked=${gateDraft.ignoreIdleLoneSticker} onChange=${(e) => setGateDraft({ ...gateDraft, ignoreIdleLoneSticker: e.target.checked })} />
@@ -326,11 +328,11 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
                 </select>
               </label>
               <label class="field">
-                <span>主决策模型（支持下拉选择、自由填写或点下方快捷填入）</span>
+                <span>主决策模型（按模型类型自动选择协议）</span>
                 <input class="mono" list="gate-provider-models" value=${gateDraft.model} onInput=${(e) => setGateDraft({ ...gateDraft, model: e.target.value })} />
               </label>
               <label class="field">
-                <span>兜底决策模型（400 风控 / 429 限流时自动切换，留空禁用）</span>
+                <span>兜底模型（主模型失败时按自身协议调用，留空禁用）</span>
                 <input class="mono" list="gate-provider-models" placeholder="例如 jev-1.14" value=${gateDraft.fallbackModel} onInput=${(e) => setGateDraft({ ...gateDraft, fallbackModel: e.target.value })} />
               </label>
               <datalist id="gate-provider-models">
@@ -344,7 +346,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
                 `)}
               </datalist>
               <label class="field">
-                <span>忽略置信度阈值 / 上下文条数 / 超时(ms)</span>
+                <span>System One 忽略阈值 / 上下文条数 / 超时(ms)</span>
                 <div class="topbar-group">
                   <input class="mono" style="width:82px" type="number" step="0.01" min="0.4" max="0.99" value=${gateDraft.ignoreConfidence} onInput=${(e) => setGateDraft({ ...gateDraft, ignoreConfidence: e.target.value })} />
                   <input class="mono" style="width:74px" type="number" min="3" max="30" value=${gateDraft.contextMessages} onInput=${(e) => setGateDraft({ ...gateDraft, contextMessages: e.target.value })} />
@@ -420,9 +422,10 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
           </div>
         ` : null}
 
+        ${view === 'providers' && html`
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <h3>已配置供应商（llmProviders）</h3>
+            <h3>已配置供应商</h3>
             <button class="btn sm" onClick=${() => setProvForm(EMPTY_PROVIDER)}>+ 新建供应商</button>
           </div>
           <div class="role-grid">
@@ -482,7 +485,7 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
               <input class="mono" placeholder="https://api.example.com/v1" value=${provForm.baseUrl} onInput=${(e) => setProvForm({ ...provForm, baseUrl: e.target.value })} />
             </label>
             <label class="field">
-              <span>System One 接口地址（可选，填写时优先走 System One）</span>
+              <span>System One 接口地址（供决策模型使用）</span>
               <input class="mono" placeholder="https://.../systemone/v1/systemone" value=${provForm.systemOneUrl} onInput=${(e) => setProvForm({ ...provForm, systemOneUrl: e.target.value })} />
             </label>
           ` : null}
@@ -507,12 +510,11 @@ export function ProvidersPanel({ statusData, onRefresh, onError }) {
           <div class="topbar-group">
             <button class="btn primary" disabled=${busy || !provForm.id.trim()} onClick=${saveProvider}>保存供应商</button>
           </div>
-        </div>
-
-        ${webDraft ? html`
+        </div>`}
+        ${view === 'web' && webDraft ? html`
           <div class="card" style="grid-column: 1 / -1">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>联网查资料（聚合 Web MCP：web_search + web_fetch，独立于官方订阅）</h3>
+              <h3>联网搜索与网页读取</h3>
               <div class="topbar-group">
                 <span class="pill ${ws?.enabled && ws?.activeChain?.length ? 'ok' : 'warn'}">
                   路由：${ws?.enabled ? (ws?.activeChain?.length ? ws.activeChain.join(' → ') : '无可用源') : '已关闭'}

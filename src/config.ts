@@ -26,6 +26,7 @@ export interface BrainConfig {
   evolution: BrainProfileConfig;
   fallback: BrainProfileConfig | null;
   compactPrompt: string;
+  recentHistoryBytes: number;
   autoCompactTokens: number;
 }
 
@@ -327,6 +328,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
     },
     fallback: null,
     compactPrompt: DEFAULT_COMPACT_PROMPT,
+    recentHistoryBytes: 12_288,
     autoCompactTokens: 90_000,
   },
   evolution: {
@@ -671,6 +673,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
       evolution: evolutionBrain,
       fallback: fallbackBrain,
       compactPrompt,
+      recentHistoryBytes: clampInt(rawBrain.recentHistoryBytes, DEFAULT_CONFIG.brain.recentHistoryBytes, 1024, 512_000),
       autoCompactTokens,
     },
     evolution: {

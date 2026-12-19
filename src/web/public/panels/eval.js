@@ -1,3 +1,4 @@
+import { ToolList } from './tool-list.js';
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -33,7 +34,7 @@ export function EvalTurnList({ items, selectedId, onSelect, now }) {
         const compactTime = fmtDateTime(it.createdAt, { compact: true, now: refNow });
         const fullTime = fmtDateTime(it.createdAt, { withWeekday: true });
         return html`
-          <div
+          <button
             key=${it.id}
             class="eval-item ${it.id === selectedId ? 'selected' : ''}"
             onClick=${() => onSelect(it)}
@@ -55,7 +56,7 @@ export function EvalTurnList({ items, selectedId, onSelect, now }) {
                 return html`<span class="pill ${tone}">${lbl}</span>`;
               })}
             </div>
-          </div>
+          </button>
         `;
       })}
     </div>
@@ -84,7 +85,18 @@ export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSav
     </div>
 
     <div class="card">
-      <h3>人工标评（记录是否出现抗拒 / 出戏 / 错字）</h3>
+      <h3>输入</h3>
+      <div class="pre-box">${selected.promptPreview}</div>
+    </div>
+
+    <div class="card">
+      <h3>回复</h3>
+      <div class="pre-box">${selected.assistantText || '（空回复）'}</div>
+      ${selected.errorText ? html`<div class="error-banner">${selected.errorText}</div>` : null}
+    </div>
+
+    <details class="card">
+      <summary>人工标评与备注 ${selected.reviewNote && ' · 已备注'}</summary>
       <div class="topbar-group">
         ${REVIEW_TAGS.map((tag) => html`
           <button
@@ -105,50 +117,45 @@ export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSav
           保存备注
         </button>
       </div>
-    </div>
-
-    <div class="card">
-      <h3>输入内容（${TRIGGER_LABELS[selected.trigger] || selected.trigger} · 角色：${selected.roleName || '无'}）</h3>
-      <div class="pre-box">${selected.promptPreview}</div>
-    </div>
-
-    <div class="card">
-      <h3>模型回复（stop=${selected.stopReason || 'n/a'}）</h3>
-      <div class="pre-box">${selected.assistantText || '（空回复）'}</div>
-      ${selected.errorText ? html`<div class="error-banner">${selected.errorText}</div>` : null}
-    </div>
-
+    </details>
     ${selected.thinkingText
       ? html`
-        <div class="card">
-          <h3>思考过程</h3>
+        <details class="card">
+          <summary>思考过程</summary>
           <div class="pre-box mono" style="font-size:12px">${selected.thinkingText}</div>
-        </div>`
+        </details>`
       : null}
 
     ${selected.toolCalls?.length
       ? html`
-        <div class="card">
-          <h3>工具调用（${selected.toolCalls.length}）</h3>
-          <div class="pre-box mono" style="font-size:12px">${JSON.stringify(selected.toolCalls, null, 2)}</div>
-        </div>`
+        <details class="card">
+          <summary>工具调用（${selected.toolCalls.length}）</summary>
+          <${ToolList} tools=${selected.toolCalls}/>
+        </details>`
       : null}
 
-    <div class="card">
-      <h3>耗时与用量</h3>
+    <details class="card">
+      <summary>耗时与用量</summary>
       <div class="msg-meta mono">
-        <span>耗时 ${selected.durationMs}ms</span>
-        <span>输入 ${selected.usage?.inputTokens || 0}</span>
+        <span>结束原因 ${selected.stopReason || "未知"} · 耗时 ${selected.durationMs}ms</span>
+        <span>累计输入 ${selected.usage?.inputTokens || 0}</span>
+        <span>扣除缓存读取 ${Math.max(0, (selected.usage?.inputTokens || 0) - (selected.usage?.cachedReadTokens || 0))}</span>
+        ${selected.usage?.requests && Object.entries({
+          calls: '请求次数', firstInput: '首请求输入', lastInput: '末请求输入', promptBytes: '系统提示 B',
+          toolsBytes: '工具声明 B', historyBytes: '历史 B', eventBytes: '事件 B',
+          lifeBytes: '生活 B', prefetchBytes: '历史预取 B', resultBytes: '工具结果 B'
+        }).filter(([k]) => selected.usage.requests[k] != null).map(([k,label]) => html`<span>${label} ${selected.usage.requests[k]}</span>`)}
         <span>缓存 ${selected.usage?.cachedReadTokens || 0}</span>
         <span>输出 ${selected.usage?.outputTokens || 0}</span>
         <span>思考 ${selected.usage?.reasoningTokens || 0}</span>
         <span>折算 ${fmtCost(selected.usage?.costUsdTicks)}</span>
       </div>
-    </div>
+    </details>
   `;
 }
 
 export function EvalPanel({ onError, initialId }) {
+  const [reading, setReading] = useState(Boolean(initialId));
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState({ totalTurns: 0, byModel: [] });
   const [selectedId, setSelectedId] = useState(null);
@@ -168,6 +175,7 @@ export function EvalPanel({ onError, initialId }) {
     try {
       const data = await apiFetch(`/api/eval/turns?${qs.toString()}`);
       setItems(data.items || []);
+      if (!data.items?.length) setReading(false);
       setStats(data.stats || { totalTurns: 0, byModel: [] });
       if (data.items?.length && !data.items.some((x) => x.id === selectedId)) {
         setSelectedId(data.items[0].id);
@@ -183,6 +191,7 @@ export function EvalPanel({ onError, initialId }) {
   const selected = items.find((x) => x.id === selectedId) || null;
 
   function selectItem(item) {
+    setReading(true);
     setSelectedId(item.id);
     setNoteDraft(item.reviewNote || '');
   }
@@ -215,11 +224,9 @@ export function EvalPanel({ onError, initialId }) {
 
   return html`
     <div class="eval-wrap">
-      <div class="stats-strip">
-        <div class="stat-card">
-          <div class="title"><span>总留底轮数</span><span class="mono">${stats.totalTurns}</span></div>
-          <div class="sub">自动存于 SQLite，支持按模型/抗拒筛选</div>
-        </div>
+      <details class="metrics">
+        <summary>共 ${stats.totalTurns} 条记录 · 查看模型统计</summary>
+        <div class="stats-strip">
         ${(stats.byModel || []).map((m) => {
           const cacheRate = m.totalInputTokens > 0
             ? Math.round((m.totalCachedTokens / (m.totalInputTokens + m.totalCachedTokens)) * 100)
@@ -240,7 +247,7 @@ export function EvalPanel({ onError, initialId }) {
           `;
         })}
       </div>
-
+      </details>
       <div class="filter-bar">
         <select value=${filter.model} onChange=${(e) => { const n = { ...filter, model: e.target.value }; setFilter(n); load(n); }}>
           <option value="">全部模型</option>
@@ -268,12 +275,13 @@ export function EvalPanel({ onError, initialId }) {
         <button class="btn" style="margin-left:auto" onClick=${exportJsonl}>导出 JSONL</button>
       </div>
 
-      <div class="eval-split">
+      <div class=${'eval-split' + (reading ? ' reading' : '')}>
         <div class="eval-list">
           <${EvalTurnList} items=${items} selectedId=${selectedId} onSelect=${selectItem} />
         </div>
 
-        <div class="eval-detail">
+        <div class="eval-detail" key=${selectedId}>
+          <button class="btn back-list" onClick=${() => { setReading(false); if (initialId) location.hash = "#/eval"; }}>‹ 返回列表</button>
           <${EvalTurnDetail}
             selected=${selected}
             noteDraft=${noteDraft}

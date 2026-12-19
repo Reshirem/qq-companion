@@ -8,7 +8,6 @@ import {
 import {
   ensureWorkspaceScaffold,
   formatLocalClockLabel,
-  listWorkspaceFiles,
   type LifeStore,
 } from '../life/store.ts';
 import {
@@ -483,12 +482,11 @@ export class EvolutionRunner extends EventEmitter {
     reason: string;
   }): string {
     const cfg = this.opts.getConfig();
-    const state = this.opts.lifeStore.getState();
+    const tasks = this.opts.lifeStore.delegateFeedback('evolution');
     const openGoals = this.opts.evolutionStore.listGoals({ status: 'open', limit: 10 });
     const observingRuns = this.opts.evolutionStore.listRuns({ verdict: 'observing', limit: 6 });
     const recentRuns = this.opts.evolutionStore.listRuns({ verdict: 'all', limit: 6 });
     const anchor = loadIdentityAnchor(this.opts.rootDir);
-    const wsFiles = listWorkspaceFiles(path.join(this.opts.rootDir, 'state', 'workspace')).map((f) => f.path);
 
     const lines: string[] = [
       `【后台持续自主演进｜${formatLocalClockLabel(params.nowMs)}】`,
@@ -537,12 +535,7 @@ export class EvolutionRunner extends EventEmitter {
       }
     }
 
-    if (state.statusText || state.focus) {
-      lines.push('', `上次生活状态：${state.statusText || '无'}${state.focus ? `｜近期焦点：${state.focus}` : ''}`);
-    }
-    if (wsFiles.length) {
-      lines.push(`工作区文件：${wsFiles.slice(0, 15).join(', ')}`);
-    }
+    if (tasks) lines.push('委派进展（self_delegate_list 按 id 查阅）' + tasks);
     lines.push(
       `本轮为连续推进第 ${this.continuousSteps + 1}/${cfg.evolution.maxContinuousSteps} 步。结束前请调用 evo_checkpoint 保存进度与下一拍节奏，并用一句第一人称独白收尾。`,
     );
@@ -589,7 +582,7 @@ export class EvolutionRunner extends EventEmitter {
       this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: t0 }).map((t) => t.id),
     );
     const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
-      includeExtended: false,
+      includeExtended: false, coreOverride: EVOLUTION_SYSTEM_ADDENDUM,
       extraAppendix: this.resolveSkillIndexAppendix(),
     });
     const mcp = this.opts.getMcpSnapshot('evolution');
@@ -597,7 +590,7 @@ export class EvolutionRunner extends EventEmitter {
       profile: resolved.profile,
       slot: 'evolution',
       cwd: this.opts.rootDir,
-      systemPrompt: `${promptInfo.prompt}${EVOLUTION_SYSTEM_ADDENDUM}`,
+      systemPrompt: promptInfo.prompt,
       roleName: promptInfo.roleName,
       mcpServers: mcp.mcpServers,
       skills: mcp.skills,

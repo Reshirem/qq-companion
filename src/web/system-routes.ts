@@ -1,3 +1,4 @@
+import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   normalizeBrainEngineId,
@@ -38,25 +39,6 @@ export interface SystemRouteContext {
   onEvolutionChange?: () => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
-}
-
-function resolveRequestTrust(req: IncomingMessage, scheduler?: AttentionScheduler): {
-  actor: 'webui' | 'foreground' | 'evolution';
-  trustTier: TrustTier;
-  sourceScope: string;
-} {
-  const actorHeader = String(req.headers['x-mcp-actor'] ?? '').trim().toLowerCase();
-  if (actorHeader === 'external') return { actor: 'foreground', trustTier: 'external', sourceScope: String(req.headers['x-life-target'] || 'external') };
-  if (actorHeader === 'free_solo' || actorHeader === 'solo') return { actor: 'foreground', trustTier: 'trusted', sourceScope: actorHeader };
-  if (actorHeader === 'evolution') {
-    return { actor: 'evolution', trustTier: 'trusted', sourceScope: 'evolution' };
-  }
-  if (actorHeader === 'foreground') {
-    const tier = scheduler?.getActiveTrustTier() ?? 'trusted';
-    const scope = scheduler?.getActiveSourceScope() || 'webui';
-    return { actor: 'foreground', trustTier: tier, sourceScope: scope };
-  }
-  return { actor: 'webui', trustTier: 'trusted', sourceScope: 'webui' };
 }
 
 function requireTrusted(
@@ -391,6 +373,18 @@ export async function handleSystemRoutes(
   if (req.method === 'GET' && pathname === '/api/evolution/state') {
     const statusParam = (url.searchParams.get('status') || 'all') as EvolutionGoalStatus | 'all' | 'open';
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 30));
+    if (url.searchParams.has('brief')) {
+      const { sourceScope, trustTier } = resolveRequestTrust(req, ctx.scheduler);
+      const goals = ctx.evolutionStore.listGoals({ status: statusParam, limit })
+        .filter(g => trustTier === 'trusted' || g.sourceScope === sourceScope);
+      const runs = ctx.evolutionStore.listRuns({ verdict: 'all', limit });
+      ctx.sendJson(res, 200, {
+        goals: goals.map(({ id, title, status, nextStep, priority }) => ({ id, title, status, priority, nextStep: nextStep.slice(0, 160) })),
+        runs: runs.filter(r => goals.some(g => g.id === r.goalId))
+          .map(({ id, goalId, mode, verdict }) => ({ id, goalId, mode, verdict })),
+      });
+      return true;
+    }
     ctx.sendJson(res, 200, {
       status: ctx.evolutionRunner.getStatus(),
       activeTurn: ctx.evolutionRunner.getActiveTurn(),

@@ -137,7 +137,7 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
     <div class="runtime-wrap">
       <div class="runtime-grid">
         <div class="card">
-          <h3>可插拔前台主脑（支持跨引擎热切）</h3>
+          <h3>前台主脑</h3>
           <div class="msg-meta" style="margin-bottom:8px">
             <span class="pill ${rt?.state === 'ready' ? 'ok' : rt?.state === 'error' ? 'danger' : 'warn'}">
               ${rt?.engine || 'grok'} · ${rt?.state || 'unknown'}
@@ -204,7 +204,7 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
         </div>
 
         <div class="card">
-          <h3>最小身份锚点（号主专属锁定）</h3>
+          <h3>身份锚点</h3>
           <div class="msg-meta" style="margin-bottom:8px">
             AI 可自主演进角色细节、工具与源码，但无法越权改写下方核心身份锚点。
           </div>
@@ -246,7 +246,7 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
         </div>
 
         <div class="card" style="grid-column: 1 / -1">
-          <h3>当前完整系统提示词预览（含已挂载 extensions/ 技能索引）</h3>
+          <h3>系统提示词</h3>
           <details class="msg-details">
             <summary>展开查看完整提示词（共 ${promptPreview?.prompt?.length || 0} 字符）</summary>
             <pre>${promptPreview?.prompt || ''}</pre>

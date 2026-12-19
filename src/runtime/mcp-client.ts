@@ -282,7 +282,7 @@ export async function connectMcpServer(
         const res = (await rpc(
           'tools/call',
           { name, arguments: args },
-          { timeoutMs: callOpts?.timeoutMs ?? 90_000, signal: callOpts?.signal },
+          { timeoutMs: callOpts?.timeoutMs ?? (serverId === 'system' ? 250_000 : serverId === 'qq' ? 190_000 : 90_000), signal: callOpts?.signal },
         )) as { content?: unknown; isError?: boolean };
         return {
           content: normalizeMcpBlocks(res?.content),

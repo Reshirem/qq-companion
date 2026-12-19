@@ -10,6 +10,9 @@ export type LifeActor = 'foreground' | 'solo' | 'webui' | 'system';
 export type DelegateTaskStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
 export interface DelegateTaskRow {
+  parentTaskId?: number;
+  sourceScope?: string;
+  replyTarget?: string;
   id: number;
   title: string;
   prompt: string;
@@ -29,6 +32,7 @@ export interface DelegateTaskRow {
 export type RoutineRunStatus = '' | 'ok' | 'skipped' | 'error' | 'canceled';
 
 const initialSolo = {
+  lastExperience: null as { at: number; summary: string } | null,
   nextAt: 0, reason: '', planned: false, failures: 0, startedAt: 0,
   lastAt: 0, lastStatus: '' as RoutineRunStatus, lastSummary: '', lastError: '', lastEvalId: 0,
 };
@@ -234,6 +238,9 @@ function mapProactiveLog(row: Record<string, unknown>): ProactiveLogRecord {
 
 function mapDelegate(row: Record<string, unknown>): DelegateTaskRow {
   return {
+    parentTaskId: Number(row.parent_task_id || 0),
+    sourceScope: String(row.source_scope || row.notify_target_key || 'webui'),
+    replyTarget: String(row.reply_target || row.notify_target_key || 'webui'),
     id: Number(row.id),
     title: String(row.title ?? ''),
     prompt: String(row.prompt ?? ''),
@@ -376,6 +383,13 @@ export class LifeStore {
       this.db.exec('ALTER TABLE self_intents ADD COLUMN allow_agy INTEGER NOT NULL DEFAULT 1');
     }
     const delCols = this.db.prepare('PRAGMA table_info(delegate_tasks)').all() as Array<{ name?: string }>;
+    for (const [name, definition] of Object.entries({
+      parent_task_id: 'INTEGER NOT NULL DEFAULT 0',
+      source_scope: "TEXT NOT NULL DEFAULT ''",
+      reply_target: "TEXT NOT NULL DEFAULT ''",
+    })) {
+      if (!delCols.some(c => c.name === name)) this.db.exec('ALTER TABLE delegate_tasks ADD COLUMN ' + name + ' ' + definition);
+    }
     if (!delCols.some((c) => c.name === 'trust_origin')) {
       this.db.exec("ALTER TABLE delegate_tasks ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'trusted'");
     }
@@ -613,14 +627,20 @@ export class LifeStore {
     return mapThought(row);
   }
 
-  foregroundSummary(scope: string, ownerQQ: string, now = this.nowFn()): string {
-    const { focus, statusText, updatedAt } = this.getState();
-    const target = scope === 'webui' ? 'private:' + ownerQQ : scope;
-    const shares = this.db.prepare(`SELECT summary FROM self_thoughts WHERE
-      ((target_key = ? AND target_key <> '') OR (target_key = '' AND ? = 1)) AND status IN ('ready','sent','handed_off')
-      AND expires_at > ? ORDER BY created_at DESC LIMIT 2`).all(target, scope === 'webui' || (!!ownerQQ && scope === 'private:' + ownerQQ) ? 1 : 0, now);
-    return [focus && '近期关注 ' + focus, statusText && now - updatedAt < 6 * 3600000 && '近况 ' + statusText,
-      ...shares.map(r => '可聊的经历 ' + String(r.summary).slice(0, 180))].filter(Boolean).join('。');
+  recallLife(externalScope?: string) {
+    const now = this.nowFn();
+    const state = this.getState();
+    if (externalScope !== undefined) {
+      // Only material explicitly addressed to this conversation is shareable.
+      const experiences = this.db.prepare(`SELECT summary, created_at AS at FROM self_thoughts
+        WHERE target_key = ? AND target_key <> '' AND status IN ('ready','handed_off','sent')
+        AND expires_at > ? ORDER BY created_at DESC, id DESC LIMIT 2`).all(externalScope, now);
+      return { now: new Date(now).toISOString(), experiences };
+    }
+    const solo = this.getSolo();
+    const lastSolo = solo.lastExperience ?? (solo.lastStatus === 'ok' && solo.lastSummary
+      ? { at: solo.lastAt, summary: solo.lastSummary } : null);
+    return { now: new Date(now).toISOString(), state, lastSolo, counts: this.getCounts() };
   }
 
   getThought(id: number): SelfThoughtRow | null {
@@ -795,7 +815,27 @@ export class LifeStore {
     return { pendingIntents, readyThoughts, handedOffThoughts, runningDelegates };
   }
 
+  sessionRunning(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM delegate_tasks WHERE conversation_id = ? AND status = 'running'").get(id);
+  }
+
+  delegateFeedback(target: string, scope?: string): string {
+    return this.listDelegateTasks(5, scope, target)
+      .map(t => '#' + t.id + ' ' + t.status + ' ' + t.title.slice(0, 60)).join('、');
+  }
+
+  hasExternalRoot(): boolean {
+    return !!this.db.prepare("SELECT 1 FROM delegate_tasks WHERE trust_origin = 'external' AND parent_task_id = 0 AND status = 'running' LIMIT 1").get();
+  }
+
+  children(parentTaskId: number): DelegateTaskRow[] {
+    return this.db.prepare('SELECT * FROM delegate_tasks WHERE parent_task_id = ? ORDER BY id').all(parentTaskId).map(mapDelegate);
+  }
+
   createDelegateTask(input: {
+    parentTaskId?: number;
+    sourceScope?: string;
+    replyTarget?: string;
     title: string;
     prompt: string;
     trustOrigin?: TrustTier;
@@ -809,8 +849,8 @@ export class LifeStore {
     const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
     const info = this.db
       .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
       )
       .run(
         input.title.slice(0, 120),
@@ -821,7 +861,7 @@ export class LifeStore {
         input.cwd.slice(0, 400),
         String(input.notifyTargetKey ?? '').trim().slice(0, 80),
         String(input.conversationId ?? '').trim().slice(0, 120),
-        now,
+        now, input.parentTaskId || 0, input.sourceScope || '', input.replyTarget || '',
       );
     return this.getDelegateTask(Number(info.lastInsertRowid))!;
   }
@@ -852,10 +892,13 @@ export class LifeStore {
     return this.getDelegateTask(id);
   }
 
-  listDelegateTasks(limit = 20): DelegateTaskRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM delegate_tasks ORDER BY id DESC LIMIT ?')
-      .all(Math.min(50, Math.max(1, limit))) as Array<Record<string, unknown>>;
+  listDelegateTasks(limit = 20, scope?: string, target?: string, tier?: TrustTier): DelegateTaskRow[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM delegate_tasks WHERE (? IS NULL OR source_scope = ?)
+        AND (? IS NULL OR reply_target = ?) AND (? IS NULL OR trust_origin = ?)
+      ORDER BY id DESC LIMIT ?
+    `).all(scope ?? null, scope ?? null, target ?? null, target ?? null, tier ?? null, tier ?? null,
+      Math.min(50, Math.max(1, limit)));
     return rows.map(mapDelegate);
   }
 

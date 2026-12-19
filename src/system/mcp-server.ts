@@ -6,7 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.QQ_COMPANION_ROOT
   ? path.resolve(process.env.QQ_COMPANION_ROOT)
   : path.resolve(__dirname, '..', '..');
-const ACTOR = process.env.SYSTEM_MCP_ACTOR === 'evolution' ? 'evolution' : 'foreground';
+const ACTOR = process.env.SYSTEM_MCP_ACTOR || 'foreground';
 const callApi = createCompanionApiClient(ROOT);
 
 const FOREGROUND_TOOLS: readonly McpToolDef[] = [
@@ -17,7 +17,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'evo_propose',
-    description: '向自主成长账本登记自身短板、新能力点子或源码改进目标（入队即触发后台评估）。',
+    description: '向自主成长账本登记自身短板、新能力点子或源码改进目标（可与日常委派并行，暂停时保留队列）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -25,7 +25,6 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
         kind: { type: 'string', enum: ['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore'] },
         hypothesis: { type: 'string', maxLength: 2000, description: '现象、痛点与改进思路' },
         nextStep: { type: 'string', maxLength: 1000 },
-        sourceScope: { type: 'string' },
         priority: { type: 'integer', minimum: 1, maximum: 10 },
       },
       required: ['title'],
@@ -67,7 +66,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_qq_history_readonly',
-    description: '后台只读无痕反查指定 QQ 会话近期聊天记录，不改前台未读游标。',
+    description: '只读 QQ 原文，不改未读。外部任务仅限来源会话。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -182,10 +181,12 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
 
 const TOOLS: readonly McpToolDef[] = ACTOR === 'evolution'
   ? [...FOREGROUND_TOOLS, ...EVOLUTION_ONLY_TOOLS]
-  : FOREGROUND_TOOLS;
+  : ACTOR === 'delegate'
+    ? [...FOREGROUND_TOOLS, ...EVOLUTION_ONLY_TOOLS.filter(t => t.name === 'sys_qq_history_readonly')]
+    : FOREGROUND_TOOLS;
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const actorHeaders = { 'x-mcp-actor': process.env.LIFE_ORIGIN || ACTOR, 'x-life-target': process.env.LIFE_TARGET || '' };
+  const actorHeaders = { 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-mcp-actor': process.env.LIFE_ORIGIN || ACTOR, 'x-life-target': process.env.LIFE_TARGET || '' };
   if (name === 'sys_introspect') {
     return await callApi('/api/system/introspect', { headers: actorHeaders });
   }
@@ -214,6 +215,8 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const qs = new URLSearchParams();
     if (args.status) qs.set('status', String(args.status));
     if (args.limit != null) qs.set('limit', String(args.limit));
+    qs.set('brief', '1');
+    if (!args.limit) qs.set('limit', '8');
     return await callApi(`/api/evolution/state?${qs}`, { headers: actorHeaders });
   }
   if (name === 'evo_begin_run') {

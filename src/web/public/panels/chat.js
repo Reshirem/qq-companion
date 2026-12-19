@@ -1,3 +1,4 @@
+import { ToolList } from './tool-list.js';
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -43,6 +44,7 @@ function describeModelSwitch(prevModel, prevEffort, nextModel, nextEffort, manag
 }
 
 export function ChatPanel({
+  openEval,
   runtime,
   providers = [],
   activeProviderId = '',
@@ -60,6 +62,7 @@ export function ChatPanel({
   const [providerModelsMap, setProviderModelsMap] = useState({});
   const modelsFetchStateRef = useRef({});
   const scrollRef = useRef(null);
+  const follow = useRef(true);
   const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || switching || resetting;
 
   const chatProviders = providers.filter((p) => p.preset !== 'custom' || Boolean(p.baseUrl));
@@ -112,12 +115,13 @@ export function ChatPanel({
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [chatTurns.length, pendingSwitch, liveTurn?.text?.length, liveTurn?.thinking?.length]);
 
   async function handleSend() {
-    const text = input.trim();
-    if (!text || isBusy) return;
+    const text = input;
+    if (!text.trim() || isBusy) return;
+    follow.current = true;
     setInput('');
     setSending(true);
     try {
@@ -238,10 +242,9 @@ export function ChatPanel({
   return html`
     <div class="chat-wrap">
       <div class="topbar">
-        <div class="topbar-group">
-          <span class="pill ${runtime?.roleName ? 'ok' : ''}">
-            ${runtime?.roleName ? `角色：${runtime.roleName}` : '未选角色卡'}
-          </span>
+        <details class="model-picker">
+          <summary>${runtime?.roleName || '未选角色'}　·　${runtime?.model || '选择模型'}</summary>
+          <div class="topbar-group">
           <select
             value=${selectedProvider}
             disabled=${isBusy}
@@ -294,6 +297,7 @@ export function ChatPanel({
             ? html`<span class="pill danger" title=${providerEntry.error}>列表拉取失败</span>`
             : null}
         </div>
+        </details>
         <div class="topbar-group">
           ${runtime?.sessionId
             ? html`<span class="pill mono" title="当前 ACP 会话 ID：${runtime.sessionId}">会话 ${runtime.sessionId.slice(0, 8)}</span>`
@@ -302,17 +306,20 @@ export function ChatPanel({
             上下文 ${fmtTokens(ctxTokens)}
           </span>
           <button class="btn" disabled=${isBusy} onClick=${handleCompact} title="按生活回忆视角压缩上下文">
-            压缩 /compact
+            压缩
           </button>
-          <button class="btn" disabled=${isBusy} onClick=${handleResetSession} title="清空当前上下文并开启全新会话（历史记录仍保留在评估留底）">
+          <button class="btn" disabled=${isBusy} onClick=${handleResetSession} title="清空当前上下文并开启全新会话（历史记录仍保留在记录）">
             ${resetting ? '正在开启…' : '新会话'}
           </button>
         </div>
       </div>
 
-      <div class="chat-scroll" ref=${scrollRef}>
+      <div class="chat-scroll" ref=${scrollRef} onScroll=${e => {
+        const el = e.currentTarget;
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+      }}>
         ${!chatTurns.length && !liveTurn
-          ? html`<div class="empty">发一句话开始实测吧。每一轮都会自动留底到 SQLite，可在下方一键标评是否有抗拒反应。</div>`
+          ? html`<div class="empty">发条消息，开始对话。</div>`
           : null}
 
         ${chatTurns.map((t, idx) => {
@@ -335,6 +342,33 @@ export function ChatPanel({
             <div class="bubble">${t.promptPreview}</div>
           </div>
           <div class="msg msg-bot">
+            <div class="bubble">
+              ${t.assistantText || (t.errorText ? `（错误：${t.errorText}）` : (t.trigger === 'compact' ? '（上下文压缩已完成）' : '（空回复）'))}
+            </div>
+            <div class="msg-meta">
+              <span title=${fmtDateTime(t.createdAt, { withWeekday: true })}>${fmtDateTime(t.createdAt, { compact: true })}</span>
+              <button class="link" onClick=${() => openEval(t.id)}>回合 #${t.id} ›</button>
+              ${(t.flags || []).map((f) => {
+                const [lbl, tone] = FLAG_LABELS[f] || [f, 'muted'];
+                return html`<span class="pill ${tone}">${lbl}</span>`;
+              })}
+            </div>
+            <details class="msg-details">
+              <summary>回合详情与标评${t.toolCalls?.length ? ' · ' + t.toolCalls.length + ' 次调用' : ''}</summary>
+              <div class="msg-meta">
+              <span class="mono">${t.model} · ${t.reasoningEffort}</span>
+              <span>${(t.durationMs / 1000).toFixed(1)}s</span>
+              <span>缓存 ${t.usage?.cachedReadTokens || 0} / 累计输入 ${t.usage?.inputTokens || 0} ${t.usage?.requests ? t.usage.requests.calls + " 次请求" : ""}</span>
+              <span>${fmtCost(t.usage?.costUsdTicks)}</span>
+              <span style="margin-left:auto;display:inline-flex;gap:4px">
+                ${REVIEW_TAGS.map((tag) => html`
+                  <button
+                    class="btn sm ${t.reviewTag === tag.id ? 'primary' : ''}"
+                    onClick=${() => handleQuickReview(t.id, t.reviewTag === tag.id ? '' : tag.id)}
+                  >${tag.label}</button>
+                `)}
+              </span>
+            </div>
             ${t.thinkingText
               ? html`
                 <details class="msg-details">
@@ -346,31 +380,10 @@ export function ChatPanel({
               ? html`
                 <details class="msg-details">
                   <summary>工具调用（${t.toolCalls.length} 次）</summary>
-                  <pre>${JSON.stringify(t.toolCalls, null, 2)}</pre>
+                  <${ToolList} tools=${t.toolCalls}/>
                 </details>`
               : null}
-            <div class="bubble">
-              ${t.assistantText || (t.errorText ? `（错误：${t.errorText}）` : (t.trigger === 'compact' ? '（上下文压缩已完成）' : '（空回复）'))}
-            </div>
-            <div class="msg-meta">
-              <span title=${fmtDateTime(t.createdAt, { withWeekday: true })}>${fmtDateTime(t.createdAt, { compact: true })}</span>
-              <span class="mono">${t.model} · ${t.reasoningEffort}</span>
-              <span>${(t.durationMs / 1000).toFixed(1)}s</span>
-              <span>缓存 ${t.usage?.cachedReadTokens || 0} / 输入 ${t.usage?.inputTokens || 0}</span>
-              <span>${fmtCost(t.usage?.costUsdTicks)}</span>
-              ${(t.flags || []).map((f) => {
-                const [lbl, tone] = FLAG_LABELS[f] || [f, 'muted'];
-                return html`<span class="pill ${tone}">${lbl}</span>`;
-              })}
-              <span style="margin-left:auto;display:inline-flex;gap:4px">
-                ${REVIEW_TAGS.map((tag) => html`
-                  <button
-                    class="btn sm ${t.reviewTag === tag.id ? 'primary' : ''}"
-                    onClick=${() => handleQuickReview(t.id, t.reviewTag === tag.id ? '' : tag.id)}
-                  >${tag.label}</button>
-                `)}
-              </span>
-            </div>
+            </details>
           </div>
           </div>
           `;
@@ -393,7 +406,7 @@ export function ChatPanel({
             <div class="msg msg-bot">
               ${liveTurn.thinking
                 ? html`
-                  <details class="msg-details" open>
+                  <details class="msg-details">
                     <summary>思考中…</summary>
                     <pre>${liveTurn.thinking}</pre>
                   </details>`
@@ -402,7 +415,7 @@ export function ChatPanel({
                 ? html`
                   <details class="msg-details">
                     <summary>工具执行（${liveTurn.tools.length}）</summary>
-                    <pre>${JSON.stringify(liveTurn.tools, null, 2)}</pre>
+                    <${ToolList} tools=${liveTurn.tools}/>
                   </details>`
                 : null}
               <div class="bubble">${liveTurn.text || '正在生成…'}</div>
@@ -414,11 +427,11 @@ export function ChatPanel({
         <div class="composer-inner">
           <textarea
             rows="2"
-            placeholder="输入消息测试角色表现（Enter 发送，Shift+Enter 换行）…"
+            placeholder="输入消息，Shift + Enter 换行…"
             value=${input}
             onInput=${(e) => setInput(e.target.value)}
             onKeyDown=${(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (!e.isComposing && e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 handleSend();
               }

@@ -29,7 +29,8 @@ export interface SystemPromptBundle {
 }
 
 export interface BrainTurnOptions {
-  lifeScope?: string;
+  sourceScope?: string;
+  prepareQQ?: () => Promise<{ text: string; prompt: string; confirm: () => void; close?: () => void }>;
   trigger?: EvalTrigger;
   trustTier?: TrustTier;
   timeoutMs?: number;

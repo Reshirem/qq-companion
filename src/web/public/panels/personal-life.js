@@ -1,7 +1,7 @@
 import { h } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useState, useRef } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch } from '../api.js';
+import { apiFetch, fmtDateHeading, fmtTime } from '../api.js';
 
 const html = htm.bind(h);
 const date = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '暂无';
@@ -16,29 +16,90 @@ function tree(files, open, prefix = '') {
       return html`<details key=${next}><summary>${dir}/</summary>${tree(files.filter(f => f.path.startsWith(next)), open, next)}</details>`;
     })}
     ${files.filter(f => !f.path.slice(prefix.length).includes('/')).map(f => html`
-      <div><button class="btn sm" onClick=${() => open(f.path)}>${f.path.slice(prefix.length)}</button></div>`)}
+      <div><button class="file-link" onClick=${() => open(f.path)}>${f.path.slice(prefix.length)}</button></div>`)}
   </div>`;
 }
 
 // Small offline Markdown subset. File contents always render as text.
-function preview(content) {
+export function preview(content) {
   let code = false;
   return content.split('\n').map(line => {
     if (line.startsWith('```')) { code = !code; return null; }
     if (code) return html`<div class="mono">${line || ' '}</div>`;
     if (/^#{1,6} /.test(line)) return html`<h4>${line.replace(/^#+ /, '')}</h4>`;
-    return html`<div>${line.replace(/^[-*] /, '• ') || ' '}</div>`;
+    return html`<div>${line.replace(/^[-*] /, '• ')}</div>`;
   });
 }
 
-export function PersonalLife({ life, providers, fallback, openEval, onRefresh, onError }) {
+export function Timeline({ life, openEval, limit }) {
+  const [items, setItems] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let current = true;
+    apiFetch('/api/life/timeline').then(res => {
+      if (current) { setItems(res.items); setError(''); }
+    }).catch(e => { if (current) setError(e.message); });
+    return () => { current = false; };
+  }, [life?.runner?.solo?.lastAt, life?.state?.updatedAt, life?.counts?.readyThoughts]);
+  if (error) return html`<div class="error-banner">${error}</div>`;
+  if (!items?.length) return html`<div class="empty">${items ? '还没有生活记录' : '读取中…'}</div>`;
+  return html`<div class="timeline">
+    ${items.slice(0, limit).map((it, i) => html`
+      ${(!i || day(items[i-1].at) !== day(it.at)) && html`<h4>${fmtDateHeading(it.at)}</h4>`}
+      <article class="life-entry">
+        <time>${fmtTime(it.at).slice(0,5)}</time>
+        <div>
+          <div class="spread">
+            <strong>${eventNames[it.kind] || it.kind}</strong>
+            ${it.evalId ? html`<button class="link" onClick=${() => openEval(it.evalId)}>回合 #${it.evalId} ›</button>` : null}
+          </div>
+          <div class=${limit ? 'excerpt' : 'body-text'}>${it.summary}</div>
+        </div>
+      </article>`)}
+  </div>`;
+}
+
+function Desk({ onError }) {
+  const [files, setFiles] = useState([]);
+  const [file, setFile] = useState(null);
+  const request = useRef(0);
+  async function open(path) {
+    const id = ++request.current;
+    try {
+      const doc = await apiFetch('/api/life/workspace/file?path=' + encodeURIComponent(path));
+      if (id === request.current) setFile(doc);
+    } catch (e) { onError(e.message); }
+  }
+  async function reload() {
+    try {
+      const res = await apiFetch('/api/life/workspace');
+      setFiles(res.files);
+      if (file && res.files.some(f => f.path === file.path)) await open(file.path);
+      else if (!res.files.length || file) setFile(null);
+    } catch (e) { onError(e.message); }
+  }
+  useEffect(() => { reload(); }, []);
+  return html`<section class="library">
+    <div class="directory">
+      <div class="spread"><h3>最近修改</h3><button class="btn sm" onClick=${reload}>刷新</button></div>
+      ${files.slice(0,4).map(f => html`<button class="file-link" aria-current=${file?.path === f.path ? 'true' : null} onClick=${() => open(f.path)}>
+        ${f.path}<small>${date(f.updatedAt)}</small></button>`)}
+      <h4>全部文件 · ${files.length}</h4>
+      ${tree(files, open)}
+    </div>
+    <div class="reader" key=${file?.path}>
+      ${file ? html`<h3>${file.path} ${file.truncated ? '（部分预览）' : ''}</h3>
+        <article class="paper">${/\.md$/i.test(file.path) ? preview(file.content) : file.content}</article>`
+        : html`<div class="empty">${files.length ? '选择文件预览内容' : '书桌还是空的'}</div>`}
+    </div>
+  </section>`;
+}
+
+export function PersonalLife({ view, life, providers, fallback, openEval, onRefresh, onError }) {
   const running = life.runner?.routineKind === 'free_solo';
   const solo = life.runner?.solo || {};
   const cfg = life.freeSolo || {};
   const [form, setForm] = useState(cfg);
-  const [items, setItems] = useState([]);
-  const [files, setFiles] = useState([]);
-  const [file, setFile] = useState(null);
   const [review, setReview] = useState(null);
   const [lines, setLines] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -46,18 +107,6 @@ export function PersonalLife({ life, providers, fallback, openEval, onRefresh, o
   const update = patch => setForm(f => ({ ...f, ...patch }));
   const brain = form.brain;
   useEffect(() => setForm(cfg), [JSON.stringify(cfg)]);
-  async function reload() {
-    try {
-      const [events, desk] = await Promise.all([apiFetch('/api/life/timeline'), apiFetch('/api/life/workspace')]);
-      setItems(events.items);
-      setFiles(desk.files);
-    } catch (e) { onError(e.message); }
-  }
-  useEffect(() => { reload(); }, [solo.lastAt, life.state?.updatedAt, life.counts?.readyThoughts]);
-  async function open(path) {
-    try { setFile(await apiFetch('/api/life/workspace/file?path=' + encodeURIComponent(path))); }
-    catch (e) { onError(e.message); }
-  }
   async function post(action, body = {}) {
     setBusy(true);
     setNotice('');
@@ -68,26 +117,26 @@ export function PersonalLife({ life, providers, fallback, openEval, onRefresh, o
         setLines([]);
         if (body.apply) setNotice('已备份并更新自我笔记');
       }
+      if (action === 'config') setNotice('已保存');
       await onRefresh();
     } catch (e) { onError(e.message); }
     finally { setBusy(false); }
   }
-  return html`
-    <section class="card life-home" style="grid-column:1/-1">
-      <div class="topbar-group">
-        <h3 style="margin:0">自主生活</h3>
-        <span class="pill ${running ? 'ok' : ''}">${running ? '独处中' : cfg.enabled ? '自然安排' : '自动独处已暂停'}</span>
-        <button class="btn primary" disabled=${busy || life.running} onClick=${() => post('solo/run')}>立即独处</button>
-        <button class="btn" disabled=${busy} onClick=${() => post('config', { freeSolo: { enabled: !cfg.enabled } })}>${cfg.enabled ? '暂停自动独处' : '恢复自动独处'}</button>
-        ${running && html`<button class="btn danger" disabled=${busy} onClick=${() => post('solo/cancel')}>中止本次</button>`}
-      </div>
-      <p>${life.state?.statusText || '还没有记录近况'} · 近期关注 ${life.state?.focus || '暂未记录'}</p>
-      <div class="msg-meta">上次独处 ${date(solo.lastAt)} · ${solo.lastStatus || '尚未开始'}　下次 ${cfg.enabled ? date(solo.nextAt) + ' · ' + solo.reason : '暂停中'}</div>
-      <p>${solo.lastError || solo.lastSummary}</p>
-      ${life.running && html`<strong>${life.runner.routineReason}</strong>`}
-      ${running && html`<pre>${life.runner.live?.text || '正在独处，等待输出…'}\n${life.runner.live?.tools.join('\n')}</pre>`}
-      <details>
-        <summary>独处节奏与模型</summary>
+  if (view === 'desk') return html`<${Desk} onError=${onError}/>`;
+  if (view === 'review') return html`<section class="card life-home">
+      <h3>检查自我笔记</h3>
+      <p>按工程命令和委派关键词找出可疑行。勾选想移除的行后核对预览，原始留底保留。</p>
+      <button class="btn" disabled=${busy} onClick=${() => post('memory-review')}>检查自我笔记</button> ${notice}
+      ${review && html`
+        ${!review.candidates.length && ' 未发现匹配项'}
+        ${review.candidates.map(c => html`<div><label><input type="checkbox" checked=${lines.includes(c.line)}
+          onChange=${e => setLines(e.target.checked ? [...lines,c.line] : lines.filter(n => n !== c.line))}/>第 ${c.line} 行　${c.text}</label></div>`)}
+        <div class="life-fields"><div>整理前<pre>${review.before}</pre></div>
+          <div>整理后<pre>${review.before.split('\n').filter((_,i) => !lines.includes(i+1)).join('\n')}</pre></div></div>
+        <button class="btn danger" disabled=${busy || !lines.length} onClick=${() => post('memory-review', {apply:true, revision:review.revision, lines})}>确认备份并移除 ${lines.length} 行</button>`}
+    </section>`;
+  if (view === 'rhythm') return html`<section class="card">
+      <h3>独处节奏与模型</h3>
         <div class="life-fields">
           ${[['minIntervalMin','最短间隔'],['maxIntervalMin','最长间隔'],['timeoutMin','单次超时']].map(([key,label]) =>
             html`<label>${label}（分钟）<input type="number" min=${key === 'timeoutMin' ? 1 : 15} max=${key === 'timeoutMin' ? 240 : 1440}
@@ -101,42 +150,25 @@ export function PersonalLife({ life, providers, fallback, openEval, onRefresh, o
             <label>思考档<select value=${brain.reasoningEffort} onChange=${e => update({ brain: { ...brain, reasoningEffort: e.target.value } })}>
               ${['none','minimal','low','medium','high','xhigh','max'].map(x => html`<option>${x}</option>`)}</select></label>`}
         </div>
-        <button class="btn" disabled=${busy || (brain && !brain.model.trim()) || form.minIntervalMin > form.maxIntervalMin} onClick=${() => post('config', {freeSolo: form})}>保存独处设置</button>
-      </details>
-    </section>
-    <section class="card life-home">
-      <h3>生活时间线</h3>
-      <div class="life-scroll">
-        ${!items.length && '暂无生活记录'}
-        ${items.map((it,i) => html`
-          ${(!i || day(items[i-1].at) !== day(it.at)) && html`<h4>${day(it.at)}</h4>`}
-          <div class="life-entry"><span class="pill">${eventNames[it.kind]}</span>
-            <time class="msg-meta">${new Date(it.at).toLocaleTimeString('zh-CN')}</time>
-            ${it.evalId && html`<button class="btn sm" onClick=${() => openEval(it.evalId)}>留底 #${it.evalId}</button>`}
-            <div>${it.summary}</div>
-          </div>`)}
+        <button class="btn" disabled=${busy || (brain && !brain.model.trim()) || form.minIntervalMin > form.maxIntervalMin} onClick=${() => post('config', {freeSolo: { brain, minIntervalMin: form.minIntervalMin, maxIntervalMin: form.maxIntervalMin, timeoutMin: form.timeoutMin }})}>保存独处设置</button>
+      ${notice && html`<span class="ok-banner">${notice}</span>`}
+    </section>`;
+  return html`
+    <section class="card life-home" style="grid-column:1/-1">
+      <div class="topbar-group">
+        <h3 style="margin:0">自主生活</h3>
+        <span class="pill ${running ? 'ok' : ''}">${running ? '独处中' : cfg.enabled ? '自然安排' : '自动独处已暂停'}</span>
+        <button class="btn primary" disabled=${busy || life.running} onClick=${() => post('solo/run')}>立即独处</button>
+        <button class="btn" disabled=${busy} onClick=${() => post('config', { freeSolo: { enabled: !cfg.enabled } })}>${cfg.enabled ? '暂停自动独处' : '恢复自动独处'}</button>
+        ${running && html`<button class="btn danger" disabled=${busy} onClick=${() => post('solo/cancel')}>中止本次</button>`}
       </div>
+      <div class="body-text">${life.state?.statusText || '还没有记录近况'}</div>
+      ${life.state?.focus && html`<div>最近关注　${life.state.focus}</div>`}
+      <div class="msg-meta">上次独处　${date(solo.lastAt)}　·　下次　${cfg.enabled ? date(solo.nextAt) : '暂停中'} ${cfg.enabled && solo.reason}</div>
+      ${solo.lastError && html`<div class="error-banner">${solo.lastError}</div>`}
+      ${solo.lastSummary && html`<details><summary>上次独处摘要</summary><div class="body-text">${solo.lastSummary}</div></details>`}
+      ${life.running && html`<strong>${life.runner.routineReason}</strong>`}
+      ${running && html`<pre>${life.runner.live?.text || '正在独处，等待输出…'}\n${life.runner.live?.tools?.join('\n')}</pre>`}
     </section>
-    <section class="card life-home">
-      <div class="topbar-group"><h3>私人书桌</h3><button class="btn sm" onClick=${reload}>刷新</button></div>
-      <div class="life-scroll">
-        ${!files.length && '书桌还是空的'}
-        ${files.slice(0,3).map(f => html`<div class="msg-meta"><button class="btn sm" onClick=${() => open(f.path)}>${f.path}</button> ${date(f.updatedAt)}</div>`)}
-        <details><summary>全部文件 · ${files.length}</summary>${tree(files, open)}</details>
-        ${file && html`<h4>${file.path} ${file.truncated ? '（部分预览）' : ''}</h4>
-          <div style="white-space:pre-wrap">${/\.md$/i.test(file.path) ? preview(file.content) : file.content}</div>`}
-      </div>
-    </section>
-    <details class="card life-home" style="grid-column:1/-1">
-      <summary>历史记忆检查 · self.md</summary>
-      <p>按工程命令和委派关键词找出可疑行。勾选想移除的行后核对预览，原始留底保留。</p>
-      <button class="btn" disabled=${busy} onClick=${() => post('memory-review')}>检查自我笔记</button> ${notice}
-      ${review && html`
-        ${!review.candidates.length && ' 未发现匹配项'}
-        ${review.candidates.map(c => html`<div><label><input type="checkbox" checked=${lines.includes(c.line)}
-          onChange=${e => setLines(e.target.checked ? [...lines,c.line] : lines.filter(n => n !== c.line))}/>第 ${c.line} 行　${c.text}</label></div>`)}
-        <div class="life-fields"><div>整理前<pre>${review.before}</pre></div>
-          <div>整理后<pre>${review.before.split('\n').filter((_,i) => !lines.includes(i+1)).join('\n')}</pre></div></div>
-        <button class="btn danger" disabled=${busy || !lines.length} onClick=${() => post('memory-review', {apply:true, revision:review.revision, lines})}>确认备份并移除 ${lines.length} 行</button>`}
-    </details>`;
+    <section class="card"><h3>生活时间线</h3><${Timeline} life=${life} openEval=${openEval}/></section>`;
 }

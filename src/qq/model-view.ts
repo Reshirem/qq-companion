@@ -222,11 +222,12 @@ export function compactModelMessage(message: unknown, now = Date.now()): unknown
   for (const key of DEFAULT_FALSE_FIELDS) {
     if (out[key] === false) delete out[key];
   }
+  if (out.messageId) delete out.seq;
   const stamp = Number(out.time);
   if (Number.isFinite(stamp) && stamp > 0) {
     delete out.time;
     out.at = localStamp(stamp, now);
-    out.ago = describeAge(stamp, now);
+    delete out.ago;
   }
   if (isPlainRecord(out.replyTo)) {
     out.replyTo = compactModelMessage(out.replyTo, now);
@@ -238,6 +239,17 @@ export function compactModelMessage(message: unknown, now = Date.now()): unknown
 export function compactModelData(data: unknown, now = Date.now()): unknown {
   if (Array.isArray(data)) return data.map((item) => compactModelData(item, now));
   if (!isPlainRecord(data)) return data;
+  if (Array.isArray(data.messages) && data.messages.every(m => isPlainRecord(m) && 'messageId' in m)) {
+    const { messages, pendingDirectReminders, ...rest } = data;
+    const ordered = [...messages].reverse().sort((a, b) => Number(a.time) - Number(b.time));
+    return {
+      ...rest,
+      ...(Array.isArray(pendingDirectReminders) && {
+        pendingDirectReminders: pendingDirectReminders.map(m => compactModelMessage(m, now)),
+      }),
+      messages: ordered.map(m => compactModelMessage(m, now)),
+    };
+  }
   return Object.fromEntries(
     Object.entries(data).map(([k, v]) => [
       k,

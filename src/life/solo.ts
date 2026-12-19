@@ -16,6 +16,7 @@ function clip(text: string, bytes: number, tail = false) {
 export function soloContext(store: LifeStore, dir: string, cfg: CompanionConfig, now: number, growth = '', reason?: string) {
   const state = store.getState();
   const prev = store.getSolo();
+  const tasks = store.delegateFeedback('free_solo');
   const note = (file: string, tail: boolean) => {
     try { return clip(readWorkspaceFile(dir, file, tail).content, 1300, tail); } catch { return ''; }
   };
@@ -26,6 +27,7 @@ export function soloContext(store: LifeStore, dir: string, cfg: CompanionConfig,
     '本次缘由 ' + clip(reason ?? prev.reason, 240),
     prev.lastAt ? '上次独处距今 ' + Math.floor((now - prev.lastAt) / 60000) + ' 分钟 ' + clip(prev.lastSummary, 520) : '',
     '近况 ' + clip(state.statusText + ' ' + state.focus, 450),
+    tasks && '委派进展（self_delegate_list 按 id 查阅）' + clip(tasks, 360),
     growth && '成长反馈 ' + clip(growth, 500),
     '近期预约 ' + clip(intents.map(i => formatLocalClockLabel(i.dueAt) + ' ' + i.title).join('、'), 380),
     '待分享 ' + clip(thoughts.map(t => t.summary).join('、'), 360),

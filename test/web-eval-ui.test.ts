@@ -20,6 +20,9 @@ import {
   TRIGGER_LABELS,
 } from '../src/web/public/api.js';
 import { EvalTurnDetail, EvalTurnList } from '../src/web/public/panels/eval.js';
+import { Navigation, parseRoute } from '../src/web/public/navigation.js';
+import { StatusRows } from '../src/web/public/panels/overview.js';
+import { ToolList } from '../src/web/public/panels/tool-list.js';
 
 interface RenderedNode {
   type?: unknown;
@@ -55,6 +58,38 @@ function collectByClass(vnode: unknown, className: string): Array<{ tag: string;
   });
   return hits;
 }
+
+test('workbench routes expose seven destinations and preserve the selected section and turn', () => {
+  const route = parseRoute('#/life/desk');
+  const links: string[] = [];
+  walkVNode(Navigation({ ...route, statusData: {} }), ({ tag, props }) => {
+    if (tag === 'a') links.push(String(props.href));
+  });
+  assert.deepEqual(links.slice(0, 7), ['#/home', '#/chat', '#/life', '#/memory', '#/evolution', '#/eval', '#/settings']);
+  assert.ok(links.includes('#/life/desk'));
+  assert.equal(route.view, 'desk');
+  assert.equal(parseRoute('#/eval/124').evalId, 124);
+  assert.equal(parseRoute('#/eval/invalid').evalId, null);
+  assert.equal(parseRoute('#/memory/wrong').view, 'library');
+  assert.equal(parseRoute('#/constructor').tab, 'home');
+});
+
+test('overview distinguishes growth pause and solo schedule without an active chat session', () => {
+  const data = { evolution: { enabled: true, paused: true }, life: { freeSolo: { enabled: true } } };
+  const rows = collectByClass(StatusRows({ data }), 'status-row');
+  assert.match(rows.find(row => row.props.href === '#/life')!.text, /自由独处自动/);
+  assert.match(rows.find(row => row.props.href === '#/evolution')!.text, /自主成长已暂停/);
+  assert.match(rows.find(row => row.props.href === '#/chat')!.text, /未知/);
+});
+
+test('tool calls expose names and statuses with each raw result collapsed independently', () => {
+  const calls = ToolList({ tools: [{ name: 'memory_read', status: 'completed', result: '正文' }, { name: 'lookup', status: 'failed' }] });
+  const items = collectByClass(calls, 'tool-item');
+  assert.equal(items.length, 2);
+  assert.ok(items.every(item => item.tag === 'details' && !item.props.open));
+  assert.match(items[0]!.text, /memory_read.*完成/);
+  assert.match(items[1]!.text, /lookup.*失败/);
+});
 
 test('web api date helpers format local dates, compact/cross-year timestamps, headings, and date groups accurately', () => {
   const now = new Date(2026, 11, 18, 12, 0, 0); // 2026-12-18 周五 12:00:00 local
@@ -312,6 +347,9 @@ test('createWebServer serves eval panel static assets and multi-day createdAt tu
     setConfig: () => {},
     consoleToken: token,
     runtime: runtimeStub,
+    qqChannel: Object.assign(new EventEmitter(), {
+      inspectHistoryReadonly: async ({ key }: { key: string }) => ({ key }),
+    }) as unknown as import('../src/qq/channel.ts').QQChannel,
     evalStore,
     extensionRegistry: {} as ExtensionRegistry,
     evolutionStore: {} as EvolutionStore,
@@ -333,6 +371,23 @@ test('createWebServer serves eval panel static assets and multi-day createdAt tu
       const res = await fetch(`${baseUrl}${assetPath}`);
       assert.equal(res.status, 200, `${assetPath} should return 200`);
       assert.ok((res.headers.get('content-type') ?? '').includes(expectedMime));
+    }
+
+    const background = async (route: string, key: string, actor = 'external', target = 'group:12345') =>
+      fetch(baseUrl + '/api/qq/' + route, {
+        method: 'POST',
+        headers: { 'x-console-token': token, 'content-type': 'application/json',
+          'x-mcp-actor': actor, 'x-life-target': target, 'x-life-task': '42' },
+        body: JSON.stringify({ key }),
+      });
+    const read = await background('history-readonly', 'group:12345');
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { key: 'group:12345' });
+    assert.equal((await background('history-readonly', 'private:54321')).status, 403);
+    assert.equal((await background('history-readonly', 'group:12345', 'external', '')).status, 403);
+    assert.equal((await background('history-readonly', 'private:54321', 'delegate')).status, 200);
+    for (const route of ['send', 'poke', 'cards/send', 'stickers/send', 'friend-request/handle', 'group-invite/handle']) {
+      assert.equal((await background(route, 'group:12345', 'delegate')).status, 403, route);
     }
 
     const unauth = await fetch(`${baseUrl}/api/eval/turns`);

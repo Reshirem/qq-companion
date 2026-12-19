@@ -127,7 +127,8 @@ test('model-view formats relative ages, compacts model payloads, and classifies 
     { messages: [{ messageId: 'id:1', text: 'hi', time: now - 120_000, isSelf: false, isOwner: true }] },
     now,
   ) as { messages: Array<Record<string, unknown>> };
-  assert.equal(compact.messages[0].ago, '2m');
+  assert.equal(compact.messages[0].ago, undefined);
+  assert.match(String(compact.messages[0].at), /\d{2}:\d{2}/);
   assert.equal('isSelf' in compact.messages[0], false);
   assert.equal(compact.messages[0].isOwner, true);
 
@@ -617,7 +618,14 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       { message_id: 'm5', user_id: '20002', time: 1750000050, message: [{ type: 'text', data: { text: '第五条' } }] },
       ...transport.historyRows,
     ];
-    const h2 = (await channel.getHistory({ key: 'group:88888', count: 8 })) as {
+    const pending = await channel.prepareHistory({ key: 'group:88888', count: 8 });
+    assert.equal(channel.getUnreadCount('group:88888'), 1);
+    const retry = await channel.prepareHistory({ key: 'group:88888', count: 8 });
+    assert.deepEqual(pending.payload, retry.payload);
+    retry.confirm();
+    retry.confirm();
+    assert.equal(channel.getUnreadCount('group:88888'), 0);
+    const h2 = retry.payload as {
       count: number;
       omittedSeen?: number;
       people?: Record<string, unknown>;
@@ -644,7 +652,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       people?: Record<string, { name?: string; hasNote?: boolean }>;
       messages: Array<{ messageId: string }>;
     };
-    assert.equal(requestedCounts[2], 8);
+    assert.equal(requestedCounts.at(-1), 8);
     assert.deepEqual(
       h3.messages.map((m) => m.messageId),
       ['id:m6', 'id:m5'],
@@ -669,7 +677,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       omittedSeen?: number;
       people?: Record<string, unknown>;
     };
-    assert.equal(requestedCounts[4], 12);
+    assert.equal(requestedCounts.at(-1), 12);
     assert.equal(h5.count, 6);
     assert.equal(h5.omittedSeen, undefined);
     assert.ok(h5.people?.['20002']);
@@ -681,7 +689,7 @@ test('QQChannel.getHistory incrementally trims seen overlap & unchanged people p
       omittedSeen?: number;
       people?: Record<string, unknown>;
     };
-    assert.equal(requestedCounts[5], 12);
+    assert.equal(requestedCounts.at(-1), 12);
     assert.equal(h6.count, 6);
     assert.equal(h6.omittedSeen, undefined);
     assert.ok(h6.people?.['20002']);
@@ -878,6 +886,10 @@ test('QQChannel.getHistory supports partial anchored read-ack without unread sno
     };
     assert.equal(catchup.previousHandledAgo, '15s');
     assert.equal(catchup.omittedSeen, 2);
+    const wire = JSON.parse(serializeModelData(catchup, clock));
+    assert.deepEqual(wire.messages.map((m: Record<string, unknown>) => [m.messageId, m.new]),
+      [['id:80003', false], ['id:80004', true], ['id:80005', true]]);
+    assert.ok(wire.messages.every((m: object) => !('seq' in m) && !('ago' in m)));
     assert.deepEqual(
       catchup.messages.map((m) => m.messageId),
       ['id:80005', 'id:80004', 'id:80003'],
@@ -1312,7 +1324,15 @@ test('QQChannel.getHistory preserves pendingOlderUnread across jump reads, concu
     for (let i = 1; i <= 60; i++) {
       emitMsg(String(85000 + i), 1760300000 + i, `大未读-${i}`, i === 5);
     }
-    const p1 = (await channel.getHistory({ key: 'group:88888' })) as {
+    const aborted = await channel.prepareHistory({ key: 'group:88888', staged: true });
+    const more = await channel.getHistory({ key: 'group:88888', messageId: 'id:85021' });
+    assert.match(JSON.stringify(more), /大未读-5"/);
+    assert.equal(channel.getUnreadCount('group:88888'), 60);
+    aborted.close();
+    aborted.confirm();
+    assert.equal(channel.getUnreadCount('group:88888'), 60);
+    const retry = await channel.prepareHistory({ key: 'group:88888', staged: true });
+    const p1 = retry.payload as {
       count: number;
       olderUnreadCount?: number;
       nextAnchorMessageId?: string;
@@ -1324,12 +1344,14 @@ test('QQChannel.getHistory preserves pendingOlderUnread across jump reads, concu
     assert.equal(p1.nextAnchorMessageId, 'id:85021');
     assert.equal(p1.previousHandledAgo, '2h');
     assert.equal(p1.pendingDirectReminders?.[0]?.messageId, 'id:85005');
-    assert.equal(channel.getUnreadCount('group:88888'), 1);
+    assert.equal(channel.getUnreadCount('group:88888'), 60);
 
     // 2 new messages arrive during reading; total unreadCount becomes 3 (1 buried reminder + 2 new)
     clock += 5_000;
     emitMsg('85061', 1760300061, '翻页期间新消息1');
     emitMsg('85062', 1760300062, '翻页期间新消息2');
+    retry.confirm();
+    retry.confirm();
     assert.equal(channel.getUnreadCount('group:88888'), 3);
 
     // Jump-reading the buried @self reminder clears it, keeps priorHandledAgo=2h, leaves 2 new unread, and preserves pendingOlderUnread
@@ -1603,4 +1625,40 @@ test('QQChannel.getHistory handles post-restart seq-less continuation (with spar
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('a stale history page never acknowledges an unseen ordinary arrival, even after restart', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-lag-'));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.enabled = true;
+  cfg.qq.allow.groups = ['88888'];
+  const key = 'group:88888';
+  const create = async () => {
+    const transport = new FakeTransport();
+    const channel = new QQChannel({ rootDir, getConfig: () => cfg, getSecrets: () => [], transport,
+      openReminders: () => openNativeReminders(path.join(rootDir, 'refs.db')) });
+    await channel.start();
+    transport.emit('open');
+    return { channel, transport };
+  };
+  const msg = (id: string): RawQQMessage => ({ group_id: '88888', self_id: '10001', user_id: '20002',
+    message_id: id, time: Math.floor(Date.now()/1000), message: [{ type: 'text', data: { text: 'sample-' + id } }] });
+  let current = await create();
+  t.after(() => { current.channel.stop(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  current.transport.emit('group', msg('71002'));
+  current.transport.historyRows = [msg('71001')];
+  await current.channel.getHistory({ key, messageId: 'id:71002', count: 10 });
+  assert.equal(current.channel.getUnreadCount(key), 1);
+  const page = await current.channel.prepareHistory({ key, staged: true });
+  assert.doesNotMatch(JSON.stringify(page.payload), /sample-71002/);
+  page.confirm();
+  assert.equal(current.channel.getUnreadCount(key), 1);
+  current.channel.stop();
+  current = await create();
+  current.transport.historyRows = [msg('71001')];
+  await current.channel.getHistory({ key });
+  assert.equal(current.channel.getUnreadCount(key), 1);
+  current.transport.historyRows.unshift(msg('71002'));
+  await current.channel.getHistory({ key });
+  assert.equal(current.channel.getUnreadCount(key), 0);
 });

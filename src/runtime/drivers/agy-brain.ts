@@ -1,3 +1,4 @@
+import { foregroundEvent } from '../foreground-event.ts';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -103,7 +104,7 @@ export interface AgyBrainOptions {
   evalStore?: EvalStore;
   onSessionIdChange?: (sessionId: string) => void;
   onCarryoverChange?: (summary: string) => void;
-  onTrustTierChange?: (tier: TrustTier, turnId: string) => void;
+  onTrustTierChange?: (tier: TrustTier, turnId: string, noTools: boolean) => void;
   execCommand?: AgyExecFn;
   spawnProcess?: AgySpawnFn;
 }
@@ -790,8 +791,11 @@ export class AgyBrain extends EventEmitter implements BrainRuntime {
     this.syncBundle();
     const trigger: EvalTrigger = options.trigger ?? 'webui';
     const trustTier: TrustTier = options.trustTier ?? 'trusted';
-    const carryingSummary = trigger !== 'compact' && Boolean(this.pendingCarryover);
-    const wirePrompt = carryingSummary ? buildCarryoverPrompt(this.pendingCarryover, prompt) : prompt;
+    const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
+    const input = trigger === 'webui'
+      ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
+      : prompt;
+    const wirePrompt = carryingSummary ? buildCarryoverPrompt(this.pendingCarryover, input) : input;
 
     const turnId = `agy-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = Date.now();
@@ -805,7 +809,7 @@ export class AgyBrain extends EventEmitter implements BrainRuntime {
     this.activeTrustTier = trustTier;
     this.cancelRequested = false;
     this.currentTurnBuffer = turnBuf;
-    this.opts.onTrustTierChange?.(trustTier, turnId);
+    this.opts.onTrustTierChange?.(trustTier, turnId, trigger === 'compact');
     this.setState('busy');
     this.emit('turn_start', {
       turnId,

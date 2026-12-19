@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TrustTier } from './brain.ts';
 
 export interface TurnTrustState {
+  noTools?: boolean;
   actor: string;
   trustTier: TrustTier;
   turnId: string;
@@ -95,6 +96,7 @@ export function readTurnTrustState(rootDir: string, slot = 'foreground'): TurnTr
     const raw = fs.readFileSync(turnTrustStatePath(rootDir, slot), 'utf8');
     const parsed = JSON.parse(raw) as Partial<TurnTrustState>;
     return {
+      ...(parsed.noTools ? { noTools: true } : {}),
       actor: String(parsed.actor ?? slot),
       trustTier: parsed.trustTier === 'external' ? 'external' : 'trusted',
       turnId: String(parsed.turnId ?? ''),
@@ -466,8 +468,10 @@ let payload = {};
 try { payload = JSON.parse(raw || '{}'); } catch {}
 
 let trustTier = 'trusted';
+let noTools = false;
 try {
   const st = JSON.parse(fs.readFileSync(TRUST_FILE, 'utf8'));
+  noTools = st?.noTools === true;
   if (st?.trustTier === 'external') trustTier = 'external';
 } catch {}
 
@@ -488,7 +492,9 @@ function deny(reason) {
   process.stdout.write(JSON.stringify({ decision: 'deny', reason }) + '\\n');
 }
 
-if (BLOCKED_SCHEDULER.has(baseName)) {
+if (noTools) {
+  deny('接续压缩回合不允许调用工具。');
+} else if (BLOCKED_SCHEDULER.has(baseName)) {
   deny('禁止使用 CLI 内置定时器，请统一使用 life MCP 的 self_schedule_* 管理预约提醒。');
 } else if (WRITE_TOOLS.has(baseName) && isProtected(rawPath, hookCwd)) {
   deny('src/supervisor.ts 与 state/identity-anchor.json 为固定不可自改边界，禁止直接覆写。');

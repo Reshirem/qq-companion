@@ -1,3 +1,4 @@
+import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   normalizeProviderWireApi,
@@ -10,10 +11,10 @@ import {
 import type { QQChannel } from '../qq/channel.ts';
 import { syncManagedGrokModelConfig } from '../runtime/grok-acp.ts';
 import {
-  fetchProviderModels,
+  clearProviderModelsCache,
+  listProviderModels,
+  resolveProviderModelMeta,
   resolveProviderKeyInfo,
-  resolveProviderUrls,
-  type ProviderModelItem,
 } from '../runtime/llm-providers.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 import type { DecisionGate } from '../scheduler/decision-gate.ts';
@@ -33,41 +34,6 @@ const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const VALID_PRESETS = new Set<LlmProviderPreset>(['opencode-go', 'opencode-console', 'custom']);
-const PROVIDER_MODELS_CACHE_TTL_MS = 10 * 60_000;
-const providerModelsCache = new Map<string, { fetchedAt: number; models: ProviderModelItem[] }>();
-
-function clearProviderModelsCache(providerId: string): void {
-  const prefix = `${providerId}|`;
-  for (const key of providerModelsCache.keys()) {
-    if (key.startsWith(prefix)) providerModelsCache.delete(key);
-  }
-}
-
-function getProviderModelsCacheKey(provider: LlmProviderConfig): string {
-  const urls = resolveProviderUrls(provider);
-  const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
-  return `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
-}
-
-/** Return cached metadata for a provider model, falling back to a brief upstream fetch on cache miss. */
-export async function resolveProviderModelMeta(
-  provider: LlmProviderConfig,
-  modelId: string,
-): Promise<ProviderModelItem | null> {
-  const cleanId = modelId.trim();
-  if (!cleanId) return null;
-  const cacheKey = getProviderModelsCacheKey(provider);
-  const cached = providerModelsCache.get(cacheKey);
-  if (cached && Date.now() - cached.fetchedAt < PROVIDER_MODELS_CACHE_TTL_MS) {
-    return cached.models.find((m) => m.id === cleanId) ?? null;
-  }
-  const result = await fetchProviderModels({ provider, timeoutMs: 6_000 });
-  if (result.ok) {
-    providerModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: result.models });
-    return result.models.find((m) => m.id === cleanId) ?? null;
-  }
-  return cached?.models.find((m) => m.id === cleanId) ?? null;
-}
 
 function parseQQIdList(input: unknown): string[] {
   const parts = Array.isArray(input)
@@ -150,6 +116,11 @@ export async function handleQQRoutes(
   const { pathname } = url;
 
   if (pathname.startsWith('/api/qq/')) {
+    const { actor, trustTier, sourceScope } = resolveRequestTrust(req, ctx.scheduler);
+    if (!['foreground', 'webui'].includes(actor) && pathname !== '/api/qq/history-readonly') {
+      ctx.sendJson(res, 403, { error: '后台只可无痕查阅 QQ' });
+      return true;
+    }
     if (!ctx.qqChannel) {
       ctx.sendJson(res, 503, { error: 'QQ 通道未初始化' });
       return true;
@@ -227,6 +198,10 @@ export async function handleQQRoutes(
     }
     if (req.method === 'POST' && pathname === '/api/qq/history-readonly') {
       const body = await ctx.readJsonBody(req);
+      if (trustTier === 'external' && (!sourceScope || body.key !== sourceScope)) {
+        ctx.sendJson(res, 403, { error: '仅能查阅来源会话' });
+        return true;
+      }
       const data = await ctx.qqChannel.inspectHistoryReadonly({
         key: String(body.key ?? ''),
         afterUnixSec: body.afterUnixSec !== undefined ? Number(body.afterUnixSec) : undefined,
@@ -347,33 +322,8 @@ export async function handleQQRoutes(
       return true;
     }
     const forceRefresh = url.searchParams.get('refresh') === '1';
-    const urls = resolveProviderUrls(provider);
-    const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
-    const cacheKey = `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
-    const cached = !forceRefresh ? providerModelsCache.get(cacheKey) : undefined;
-    if (cached && Date.now() - cached.fetchedAt < PROVIDER_MODELS_CACHE_TTL_MS) {
-      ctx.sendJson(res, 200, {
-        ok: true,
-        providerId: provider.id,
-        models: cached.models,
-        cached: true,
-        latencyMs: 0,
-        message: '',
-      });
-      return true;
-    }
-    const result = await fetchProviderModels({ provider });
-    if (result.ok) {
-      providerModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: result.models });
-    }
-    ctx.sendJson(res, 200, {
-      ok: result.ok,
-      providerId: provider.id,
-      models: result.models,
-      cached: false,
-      latencyMs: result.latencyMs,
-      message: result.message,
-    });
+    const result = await listProviderModels(provider, forceRefresh);
+    ctx.sendJson(res, 200, { ...result, providerId: provider.id });
     return true;
   }
 

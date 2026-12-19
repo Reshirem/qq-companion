@@ -1,15 +1,16 @@
+import { preview } from './personal-life.js';
 import { h } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useState, useRef } from 'preact/hooks';
 import htm from 'htm';
 import { apiFetch } from '../api.js';
 
 const html = htm.bind(h);
 
 const KIND_GROUPS = [
-  { kind: 'self', label: '自我笔记（self.md）' },
-  { kind: 'scope', label: '群聊 / 私聊（scopes/）' },
-  { kind: 'person', label: '人物备注（people/）' },
-  { kind: 'diary', label: '月度记录（diary/）' },
+  { kind: 'self', label: '自我笔记' },
+  { kind: 'scope', label: '群聊 / 私聊' },
+  { kind: 'person', label: '人物备注' },
+  { kind: 'diary', label: '月度记录' },
 ];
 
 const TEXT_ENCODER = new TextEncoder();
@@ -30,6 +31,8 @@ function fmtDateTime(ms) {
 }
 
 export function MemoryPanel({ statusData, onRefresh, onError }) {
+  const [editing, setEditing] = useState(false);
+  const request = useRef(0);
   const [docs, setDocs] = useState([]);
   const [selectedTarget, setSelectedTarget] = useState('');
   const [activeDoc, setActiveDoc] = useState(null);
@@ -48,23 +51,31 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
   const titleByTarget = Object.fromEntries(docs.filter((d) => d.title).map((d) => [d.target, d.title]));
   const activeTitle = activeDoc ? (activeDoc.title || titleByTarget[activeDoc.target] || '') : '';
 
-  async function loadIndex(keepSelection = true) {
+  useEffect(() => {
+    if (!isDirty) return;
+    const warn = event => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [isDirty]);
+
+  async function loadIndex(keepSelection = true, saved = false) {
     try {
       const res = await apiFetch('/api/memory/index?admin=1');
       const items = res?.result?.items || [];
       setDocs(items);
       if (!keepSelection || !selectedTarget) {
-        const first = items[0]?.target || '';
-        if (first) await openTarget(first);
+        const first = items.find(d => d.kind === 'self')?.target || items[0]?.target || '';
+        if (first) await openTarget(first, saved);
       }
     } catch (err) {
       onError(err.message);
     }
   }
 
-  async function openTarget(target) {
+  async function openTarget(target, saved = false) {
     const clean = String(target || '').trim();
-    if (!clean) return;
+    if (!clean || (!saved && isDirty && !window.confirm('放弃当前未保存的编辑？'))) return;
+    const id = ++request.current;
     setNotice('');
     try {
       const res = await apiFetch('/api/memory/read', {
@@ -72,7 +83,8 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
         body: { target: clean, admin: true },
       });
       const doc = res?.result;
-      if (!doc) return;
+      if (!doc || id !== request.current) return;
+      setEditing(!doc.found);
       setSelectedTarget(doc.target);
       setActiveDoc(doc);
       setEditText(doc.content || '');
@@ -154,7 +166,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
       });
       await onRefresh();
       await loadIndex(true);
-      await openTarget(activeDoc.target);
+      await openTarget(activeDoc.target, true);
       setNotice(`已保存 ${activeDoc.relPath} 并更新索引`);
     } catch (err) {
       onError(err.message);
@@ -178,7 +190,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
       setSelectedTarget('');
       setEditText('');
       await onRefresh();
-      await loadIndex(false);
+      await loadIndex(false, true);
       setNotice(`已删除 ${removedPath}`);
     } catch (err) {
       onError(err.message);
@@ -194,163 +206,73 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     setNewTargetInput('');
   }
 
-  return html`
-    <div class="runtime-wrap">
-      <div class="runtime-grid">
-        ${notice ? html`<div class="ok-banner" style="grid-column:1 / -1">${notice}</div>` : null}
-
-        <div class="card" style="grid-column:1 / -1">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <h3>本地长期记忆（活页纸 Markdown + SQLite FTS5）</h3>
-            <div class="topbar-group">
-              <span class="pill ${enabled ? 'ok' : ''}">${enabled ? '已启用' : '已关闭'}</span>
-              <span class="pill mono">${memStatus?.docCount ?? docs.length} 篇 · ${fmtBytes(memStatus?.totalBytes ?? 0)}</span>
-              <button class="btn sm" disabled=${busy} onClick=${rebuildIndex}>重建索引</button>
-              <button class="btn sm" disabled=${busy} onClick=${() => { onRefresh(); loadIndex(true); }}>刷新</button>
-            </div>
-          </div>
-          <div class="check-row" style="margin-top:8px">
-            <label>
-              <input
-                type="checkbox"
-                checked=${enabled}
-                disabled=${busy}
-                onChange=${(e) => toggleEnabled(e.target.checked)}
-              />
-              启用长期记忆 MCP 工具（memory_index / memory_read / memory_search / memory_note）
-            </label>
-          </div>
-          <div class="msg-meta" style="margin-top:4px;font-size:12px">
-            真源目录：<span class="mono">state/memory/</span>（可直接用外部编辑器修改，读取或检索时自动同步索引；聊天原文保留在只读 QQ 数据库，不重复拷贝）。
-          </div>
-        </div>
-
-        <div class="card" style="grid-column:1 / -1">
-          <h3>全文检索（支持中文 3 字以上 trigram 索引与 1～2 字子串回退）</h3>
-          <div style="display:grid;grid-template-columns:2fr 1fr auto auto;gap:8px;margin-top:8px">
-            <input
-              placeholder="输入关键词（空格分隔多词）…"
-              value=${query}
-              onInput=${(e) => setQuery(e.target.value)}
-              onKeyDown=${(e) => { if (e.key === 'Enter') runSearch(); }}
-            />
-            <input
-              class="mono"
-              placeholder="可选作用域：self / group:群号 / private:QQ号"
-              value=${scopeFilter}
-              onInput=${(e) => setScopeFilter(e.target.value)}
-              onKeyDown=${(e) => { if (e.key === 'Enter') runSearch(); }}
-            />
-            <button class="btn primary" disabled=${busy || !query.trim()} onClick=${runSearch}>检索</button>
-            ${searchResult ? html`<button class="btn" onClick=${() => setSearchResult(null)}>清空</button>` : null}
-          </div>
-          ${searchResult ? html`
-            <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto">
-              <div class="msg-meta mono">
-                关键词「${searchResult.query}」${searchResult.scope ? ` · 作用域 ${searchResult.scope}` : ''} · 命中 ${(searchResult.hits || []).length} 篇
-              </div>
-              ${!(searchResult.hits || []).length
-                ? html`<div class="empty">没有匹配的记忆片段</div>`
-                : searchResult.hits.map((hit) => html`
-                  <div
-                    style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer"
-                    onClick=${() => openTarget(hit.target)}
-                  >
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                      <strong style="font-size:12.5px">
-                        ${titleByTarget[hit.target] ? html`${titleByTarget[hit.target]} <span class="mono" style="opacity:0.7;font-weight:400">(${hit.relPath})</span>` : html`<span class="mono">${hit.relPath}</span>`}
-                      </strong>
-                      <span class="pill mono">${hit.target}</span>
-                    </div>
-                    ${(hit.snippets || []).map((line) => html`
-                      <div style="font-size:12px;margin-top:4px;opacity:0.9;line-height:1.45">${line}</div>
-                    `)}
-                  </div>
-                `)}
-            </div>
-          ` : null}
-        </div>
-
-        <div class="card" style="grid-column:1 / -1">
-          <div style="display:grid;grid-template-columns:280px 1fr;gap:14px;min-height:420px">
-            <div style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:8px;padding:8px;max-height:600px;overflow:auto">
-              <div style="display:flex;gap:6px">
-                <input
-                  class="mono"
-                  style="font-size:12px"
-                  placeholder="新建/打开，如 group:12345"
-                  value=${newTargetInput}
-                  onInput=${(e) => setNewTargetInput(e.target.value)}
-                  onKeyDown=${(e) => { if (e.key === 'Enter') handleOpenNewTarget(); }}
-                />
-                <button class="btn sm" disabled=${busy || !newTargetInput.trim()} onClick=${handleOpenNewTarget}>打开</button>
-              </div>
-              ${KIND_GROUPS.map((grp) => {
-                const list = docs.filter((d) => d.kind === grp.kind);
-                return html`
-                  <div>
-                    <div class="msg-meta" style="font-size:11.5px;margin:4px 2px"><strong>${grp.label}</strong>（${list.length}）</div>
-                    ${!list.length
-                      ? html`<div style="font-size:11.5px;color:var(--muted);padding:2px 6px">暂无文件</div>`
-                      : list.map((d) => {
-                        const overSoft = d.softLimitBytes > 0 && d.bytes > d.softLimitBytes;
-                        return html`
-                          <button
-                            class="btn sm ${selectedTarget === d.target ? 'primary' : ''}"
-                            style="width:100%;justify-content:space-between;margin-bottom:4px;text-align:left;gap:6px"
-                            title=${d.title ? `${d.title} (${d.target})` : d.target}
-                            onClick=${() => openTarget(d.target)}
-                          >
-                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">
-                              ${d.title
-                                ? html`<span>${d.title}</span> <span class="mono" style="opacity:0.65;font-size:11px">${d.target}</span>`
-                                : html`<span class="mono">${d.target}</span>`}
-                            </span>
-                            <span class="mono" style="font-size:11px;flex-shrink:0;opacity:${overSoft ? '1' : '0.75'};color:${overSoft ? 'var(--warn, #e0a030)' : 'inherit'}">
-                              ${fmtBytes(d.bytes)}${d.softLimitBytes > 0 ? `/${fmtBytes(d.softLimitBytes)}` : ''}
-                            </span>
-                          </button>
-                        `;
-                      })}
-                  </div>
-                `;
-              })}
-            </div>
-
-            <div style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:8px;padding:10px 12px">
-              ${activeDoc ? html`
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                  <div>
-                    ${activeTitle ? html`<strong style="margin-right:8px">${activeTitle}</strong>` : null}
-                    <strong class="mono" style=${activeTitle ? 'opacity:0.75;font-weight:500' : ''}>${activeDoc.relPath}</strong>
-                    <span class="msg-meta mono" style="margin-left:8px;font-size:12px">
-                      ${fmtBytes(liveBytes)}${activeDoc.softLimitBytes > 0 ? ` / 软上限 ${fmtBytes(activeDoc.softLimitBytes)}` : ''}
-                      ${activeDoc.found ? ` · 更新于 ${fmtDateTime(activeDoc.updatedAt)}` : ' · 尚未创建（保存即新建）'}
-                    </span>
-                    ${isDirty ? html`<span class="pill warn" style="margin-left:6px">未保存</span>` : null}
-                  </div>
-                  <div class="topbar-group">
-                    <button class="btn sm primary" disabled=${busy || !isDirty} onClick=${saveDoc}>保存</button>
-                    <button class="btn sm" disabled=${busy || !isDirty} onClick=${() => setEditText(activeDoc.content || '')}>还原</button>
-                    ${activeDoc.found ? html`<button class="btn sm danger" disabled=${busy} onClick=${deleteDoc}>删除</button>` : null}
-                  </div>
-                </div>
-                <textarea
-                  class="mono"
-                  style="width:100%;flex:1;min-height:380px;resize:vertical;padding:10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;line-height:1.6"
-                  value=${editText}
-                  placeholder=${activeDoc.kind === 'person'
-                    ? '可选顶部身份栏：\n---\nname: 常用称呼\naliases: 外号1, 外号2\nrelation: 简短关系\nuserIds: 关联小号QQ\n---\n# 人物笔记\n\n## 基本印象\n...\n\n## group:群号\n...'
-                    : '在此编写或修订 Markdown 活页纸笔记…'}
-                  onInput=${(e) => setEditText(e.target.value)}
-                ></textarea>
-              ` : html`
-                <div class="empty" style="margin:auto">点击左侧活页纸查看或编辑，也可在左上角输入目标（如 self、group:群号、private:QQ号、person:QQ号、diary:YYYY-MM）新建。</div>
-              `}
-            </div>
-          </div>
-        </div>
+  return html`<div class="runtime-wrap">
+    <div class="runtime-grid stack">
+      ${notice && html`<div class="ok-banner">${notice}</div>`}
+      <div class="search-line">
+        <input placeholder="搜索记忆…" value=${query} onInput=${e => setQuery(e.target.value)}
+          onKeyDown=${e => { if (!e.isComposing && e.key === 'Enter') runSearch(); }} />
+        <input placeholder="范围（可选）" title="self / group:群号 / private:QQ号" value=${scopeFilter}
+          onInput=${e => setScopeFilter(e.target.value)} onKeyDown=${e => { if (!e.isComposing && e.key === 'Enter') runSearch(); }} />
+        <button class="btn primary" disabled=${busy || !query.trim()} onClick=${runSearch}>搜索</button>
+        ${searchResult && html`<button class="btn" onClick=${() => { setSearchResult(null); setQuery(''); setScopeFilter(''); }}>清空</button>`}
+        <button class="btn" disabled=${busy || isDirty} onClick=${() => { onRefresh(); loadIndex(true); if (selectedTarget) openTarget(selectedTarget); }}>刷新</button>
       </div>
+      <section class="library">
+        <div class="directory">
+          <div class="topbar-group">
+            <input style="flex:1" placeholder="新建或打开，如 self" title="self、group:群号、private:QQ号、person:QQ号、diary:YYYY-MM"
+              value=${newTargetInput} onInput=${e => setNewTargetInput(e.target.value)}
+              onKeyDown=${e => { if (e.key === 'Enter' && !e.isComposing && !busy) handleOpenNewTarget(); }}/>
+            <button class="btn sm" disabled=${busy || !newTargetInput.trim()} onClick=${handleOpenNewTarget}>打开</button>
+          </div>
+          ${searchResult ? html`<h4>匹配结果 · ${searchResult.hits.length}</h4>
+            ${searchResult.hits.map(hit => html`<button class="file-link" disabled=${busy}
+              aria-current=${selectedTarget === hit.target ? 'true' : null} onClick=${() => openTarget(hit.target)}>
+              ${titleByTarget[hit.target] || hit.relPath}<small>${hit.snippets?.join(' … ')}</small></button>`)}`
+          : KIND_GROUPS.map(grp => {
+            const list = docs.filter(d => d.kind === grp.kind);
+            return html`<details key=${grp.kind} open=${grp.kind === 'self' || activeDoc?.kind === grp.kind}>
+              <summary>${grp.label} · ${list.length}</summary>
+              ${list.map(d => html`<button class="file-link" title=${d.target} disabled=${busy}
+                aria-current=${selectedTarget === d.target ? 'true' : null} onClick=${() => openTarget(d.target)}>
+                ${d.title || d.target}
+                ${d.softLimitBytes > 0 && d.bytes > d.softLimitBytes && html`<small class="over-limit">超过建议大小</small>`}
+              </button>`)}
+            </details>`;
+          })}
+        </div>
+        <div class="reader" key=${selectedTarget}>
+          ${activeDoc ? html`
+            <div class="spread">
+              <h3>${activeTitle || activeDoc.relPath}</h3>
+              <div class="topbar-group">
+                ${editing ? html`
+                  <button class="btn primary" disabled=${busy || !isDirty} onClick=${saveDoc}>保存</button>
+                  <button class="btn" disabled=${busy} onClick=${() => { setEditText(activeDoc.content || ''); setEditing(false); }}>取消</button>
+                  ${activeDoc.found && html`<button class="btn danger" disabled=${busy} onClick=${deleteDoc}>删除</button>`}`
+                : html`<button class="btn" onClick=${() => setEditing(true)}>编辑</button>`}
+              </div>
+            </div>
+            <div class="msg-meta">
+              ${activeTitle && activeDoc.relPath}　${fmtBytes(liveBytes)}
+              ${activeDoc.softLimitBytes > 0 && ' / 建议 ' + fmtBytes(activeDoc.softLimitBytes)}
+              ${activeDoc.found ? ' · 更新于 ' + fmtDateTime(activeDoc.updatedAt) : ' · 保存后创建'}
+              ${isDirty && html`<span class="pill warn">未保存</span>`}
+            </div>
+            ${editing ? html`<textarea class="mono" data-unsaved=${isDirty ? "true" : null} disabled=${busy} value=${editText}
+              placeholder="使用 Markdown 编写记忆…" onInput=${e => setEditText(e.target.value)}/>`
+              : html`<article class="paper">${editText ? preview(editText) : '暂无内容'}</article>`}`
+            : html`<div class="empty">选择或新建一篇记忆</div>`}
+        </div>
+      </section>
+      <details class="maintenance">
+        <summary>记忆工具${enabled ? '已开启' : '已关闭'}　·　${memStatus?.docCount ?? docs.length} 篇　·　${fmtBytes(memStatus?.totalBytes)}</summary>
+        <div class="spread">
+          <label><input type="checkbox" checked=${enabled} disabled=${busy} onChange=${e => toggleEnabled(e.target.checked)} /> 允许角色读写长期记忆</label>
+          <button class="btn" disabled=${busy} onClick=${rebuildIndex}>重建全文索引</button>
+        </div>
+      </details>
     </div>
-  `;
+  </div>`;
 }

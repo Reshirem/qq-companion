@@ -130,6 +130,8 @@ test('system MCP server scopes foreground to 3 core tools and keeps all 5 foregr
 
   const evoSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'evolution' });
   assert.equal(evoSystem.length, 12);
+  const background = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'delegate' });
+  assert.deepEqual(background.map(t => t.name).sort(), ['evo_list','evo_propose','sys_introspect','sys_qq_history_readonly']);
 
   // Verify total foreground 5-group MCP wire JSON stays lean (< 20 KB)
   const [qq, mem, web, life] = await Promise.all([
@@ -139,6 +141,9 @@ test('system MCP server scopes foreground to 3 core tools and keeps all 5 foregr
     queryTools('src/life/mcp-server.ts', { LIFE_MCP_ACTOR: 'foreground' }),
   ]);
   const totalBytes = Buffer.byteLength(JSON.stringify([...qq, ...mem, ...web, ...life, ...fgSystem]), 'utf8');
+  const all = [...qq, ...mem, ...web, ...life, ...fgSystem];
+  const common = all.filter(t => !/^qq_(send_card|list_card_templates|list_friend_requests|handle_friend_request|list_group_invites|handle_group_invite)$/.test(t.name));
+  console.log('MCP schemas', all.length, totalBytes, 'without six tools', Buffer.byteLength(JSON.stringify(common)));
   assert.ok(totalBytes < 20_000, `Expected foreground MCP schema < 20KB, got ${totalBytes}B`);
 });
 

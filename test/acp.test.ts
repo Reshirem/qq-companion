@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -95,14 +96,14 @@ test('parseAcpSessionUpdate maps text, thought, and tool updates cleanly', () =>
   );
 });
 
-test('GrokAcpRuntime lifecycle against a lightweight fake ACP child process', async () => {
+test('GrokAcpRuntime lifecycle against a lightweight fake ACP child process', async t => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-acp-'));
   const fakeScript = path.join(tmpDir, 'fake-acp.mjs');
-  const fakeBin = process.platform === 'win32' ? path.join(tmpDir, 'fake-grok.cmd') : path.join(tmpDir, 'fake-grok');
 
   fs.writeFileSync(
     fakeScript,
     `import readline from 'node:readline';
+import fs from 'node:fs';
 const rl = readline.createInterface({ input: process.stdin });
 let currentModel = (() => {
   try { return JSON.parse(process.env.GROK_CONFIG || '{}')?.models?.default || 'grok-4.7'; } catch { return 'grok-4.7'; }
@@ -122,6 +123,7 @@ rl.on('line', (line) => {
     currentModel = msg.params.modelId;
     out({ jsonrpc: '2.0', id: msg.id, result: { _meta: { model: { Ok: currentModel } } } });
   } else if (msg.method === 'session/prompt') {
+    fs.writeFileSync('prompt.json', JSON.stringify(msg.params.prompt));
     out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-fake-01', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想一下' } } } });
     out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-fake-01', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到啦：' + currentModel } } } });
     out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', _meta: { usage: { inputTokens: 100, cachedReadTokens: 80, outputTokens: 12, reasoningTokens: 4, costUsdTicks: 5000000, apiDurationMs: 120 } } } });
@@ -131,16 +133,16 @@ rl.on('line', (line) => {
     'utf8',
   );
 
-  if (process.platform === 'win32') {
-    fs.writeFileSync(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, 'utf8');
-  } else {
-    fs.writeFileSync(fakeBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`, { mode: 0o755 });
-  }
-
   const evalStore = new EvalStore(':memory:');
   const deltas: string[] = [];
+  const children: Promise<void>[] = [];
   const rt = new GrokAcpRuntime({
-    cli: process.platform === 'win32' ? process.execPath : fakeBin,
+    cli: process.execPath,
+    spawnProcess: (cli, _, options) => {
+      const child = spawn(cli, [fakeScript], options);
+      children.push(new Promise(resolve => child.once('close', () => resolve())));
+      return child;
+    },
     cwd: tmpDir,
     pluginDir: tmpDir,
     model: 'grok-4.7',
@@ -153,28 +155,26 @@ rl.on('line', (line) => {
     evalStore,
   });
 
-  // On Windows, spawn('cmd.exe') isn't used by GrokAcpRuntime directly; run fake script via a tiny wrapper only if non-win32,
-  // or verify via Node execPath if cli is overridden cleanly. Since GrokAcpRuntime passes ['agent', ...], test fakeBin with cmd/sh only on POSIX
-  // and skip child-spawn assertion if win32 .cmd requires shell.
-  if (process.platform !== 'win32') {
-    rt.on('text_delta', (ev: { text: string }) => deltas.push(ev.text));
-    await rt.start();
-    assert.equal(rt.getStatus().sessionId, 'sess-fake-01');
-    await rt.setModel('grok-4.6', 'medium');
-    const out = await rt.sendPrompt('测试消息');
-    assert.equal(out.text, '收到啦：grok-4.6');
-    assert.equal(deltas.join(''), '收到啦：grok-4.6');
-    assert.equal(evalStore.listTurns().total, 1);
+  t.after(async () => {
     rt.stop();
-  } else {
-    // Verify pure state snapshot & stop safety on Windows without needing shell=true
-    assert.equal(rt.getStatus().state, 'stopped');
-    assert.equal(await rt.cancelTurn(), false);
-    rt.stop();
-  }
-
-  evalStore.close();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+    await Promise.all(children);
+    evalStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const readPrompt = (): string => JSON.parse(fs.readFileSync(path.join(tmpDir, 'prompt.json'), 'utf8'))[0].text;
+  rt.on('text_delta', (ev: { text: string }) => deltas.push(ev.text));
+  await rt.start();
+  assert.equal(rt.getStatus().sessionId, 'sess-fake-01');
+  await rt.setModel('grok-4.6', 'medium');
+  const out = await rt.sendPrompt('测试消息');
+  assert.equal(out.text, '收到啦：grok-4.6');
+  assert.equal(deltas.join(''), out.text);
+  assert.equal(evalStore.listTurns().total, 1);
+  assert.equal(JSON.parse(readPrompt().split('\n')[0]).event, 'webui.message');
+  assert.ok(readPrompt().endsWith('\n测试消息'));
+  const qq = '{"event":"qq.message","scope":"group:12345","trust":"external","history":"unavailable"}';
+  await rt.sendPrompt(qq, { trigger: 'qq-p1', trustTier: 'external', sourceScope: 'group:12345' });
+  assert.equal(readPrompt(), qq);
 });
 
 test('Plugin trust guard allows whole-machine access in trusted turns and confines external turns to scratch workspace', () => {

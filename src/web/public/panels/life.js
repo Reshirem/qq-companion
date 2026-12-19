@@ -6,12 +6,18 @@ import { apiFetch } from '../api.js';
 
 const html = htm.bind(h);
 
+const labels = {
+  ok:'完成', error:'出错', skipped:'跳过', running:'进行中', completed:'已完成', failed:'失败', canceled:'已取消',
+  ready:'待分享', handed_off:'已交接', sent:'已发送', dismissed:'已略过', expired:'已过期',
+  pending:'待执行', triggered:'已触发', done:'已完成', reminder:'提醒', followup:'跟进', activity:'活动', solo:'独处预约',
+};
+
 function fmtTime(ms) {
   if (!ms) return '-';
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false }); } catch { return String(ms); }
 }
 
-export function LifePanel({ openEval, statusData, onRefresh, onError }) {
+export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
   const [delegates, setDelegates] = useState([]);
@@ -63,26 +69,18 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
 
   async function loadLists() {
     try {
-      const [iRes, tRes, dRes, agy] = await Promise.all([
-        apiFetch('/api/life/intents?status=all&limit=30'),
-        apiFetch('/api/life/thoughts?status=all&limit=25'),
-        apiFetch('/api/life/delegates?limit=25'),
-        apiFetch('/api/brain/agy-catalog').catch(() => null),
-      ]);
-      setIntents(iRes.items || []);
-      setThoughts(tRes.items || []);
-      setDelegates(dRes.items || []);
-      if (agy?.models?.items) setAgyModels(agy.models.items);
-    } catch (err) {
-      onError(err.message);
-    }
+      if (view === 'plans') setIntents((await apiFetch('/api/life/intents?status=all&limit=30')).items);
+      if (view === 'thoughts') setThoughts((await apiFetch('/api/life/thoughts?status=all&limit=25')).items);
+      if (view === 'delegates') setDelegates((await apiFetch('/api/life/delegates?limit=25')).items);
+      if (view === 'rhythm' && delEngine === 'agy') {
+        const agy = await apiFetch('/api/brain/agy-catalog').catch(() => null);
+        setAgyModels(agy?.models?.items || []);
+      }
+    } catch (err) { onError(err.message); }
   }
-
-  useEffect(() => { loadLists(); }, [
-    statusData?.life?.counts?.pendingIntents,
-    statusData?.life?.counts?.readyThoughts,
-    statusData?.life?.counts?.runningDelegates,
-  ]);
+  const life = statusData?.life || {};
+  const count = { plans: life.counts?.pendingIntents, thoughts: life.counts?.readyThoughts, delegates: life.counts?.runningDelegates }[view];
+  useEffect(() => { loadLists(); }, [view, count, delEngine]);
 
   async function saveDelegateBrain() {
     setBusy(true);
@@ -127,11 +125,12 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
     try {
       await apiFetch('/api/life/config', {
         method: 'POST',
-        body: {
+        body: view === 'rhythm' ? {
           proactiveAllowPrivate: allowPrivate,
           proactiveAllowGroups: allowGroups,
           proactiveCooldownMin: Number(cooldownMin),
           maxDailyProactivePerKey: Number(maxDaily),
+        } : {
           routines: {
             memory_consolidate: {
               enabled: memEnabled,
@@ -202,23 +201,22 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
     }
   }
 
-  const life = statusData?.life || {};
   const memState = life.memoryRoutine?.state || {};
   const effectiveDel = life.runner?.effectiveDelegateBrain || delCfg || fgCfg;
 
   return html`
     <div class="runtime-wrap">
-      <div class="runtime-grid">
-        <${PersonalLife} life=${life} providers=${providers} fallback=${effectiveDel} openEval=${openEval} onRefresh=${onRefresh} onError=${onError} />
+      <div class="runtime-grid stack">
+        ${['timeline','rhythm','desk','review'].includes(view) && html`
+        <${PersonalLife} view=${view} life=${life} providers=${providers} fallback=${effectiveDel} openEval=${openEval} onRefresh=${onRefresh} onError=${onError} />`}
+        ${view === 'rhythm' && html`
         <div class="card">
           <h3>日常委派主脑</h3>
           <div class="msg-meta" style="margin-bottom:8px">
             <span class="pill mono">当前生效：${effectiveDel?.engine || 'native'}/${effectiveDel?.model || '-'}</span>
             <span class="pill ${life.counts?.runningDelegates ? 'warn' : ''}">运行中委派：${life.counts?.runningDelegates ?? 0}</span>
           </div>
-          <div class="msg-meta" style="margin-bottom:8px">
-            专门承接 <span class="mono">self_delegate</span>（群聊/私聊调查排查）与 <span class="mono">solo</span> 预约，默认跟随前台主脑，绝不占用「自主成长」配额或任务队列。
-          </div>
+
           <div style="display:grid;gap:8px">
             <label class="msg-meta">
               <input type="checkbox" checked=${delEnabled} onChange=${(e) => setDelEnabled(e.target.checked)} />
@@ -262,15 +260,11 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
                     : null}
                 </div>`
               : null}
-            <button class="btn primary" disabled=${busy || (delEnabled && !delModel.trim())} onClick=${saveDelegateBrain}>保存日常委派大脑</button>
+            <button class="btn primary" disabled=${busy || (delEnabled && !delModel.trim())} onClick=${saveDelegateBrain}>保存委派设置</button>
           </div>
         </div>
-
         <div class="card">
-          <h3>主动联系策略 & 当前自然状态</h3>
-          <div class="msg-meta" style="margin-bottom:8px">
-            状态：${life.state?.statusText || '无'} · 焦点：${life.state?.focus || '无'}
-          </div>
+          <h3>主动联系</h3>
           <div style="display:grid;gap:8px">
             <label class="msg-meta">
               <input type="checkbox" checked=${allowPrivate} onChange=${(e) => setAllowPrivate(e.target.checked)} />
@@ -283,24 +277,24 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
               <label>单会话主动冷却 (分)<input type="number" min="5" max="1440" value=${cooldownMin} onInput=${(e) => setCooldownMin(e.target.value)} /></label>
               <label>单会话每日上限<input type="number" min="1" max="20" value=${maxDaily} onInput=${(e) => setMaxDaily(e.target.value)} /></label>
             </div>
-            <button class="btn primary" disabled=${busy} onClick=${saveLifeConfig}>保存生活与记忆配置</button>
+            <button class="btn primary" disabled=${busy} onClick=${saveLifeConfig}>保存联系设置</button>
           </div>
-        </div>
-
+        </div>`}
+        ${view === 'routine' && html`
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <h3 style="margin:0">每日夜间爬楼记忆整理</h3>
+            <h3 style="margin:0">每日记忆整理</h3>
             <button class="btn sm primary" disabled=${busy || life.running} onClick=${runMemoryNow}>立即整理一次</button>
           </div>
           <div class="msg-meta" style="margin:6px 0">
-            上次：${fmtTime(memState.lastRunAt)} · 状态：${memState.lastStatus || '未运行'} · 追踪会话：${life.memoryRoutine?.trackedScopeCount ?? 0}
+            上次：${fmtTime(memState.lastRunAt)} · 状态：${labels[memState.lastStatus] || memState.lastStatus || '未运行'} · 追踪会话：${life.memoryRoutine?.trackedScopeCount ?? 0}
           </div>
           ${memState.lastSummary ? html`<div class="msg-meta">摘要：${memState.lastSummary}</div>` : null}
           ${memState.lastError ? html`<div class="error-banner">${memState.lastError}</div>` : null}
           <div style="display:grid;gap:8px;margin-top:8px">
             <label class="msg-meta">
               <input type="checkbox" checked=${memEnabled} onChange=${(e) => setMemEnabled(e.target.checked)} />
-              开启每日定时增量爬楼整理活页纸
+              每日自动整理新增记忆
             </label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label>每日触发时间 (HH:MM)<input value=${memTime} onInput=${(e) => setMemTime(e.target.value)} /></label>
@@ -322,73 +316,64 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
             </div>
           </div>
           <button class="btn" disabled=${busy} onClick=${saveLifeConfig}>保存整理设置</button>
-        </div>
-
+        </div>`}
+        ${view === 'delegates' && html`
         <div class="card" style="grid-column: 1 / -1">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <h3 style="margin:0">日常后台委派任务记录（self_delegate · ${delegates.length} 条）</h3>
+            <h3 style="margin:0">后台委派（${delegates.length} 条）</h3>
             <button class="btn sm" disabled=${busy} onClick=${loadLists}>刷新</button>
           </div>
           <div style="margin-top:8px;display:grid;gap:6px">
             ${delegates.length === 0
-              ? html`<div class="msg-meta">暂无日常委派任务记录。群聊或私聊里交代调查、查资料等重活时会自动派发到这里，与「自主成长」完全隔离。</div>`
+              ? html`<div class="msg-meta">暂无委派记录</div>`
               : delegates.map((d) => html`
-                <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px">
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                    <div class="msg-meta">
-                      <span class="pill mono">#${d.id}</span>
-                      <span class="pill ${d.status === 'completed' ? 'ok' : d.status === 'running' ? 'warn' : 'danger'}">${d.status}</span>
-                      <span class="pill ${d.trustOrigin === 'external' ? 'warn' : 'ok'}">${d.trustOrigin || 'trusted'}</span>
-                      <span class="pill mono">${d.engine}/${d.model}</span>
-                      <strong>${d.title}</strong>
-                      <span>→ ${d.notifyTargetKey || 'webui'}</span>
-                    </div>
-                    ${d.status === 'running'
-                      ? html`<button class="btn sm danger" disabled=${busy} onClick=${() => cancelDelegate(d.id)}>中止</button>`
-                      : null}
+                <article class="list-row">
+                  <div class="spread">
+                    <strong>${d.title}</strong>
+                    ${d.status === 'running' && html`<button class="btn sm danger" disabled=${busy} onClick=${() => cancelDelegate(d.id)}>中止</button>`}
                   </div>
-                  ${(d.summary || d.errorText)
-                    ? html`<div class="msg-meta" style="margin-top:4px">${(d.summary || d.errorText).slice(0, 260)}</div>`
-                    : null}
-                </div>`)}
+                  <div class="msg-meta">#${d.id} · ${labels[d.status] || d.status} · ${d.parentTaskId ? '交还任务 #' + d.parentTaskId : d.replyTarget || d.notifyTargetKey || 'webui'} · ${d.trustOrigin} · ${d.engine}/${d.model}</div>
+                  ${d.errorText && html`<div class="error-banner">${d.errorText}</div>`}
+                  ${d.summary && html`<details><summary>查看结果</summary><div class="body-text">${d.summary}</div></details>`}
+                </article>`)}
           </div>
-        </div>
-
+        </div>`}
+        ${view === 'thoughts' && html`
         <div class="card">
-          <h3>待交接念头（${thoughts.length}）</h3>
+          <h3>分享念头（${thoughts.length}）</h3>
           <div style="display:grid;gap:6px">
             ${thoughts.length === 0
               ? html`<div class="msg-meta">暂无待分享念头。</div>`
               : thoughts.map((t) => html`
-                <div style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
+                <div class="list-row">
                   <div class="msg-meta">
                     <span class="pill">#${t.id}</span>
-                    <span class="pill ${t.status === 'ready' ? 'warn' : ''}">${t.status}</span>
+                    <span class="pill ${t.status === 'ready' ? 'warn' : ''}">${labels[t.status] || t.status}</span>
                     <span>${t.targetKey || '号主私聊'}</span>
                   </div>
                   <div>${t.summary}</div>
                   ${t.status === 'ready'
                     ? html`<div class="topbar-group" style="margin-top:4px">
-                        <button class="btn sm primary" disabled=${busy} onClick=${() => handoffThought(t.id)}>立即交接发送</button>
+                        <button class="btn sm primary" disabled=${busy} onClick=${() => handoffThought(t.id)}>交给前台</button>
                         <button class="btn sm" disabled=${busy} onClick=${() => dismissThought(t.id)}>略过</button>
                       </div>`
                     : null}
                 </div>`)}
           </div>
-        </div>
-
+        </div>`}
+        ${view === 'plans' && html`
         <div class="card">
-          <h3>定时预约提醒（${intents.length}）</h3>
+          <h3>定时预约（${intents.length}）</h3>
           <div style="display:grid;gap:6px">
             ${intents.length === 0
               ? html`<div class="msg-meta">暂无预约记录。</div>`
               : intents.map((it) => html`
-                <div style="padding:6px 8px;border:1px solid var(--border);border-radius:6px">
+                <div class="list-row">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                     <div class="msg-meta">
                       <span class="pill">#${it.id}</span>
-                      <span class="pill">${it.kind}</span>
-                      <span class="pill ${it.status === 'pending' ? 'warn' : ''}">${it.status}</span>
+                      <span class="pill">${labels[it.kind] || it.kind}</span>
+                      <span class="pill ${it.status === 'pending' ? 'warn' : ''}">${labels[it.status] || it.status}</span>
                       <strong>${it.title}</strong>
                     </div>
                     ${it.status === 'pending'
@@ -398,7 +383,7 @@ export function LifePanel({ openEval, statusData, onRefresh, onError }) {
                   <div class="msg-meta">到期：${fmtTime(it.dueAt)}${it.targetKey ? ` · 目标：${it.targetKey}` : ''}</div>
                 </div>`)}
           </div>
-        </div>
+        </div>`}
       </div>
     </div>
   `;

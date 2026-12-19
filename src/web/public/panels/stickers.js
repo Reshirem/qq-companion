@@ -127,10 +127,10 @@ export function StickersPanel({ statusData, onError }) {
         ${notice ? html`<div class="ok-banner" style="grid-column:1 / -1">${notice}</div>` : null}
 
         <div class="card" style="grid-column:1 / -1">
-          <h3>导入 QQ 商城表情包（纯商城模式 · 原生 mface 优先发送，缺包自动原图兜底）</h3>
+          <h3>导入商城表情包</h3>
           <div class="topbar-group">
             <input
-              style="flex:1;min-width:260px"
+              style="flex:1;min-width:min(100%,260px)"
               placeholder="粘贴商城包 ID（如 249046）或 QQ 商城详情链接…"
               value=${query}
               onInput=${(e) => setQuery(e.target.value)}

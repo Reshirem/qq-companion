@@ -21,6 +21,7 @@
     },
     "fallback": null,
     "compactPrompt": "",
+    "recentHistoryBytes": 12288,
     "autoCompactTokens": 90000
   },
   "evolution": {

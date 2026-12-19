@@ -1787,7 +1787,7 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
     assert.equal(usageChecks, 1, 'native delegate should not query agy quota');
     await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(capturedProfiles[1], { engine: 'native', model: 'gpt-6.3-astra' });
-    assert.ok(capturedSystemPrompt.includes('生活与记忆 · 后台委派子 Agent 模式'));
+    assert.match(capturedSystemPrompt, /向发起者返回结论和依据/);
     assert.equal(capturedSystemPrompt.includes('后台持续自主与自演进模式'), false);
     assert.ok(evoRunner.getStatus().quotaPausedReason.includes('11.8%'), 'life delegate must not disturb evolution quota pause status');
   } finally {

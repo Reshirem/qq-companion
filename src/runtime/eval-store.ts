@@ -37,7 +37,21 @@ export interface RecordedToolCall {
   error?: string;
 }
 
+export interface RequestStats {
+  calls: number;
+  firstInput: number;
+  lastInput: number;
+  promptBytes: number;
+  toolsBytes: number;
+  historyBytes: number;
+  eventBytes: number;
+  lifeBytes?: number; // Historical evaluations only.
+  prefetchBytes: number;
+  resultBytes: number;
+}
+
 export interface TurnUsage {
+  requests?: RequestStats;
   inputTokens: number;
   cachedReadTokens: number;
   outputTokens: number;
@@ -185,7 +199,8 @@ export function detectTurnFlags(input: Pick<
     flags.push('error_stop');
   }
 
-  if (input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && !text && !flags.includes('canceled')) {
+  const quietQQ = input.trigger.startsWith('qq-') && stop === 'end_turn' && !input.errorText;
+  if (!quietQQ && input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && !text && !flags.includes('canceled')) {
     flags.push('empty_reply');
   }
   if (input.toolCalls.some((t) => Boolean(t.error) || t.status === 'failed' || t.status === 'error')) {
@@ -240,6 +255,7 @@ function mapRow(row: Record<string, unknown>): EvalTurnRow {
     errorText: String(row.error_text ?? ''),
     durationMs: Number(row.duration_ms ?? 0),
     usage: {
+      ...(row.requests_json ? { requests: JSON.parse(String(row.requests_json)) } : {}),
       inputTokens: Number(row.input_tokens ?? 0),
       cachedReadTokens: Number(row.cached_read_tokens ?? 0),
       outputTokens: Number(row.output_tokens ?? 0),
@@ -300,6 +316,7 @@ export class EvalStore {
         .map((c) => String(c.name ?? '')),
     );
     const migrations: Array<[string, string]> = [
+      ['requests_json', "ALTER TABLE eval_turns ADD COLUMN requests_json TEXT"],
       ['review_updated_at', 'ALTER TABLE eval_turns ADD COLUMN review_updated_at INTEGER NOT NULL DEFAULT 0'],
       ['brain_engine', "ALTER TABLE eval_turns ADD COLUMN brain_engine TEXT NOT NULL DEFAULT 'grok'"],
       ['trust_tier', "ALTER TABLE eval_turns ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'trusted'"],
@@ -368,8 +385,8 @@ export class EvalStore {
         prompt_preview, assistant_text, thinking_text, tool_calls_json, tool_call_count, tool_fail_count,
         stop_reason, error_text, duration_ms,
         input_tokens, cached_read_tokens, output_tokens, reasoning_tokens,
-        cost_usd_ticks, api_duration_ms, flags_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cost_usd_ticks, api_duration_ms, flags_json, requests_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
       input.turnId,
@@ -399,6 +416,7 @@ export class EvalStore {
       Math.max(0, Math.round(input.usage.costUsdTicks)),
       Math.max(0, Math.round(input.usage.apiDurationMs)),
       JSON.stringify(flags),
+      input.usage.requests ? JSON.stringify(input.usage.requests) : null,
     );
     const row = this.getTurn(Number(info.lastInsertRowid));
     if (!row) throw new Error('Failed to load inserted eval turn');

@@ -1,3 +1,4 @@
+import { resolveProviderModelMeta } from '../runtime/llm-providers.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -35,7 +36,7 @@ import type { WebSearchService } from '../web-search/service.ts';
 import { buildLifeStatusSnapshot, handleLifeRoutes } from './life-routes.ts';
 import { handleMediaRoutes } from './media-routes.ts';
 import { handleMemoryRoutes } from './memory-routes.ts';
-import { handleQQRoutes, resolveProviderModelMeta, serializeSafeProviders } from './qq-routes.ts';
+import { handleQQRoutes, serializeSafeProviders } from './qq-routes.ts';
 import { handleSystemRoutes } from './system-routes.ts';
 import { handleWebSearchRoutes } from './web-search-routes.ts';
 
@@ -328,8 +329,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (req.method === 'POST' && pathname === '/api/chat') {
         const body = await readJsonBody(req);
-        const text = String(body.text ?? '').trim();
-        if (!text) {
+        const text = String(body.text ?? '');
+        if (!text.trim()) {
           sendJson(res, 400, { error: '消息内容不能为空' });
           return;
         }
@@ -630,20 +631,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         return;
       }
 
-      if (
-        await handleMediaRoutes(req, res, url, {
-          getConfig: deps.getConfig,
-          mediaService: deps.mediaService,
-          cardService: deps.cardService,
-          marketStickers: deps.marketStickers,
-          getMediaRoot: () => deps.qqChannel?.getMediaHost().getNativeQQ()?.mediaRoot || '',
-          readJsonBody,
-          sendJson,
-        })
-      ) {
-        return;
-      }
-
+      // Check QQ actor permissions before falling through to card and media routes.
       if (
         await handleQQRoutes(req, res, url, {
           rootDir: deps.rootDir,
@@ -652,6 +640,20 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           qqChannel: deps.qqChannel,
           scheduler: deps.scheduler,
           decisionGate: deps.decisionGate,
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleMediaRoutes(req, res, url, {
+          getConfig: deps.getConfig,
+          mediaService: deps.mediaService,
+          cardService: deps.cardService,
+          marketStickers: deps.marketStickers,
+          getMediaRoot: () => deps.qqChannel?.getMediaHost().getNativeQQ()?.mediaRoot || '',
           readJsonBody,
           sendJson,
         })

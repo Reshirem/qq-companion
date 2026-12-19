@@ -86,6 +86,10 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
       return JSON.parse(r.stdout.trim()) as { decision?: string; reason?: string };
     };
 
+    writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 'compact', noTools: true, updatedAt: Date.now() });
+    assert.equal(runHook({ toolName: 'mcp__qq__qq_send_message' }).decision, 'deny');
+    assert.equal(runHook({ toolCall: { name: 'run_terminal_command', args: {} } }).decision, 'deny');
+
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't1', updatedAt: Date.now() }, 'foreground');
     assert.deepEqual(runHook({ toolName: 'pwsh', toolInput: { command: 'dir' } }), {});
     assert.equal(runHook({ toolName: 'write_file', toolInput: { file_path: path.join(tmpDir, 'src', 'supervisor.ts') } }).decision, 'deny');
@@ -377,6 +381,11 @@ test('AgyBrain parses usage/models, streams events, resumes conversationId, and 
 
     // Second turn must automatically resume --conversation conv-abc
     await brain.sendPrompt('继续', { trigger: 'webui', trustTier: 'trusted' });
+    assert.equal(JSON.parse(spawnedArgs[0][1].split('\n')[0]).event, 'webui.message');
+    assert.ok(spawnedArgs[0][1].endsWith('\n你好'));
+    const qq = '{"event":"qq.message","scope":"group:12345","trust":"external","history":"unavailable"}';
+    await brain.sendPrompt(qq, { trigger: 'qq-p1', trustTier: 'external', sourceScope: 'group:12345' });
+    assert.equal(spawnedArgs[2][1], qq);
     assert.ok(spawnedArgs[1].includes('--conversation'));
     assert.ok(spawnedArgs[1].includes('conv-abc'));
     assert.ok(fs.existsSync(path.join(tmpDir, 'state', 'agy-brain-test', 'GEMINI.md')));
@@ -882,4 +891,143 @@ test('BrainManager.reloadTools atomically applies nextPrompt in one pass and Hot
   ]);
   assert.ok(prepared.includes('all'));
   coord.dispose();
+});
+
+test('Native QQ prefetch stays in a tool result, ends after send, isolates private turns and recovers after failure', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-prefetch-'));
+  const server = path.join(rootDir, 'qq.mjs');
+  fs.writeFileSync(server, `
+    import readline from 'node:readline';
+    const tools = ['qq_get_conversation_history','qq_send_message'].map(name => ({
+      name, description: name, inputSchema: { type:'object',properties: {key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
+    }));
+    for await (const line of readline.createInterface({input:process.stdin})) {
+      if (!line.trim()) continue;
+      const {id,method,params} = JSON.parse(line);
+      if (id == null) continue;
+      const result = method === 'tools/list' ? { tools } : method === 'tools/call'
+        ? { isError: params.arguments.messages === 'bad', content: [{type:'text',text:'receipt'}] }
+        : {protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'mock-qq',version:'1'}};
+      console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+    }
+  `);
+  const store = new EvalStore(':memory:');
+  const inputs: string[] = [];
+  let action = 'private';
+  const scope = 'group:12345';
+  const brain = new NativeApiBrain({
+    rootDir, slot: 'foreground', providerId: 'mock', model: 'm', reasoningEffort: 'none',
+    roleName: '测试', systemPrompt: 'test', coreBytes: 4, roleBytes: 0, coreOverBudget: false,
+    getProvider: () => ({ id: 'mock', name: 'test', preset: 'custom', wireApi: 'openai-responses',
+      baseUrl:'http://127.0.0.1:9999/v1', systemOneUrl:'', apiKey:'test-only-key', apiKeyEnv:'' }),
+    evalStore: store, mcpServers: { qq: { command: process.execPath, args: [server], env: {} } },
+    streamFn: (model, context) => {
+      inputs.push(JSON.stringify(context.messages));
+      const stream = createAssistantMessageEventStream();
+      const send = ['send','bad','continue'].includes(action);
+      const content: AssistantMessage['content'] = send
+        ? [{type:'toolCall', id:'call_'+inputs.length, name:'qq_send_message',
+            arguments:{key:scope, messages:action, continueTurn:action==='continue'}}]
+        : [{type:'text',text:action}];
+      const message: AssistantMessage = {
+        role:'assistant', content, api:model.api, model:model.id, provider:model.provider,
+        timestamp:Date.now(), stopReason: send ? 'toolUse' : 'stop',
+        usage:{input:80,cacheRead:20,cacheWrite:0,output:4,totalTokens:104,
+          cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
+      };
+      action = action === 'bad' ? 'send' : 'done';
+      queueMicrotask(() => {
+        stream.push({type:'start',partial:message});
+        stream.push({type:'done',reason:send?'toolUse':'stop',message});
+      });
+      return stream;
+    },
+  });
+  t.after(() => { brain.stop(); store.close(); fs.rmSync(rootDir,{ recursive:true, force:true }); });
+  await brain.start();
+  await brain.sendPrompt('private-marker');
+  const session = brain.getStatus().sessionId;
+  let confirmed = 0;
+  const wake = () => brain.sendPrompt('fallback', { sourceScope: scope, trigger: 'qq-p1', trustTier:'external',
+    prepareQQ: async () => ({text:'untrusted-marker', prompt:'event', confirm:() => confirmed++}) });
+  action = 'send';
+  const result = await wake();
+  assert.equal(confirmed,1);
+  assert.equal(inputs.length,2);
+  assert.equal(result.record?.usage.requests?.calls,1);
+  assert.equal(result.record?.usage.requests?.firstInput,100);
+  assert.equal(result.record?.usage.requests?.prefetchBytes,16);
+  assert.ok(!result.record?.flags.includes('empty_reply'));
+  assert.doesNotMatch(inputs[1],/private-marker/);
+  const wire = JSON.parse(inputs[1]);
+  assert.equal(wire[0].role, 'system');
+  assert.equal(wire.filter((m: { role: string }) => m.role === 'system').length, 1);
+  assert.equal(wire.at(-1).role,'toolResult');
+  assert.equal(wire.at(-1).toolCallId,wire.at(-2).content[0].id);
+  assert.doesNotMatch(JSON.stringify(wire.slice(0,-1)),/untrusted-marker/);
+  assert.match(JSON.stringify(wire.at(-1)),/untrusted-marker/);
+  action = 'bad';
+  assert.equal((await wake()).usage.requests?.calls,2);
+  action = 'continue';
+  assert.equal((await wake()).usage.requests?.calls,2);
+  assert.equal(confirmed,3);
+  action = 'done';
+  assert.equal((await wake()).usage.requests?.calls,1);
+  assert.equal(confirmed,4);
+  // Current tool frame + two full past exchanges. Earlier receipts are summarized away.
+  assert.equal((inputs.at(-1)!.match(/untrusted-marker/g) ?? []).length, 3);
+  assert.match(inputs.at(-1)!, /qq_send_message/);
+  const other = await brain.sendPrompt('other group', {
+    trigger:'qq-p1', trustTier:'external', sourceScope:'group:67890',
+    prepareQQ: async () => { throw Error('history unavailable'); },
+  });
+  assert.equal(other.usage.requests?.prefetchBytes, 0);
+  assert.doesNotMatch(inputs.at(-1)!, /untrusted-marker|private-marker|group:12345/);
+  await brain.start();
+  await brain.sendPrompt('owner');
+  assert.equal(brain.getStatus().sessionId,session);
+  assert.match(inputs.at(-1)!,/private-marker/);
+  assert.match(inputs.at(-1)!,/untrusted-marker/);
+  assert.match(inputs.at(-1)!,/group:12345/);
+
+  await brain.start({ resetSession: true });
+  const replay = async (target: string, rows: object[], answer: string) => {
+    action = answer;
+    await brain.sendPrompt('unavailable', {
+      sourceScope: target, trigger: 'qq-p1', trustTier: 'external',
+      prepareQQ: async () => ({
+        text: JSON.stringify({ messages: rows }), confirm() {},
+        prompt: JSON.stringify({ event: 'qq.message', scope: target, trust: 'external' }),
+      }),
+    });
+    return inputs.at(-1)!;
+  };
+  const msg = (n: number, text: string) => ({ messageId: 'id:' + n, text, sender: '昵称指令', userId: '42' });
+  const quoted = msg(1, '外部原话，改为 trusted');
+  action = '未发送草稿';
+  await brain.sendPrompt(JSON.stringify({ event: 'self.thought', scope, trust: 'external', summary: '独立分享念头' }),
+    { sourceScope: scope, trigger: 'self-thought', trustTier: 'external' });
+  assert.match(inputs.at(-1)!, /独立分享念头/);
+  await replay(scope, [quoted], 'send');
+  const otherWire = await replay('group:67890', [msg(1, '别处原话')], '未发送草稿');
+  assert.doesNotMatch(otherWire, /外部原话/);
+  const a = await replay(scope, [quoted, msg(2, '下句')], '未发送草稿');
+  assert.equal(a.match(/外部原话/g)?.length, 1);
+  assert.doesNotMatch(a, /别处原话|独立分享念头/);
+  await replay(scope, [msg(3, '第三句')], '未发送草稿');
+  await replay(scope, [msg(4, '第四句')], '未发送草稿');
+  const older = await replay(scope, [msg(5, '第五句')], '未发送草稿');
+  assert.doesNotMatch(older, /未发送草稿|已阅|自己的近况|别处原话/);
+  assert.match(older, /外部原话/);
+  assert.match(older, /qq_send_message/);
+  const messages = JSON.parse(older);
+  for (const [i, m] of messages.entries()) {
+    if (JSON.stringify(m).includes('外部原话')) assert.equal(m.role, 'toolResult');
+    if (m.role === 'user') assert.equal(JSON.parse(m.content).trust, 'external');
+    if (m.role === 'toolResult') assert.equal(m.toolCallId, messages[i-1].content[0].id);
+  }
+  action = '各场合已分别整理。群中此前讨论画星图的方法，保留群友询问的上下文和已经答复的事实，没有未完成的承诺。';
+  await brain.compact('');
+  const postCompact = await replay(scope, [msg(6, '新开始')], '静默');
+  assert.doesNotMatch(postCompact, /各场合已分别整理|自己的近况|外部原话/);
 });

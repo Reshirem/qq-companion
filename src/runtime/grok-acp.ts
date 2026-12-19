@@ -1,5 +1,6 @@
+import { foregroundEvent } from './foreground-event.ts';
 import { spawn, spawnSync } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
+import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -54,6 +55,7 @@ export interface AcpStatusSnapshot {
 }
 
 export interface GrokAcpOptions {
+  spawnProcess?: (cli: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
   cli: string;
   cwd: string;
   pluginDir: string;
@@ -71,7 +73,7 @@ export interface GrokAcpOptions {
   evalStore?: EvalStore;
   onSessionIdChange?: (sessionId: string) => void;
   onCarryoverChange?: (summary: string) => void;
-  onTrustTierChange?: (tier: TrustTier, turnId: string) => void;
+  onTrustTierChange?: (tier: TrustTier, turnId: string, noTools: boolean) => void;
 }
 
 export interface ParsedAcpUpdate {
@@ -909,7 +911,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       reasoningEffort: this.opts.reasoningEffort,
     });
 
-    const child = spawn(this.opts.cli, args, {
+    const child = (this.opts.spawnProcess ?? spawn)(this.opts.cli, args, {
       cwd: this.opts.cwd,
       env: buildGrokChildEnv(process.env, this.opts.model),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1092,8 +1094,11 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
 
     const trigger: EvalTrigger = options.trigger ?? 'webui';
     const trustTier: TrustTier = options.trustTier ?? 'trusted';
-    const carryingSummary = trigger !== 'compact' && Boolean(this.pendingCarryover);
-    const wirePrompt = carryingSummary ? buildCarryoverPrompt(this.pendingCarryover, prompt) : prompt;
+    const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
+    const input = trigger === 'webui'
+      ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
+      : prompt;
+    const wirePrompt = carryingSummary ? buildCarryoverPrompt(this.pendingCarryover, input) : input;
     const turnId = `turn-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const startedAt = Date.now();
     const turnBuf = {
@@ -1105,7 +1110,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     };
     this.activeTurnId = turnId;
     this.activeTrustTier = trustTier;
-    this.opts.onTrustTierChange?.(trustTier, turnId);
+    this.opts.onTrustTierChange?.(trustTier, turnId, trigger === 'compact');
     this.lastTurnErrorDetail = '';
     this.currentTurnBuffer = turnBuf;
     this.setState('busy');

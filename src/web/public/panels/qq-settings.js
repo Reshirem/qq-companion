@@ -77,7 +77,7 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
         wakeTime: cfgSched.sleepSchedule?.wakeTime || '',
       });
     }
-  }, [statusData?.config?.qq, statusData?.config?.scheduler]);
+  }, [JSON.stringify(statusData?.config?.qq), JSON.stringify(statusData?.config?.scheduler)]);
 
   async function saveQQ() {
     if (!qqDraft) return;
@@ -232,7 +232,7 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
         ${qqDraft ? html`
           <div class="card" style="grid-column: 1 / -1">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <h3>QQ 通道接入与访问名单（保存后立即热启停，无需手改 config.json）</h3>
+              <h3>QQ 接入与访问名单</h3>
               <button class="btn primary" disabled=${busy} onClick=${saveQQ}>保存并应用 QQ 配置</button>
             </div>
             <div class="check-row">

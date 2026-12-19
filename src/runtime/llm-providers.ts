@@ -120,6 +120,9 @@ export function sanitizeSnippet(text: string): string {
 
 export function classifyHttpError(status: number, text: string): { kind: DecisionCallFailureKind; message: string } {
   const snippet = sanitizeSnippet(text);
+  if (status === 403 && /RegionError|not available in your country/i.test(snippet)) {
+    return { kind: 'error', message: 'HTTP 403 RegionError：供应商不在当前地区提供此模型' };
+  }
   if (status === 429) {
     const isQuota = /EntitlementError|quota|insufficient|exceeded.*allowance|weekly\s+limit|monthly\s+limit|credits/i.test(snippet);
     return { kind: isQuota ? 'quota' : 'rate_limit', message: `HTTP 429：${snippet}` };
@@ -573,7 +576,8 @@ export async function fetchProviderModels(opts: {
       const ctxNum = Number(limitObj?.context ?? item.context_window ?? item.context_length ?? 0);
       const modalitiesObj = item.modalities && typeof item.modalities === 'object' ? (item.modalities as Record<string, unknown>) : null;
       const inputModalities = Array.isArray(modalitiesObj?.input) ? modalitiesObj.input : null;
-      const vision = inputModalities ? inputModalities.some((m) => String(m).toLowerCase().startsWith('image/')) : true;
+      const vision = inputModalities ? inputModalities.some((m) => /^image(?:\/|$)/i.test(String(m))) : true;
+      const type = String(item.type ?? '').trim().toLowerCase();
       const capsObj = item.capabilities && typeof item.capabilities === 'object' ? (item.capabilities as Record<string, unknown>) : null;
       const reasoningObj = capsObj?.reasoning && typeof capsObj.reasoning === 'object' ? (capsObj.reasoning as Record<string, unknown>) : null;
       const rawEfforts = Array.isArray(reasoningObj?.effort) ? reasoningObj.effort : [];
@@ -585,7 +589,7 @@ export async function fetchProviderModels(opts: {
       models.push({
         id,
         name: String(item.name ?? '').trim() || id,
-        type: String(item.type ?? '').trim().toLowerCase(),
+        type: /^system[ _-]?one$/.test(type) ? 'decision' : type,
         ownedBy: String(item.owned_by ?? '').trim(),
         contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? Math.round(ctxNum) : 0,
         vision,
@@ -607,4 +611,53 @@ export async function fetchProviderModels(opts: {
       message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
     };
   }
+}
+
+const PROVIDER_MODELS_CACHE_TTL_MS = 10 * 60_000;
+const providerModelsCache = new Map<string, { fetchedAt: number; models: ProviderModelItem[] }>();
+
+export function clearProviderModelsCache(providerId: string): void {
+  const prefix = `${providerId}|`;
+  for (const key of retryAfter.keys()) if (key.startsWith(prefix)) retryAfter.delete(key);
+  for (const key of providerModelsCache.keys()) {
+    if (key.startsWith(prefix)) providerModelsCache.delete(key);
+  }
+}
+
+function getProviderModelsCacheKey(provider: LlmProviderConfig): string {
+  const urls = resolveProviderUrls(provider);
+  const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
+  return `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
+}
+
+const retryAfter = new Map<string, number>();
+const pendingCatalogs = new Map<string, Promise<ProviderModelsResult>>();
+
+export async function listProviderModels(provider: LlmProviderConfig, refresh = false, timeoutMs = 10_000) {
+  const key = getProviderModelsCacheKey(provider);
+  const cached = providerModelsCache.get(key);
+  if (!refresh && cached && Date.now() - cached.fetchedAt < PROVIDER_MODELS_CACHE_TTL_MS) {
+    return { ok: true, cached: true, models: cached.models, latencyMs: 0, message: '' };
+  }
+  let pending = pendingCatalogs.get(key);
+  if (!pending) {
+    pending = fetchProviderModels({ provider, timeoutMs }).finally(() => pendingCatalogs.delete(key));
+    pendingCatalogs.set(key, pending);
+  }
+  const result = await pending;
+  if (result.ok) {
+    providerModelsCache.set(key, { fetchedAt: Date.now(), models: result.models });
+    retryAfter.delete(key);
+  } else {
+    retryAfter.set(key, Date.now() + 60_000);
+  }
+  return { ...result, cached: false };
+}
+
+export async function resolveProviderModelMeta(provider: LlmProviderConfig, modelId: string): Promise<ProviderModelItem | null> {
+  const id = modelId.trim();
+  if (!id || !resolveProviderUrls(provider).modelsUrl) return null;
+  const key = getProviderModelsCacheKey(provider);
+  if (Date.now() >= (retryAfter.get(key) ?? 0)) await listProviderModels(provider, false, 2_000);
+  return providerModelsCache.get(key)?.models.find(m => m.id === id) ?? null;
 }

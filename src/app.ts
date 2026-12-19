@@ -1,3 +1,4 @@
+import { resolveProviderModelMeta } from './runtime/llm-providers.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -98,12 +99,12 @@ const getMcpSnapshot = (actor: 'foreground' | 'delegate' | 'evolution'): BrainMc
     life: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'life', 'mcp-server.ts')],
-      env: { ...envBase, LIFE_MCP_ACTOR: actor === 'foreground' ? 'foreground' : 'solo' },
+      env: { ...envBase, LIFE_MCP_ACTOR: actor },
     },
     system: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'system', 'mcp-server.ts')],
-      env: { ...envBase, SYSTEM_MCP_ACTOR: actor === 'evolution' ? 'evolution' : 'foreground' },
+      env: { ...envBase, SYSTEM_MCP_ACTOR: actor },
     },
     ...extensionRegistry.getMcpServers(config.port),
   };
@@ -126,7 +127,6 @@ const runtime = new BrainManager({
   rootDir: ROOT,
   getConfig: () => config,
   getMcpSnapshot,
-  getLifeContext: scope => lifeStore.foregroundSummary(scope, config.qq.ownerQQ),
   initialPrompt,
   gitCommit,
   sessions: savedState.sessions,
@@ -157,7 +157,7 @@ const cardService = new QQCardService({
   templates: cardTemplateStore,
   getConfig: () => config,
 });
-const decisionGate = new DecisionGate({ rootDir: ROOT, getConfig: () => config, evalStore });
+const decisionGate = new DecisionGate({ rootDir: ROOT, resolveModel: resolveProviderModelMeta, getConfig: () => config, evalStore });
 
 const hotReloader = new HotReloadCoordinator({
   runtime,
