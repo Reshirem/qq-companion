@@ -17,6 +17,52 @@ function fmtTime(ms) {
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false }); } catch { return String(ms); }
 }
 
+export function MemoryModelField({ value, onChange, models, placeholder, loading, error, refresh }) {
+  const choices = models.filter(m => m.id && !['embedding', 'decision', 'systemone'].includes(m.type));
+  return html`
+    <div style="display:grid;gap:4px;min-width:0">
+      <label>整理模型
+        <input list="memory-models" value=${value} placeholder=${placeholder}
+          onInput=${e => onChange(e.target.value)} />
+      </label>
+      <datalist id="memory-models">
+        ${choices.map(m => html`<option key=${m.id} value=${m.id}>${m.name || m.id}</option>`)}
+      </datalist>
+      <div class="msg-meta" aria-live="polite">
+        ${loading ? '正在加载模型…' : error ? error + '，可手动输入' :
+          choices.length ? '可选 ' + choices.length + ' 个模型，也可手填 ID' : '暂无候选，可手填模型 ID'}
+        ${refresh && html`<button type="button" class="btn sm" disabled=${loading} onClick=${refresh}>刷新列表</button>`}
+      </div>
+    </div>
+  `;
+}
+
+function MemoryModelPicker({ value, onChange, providerId, brain, available }) {
+  const engine = providerId ? 'native' : brain.engine;
+  const id = providerId || brain.providerId;
+  const url = engine === 'agy' ? '/api/brain/agy-catalog' :
+    id ? '/api/providers/models?id=' + encodeURIComponent(id) : '';
+  const [catalog, setCatalog] = useState(null);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!url) return;
+    let active = true;
+    setCatalog(null);
+    apiFetch(url + (revision && engine !== 'agy' ? '&refresh=1' : '')).then(data => {
+      if (data.ok === false) throw new Error(data.message || '模型列表加载失败');
+      if (active) setCatalog({ models: engine === 'agy' ? data.models?.items || [] : data.models || [] });
+    }).catch(err => {
+      if (active) setCatalog({ error: err.message, models: [] });
+    });
+    return () => { active = false; };
+  }, [url, revision]);
+  const models = url ? catalog?.models || [] : available;
+  return html`<${MemoryModelField} value=${value} onChange=${onChange} models=${models}
+    placeholder=${providerId ? '选择或填写模型 ID' : '留空跟随 ' + brain.model}
+    loading=${Boolean(url && !catalog)} error=${catalog?.error}
+    refresh=${url ? () => setRevision(r => r + 1) : null} />`;
+}
+
 export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
@@ -29,6 +75,7 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const providers = statusData?.config?.providers || [];
   const fgCfg = statusData?.config?.brain?.foreground || { engine: 'native', providerId: '', model: '', reasoningEffort: 'low' };
   const delCfg = statusData?.config?.brain?.delegate || null;
+  const memoryBrain = delCfg?.model ? delCfg : fgCfg;
 
   const [allowPrivate, setAllowPrivate] = useState(auto.proactiveAllowPrivate !== false);
   const [allowGroups, setAllowGroups] = useState((auto.proactiveAllowGroups || []).join(', '));
@@ -299,14 +346,16 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label>每日触发时间 (HH:MM)<input value=${memTime} onInput=${(e) => setMemTime(e.target.value)} /></label>
               <label>整理渠道
-                <select value=${memProviderId} onChange=${(e) => setMemProviderId(e.target.value)}>
+                <select value=${memProviderId} onChange=${(e) => { setMemProviderId(e.target.value); setMemModel(''); }}>
                   <option value="">跟随日常委派/前台大脑 (无工具)</option>
                   ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
                 </select>
               </label>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <label>模型（留空跟随默认）<input value=${memModel} onInput=${(e) => setMemModel(e.target.value)} /></label>
+              <${MemoryModelPicker} key=${memProviderId || memoryBrain.engine + ':' + memoryBrain.providerId}
+                providerId=${memProviderId} brain=${memoryBrain} value=${memModel} onChange=${setMemModel}
+                available=${statusData?.runtime?.availableModels || []} />
               <label>思考档
                 <select value=${memEffort} onChange=${(e) => setMemEffort(e.target.value)}>
                   <option value="">默认</option>

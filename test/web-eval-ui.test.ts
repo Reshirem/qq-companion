@@ -22,6 +22,7 @@ import {
 import { EvalTurnDetail, EvalTurnList } from '../src/web/public/panels/eval.js';
 import { Navigation, parseRoute } from '../src/web/public/navigation.js';
 import { StatusRows } from '../src/web/public/panels/overview.js';
+import { MemoryModelField } from '../src/web/public/panels/life.js';
 import { ToolList } from '../src/web/public/panels/tool-list.js';
 
 interface RenderedNode {
@@ -410,4 +411,25 @@ test('createWebServer serves eval panel static assets and multi-day createdAt tu
     server.closeAllConnections?.();
     evalStore.close();
   }
+});
+
+test('memory routine suggests conversational models and keeps manual model IDs editable', () => {
+  const options: unknown[] = [];
+  let selected = '';
+  const field = MemoryModelField({
+    value: 'custom-id', onChange: (id: string) => { selected = id; },
+    models: [{ id: 'chat-x', type: 'chat' }, { id: 'judge', type: 'decision' },
+      { id: 'vec', type: 'embedding' }, { id: 'local' }],
+    placeholder: '', loading: false, error: '', refresh: null,
+  });
+  walkVNode(field, ({ tag, props }) => {
+    if (tag === 'option') options.push(props.value);
+    if (tag === 'input') {
+      assert.equal(props.list, 'memory-models');
+      assert.equal(props.value, 'custom-id');
+      (props.onInput as (e: unknown) => void)({ target: { value: 'manual-id' } });
+    }
+  });
+  assert.deepEqual(options, ['chat-x', 'local']);
+  assert.equal(selected, 'manual-id');
 });
