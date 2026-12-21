@@ -26,6 +26,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
         hypothesis: { type: 'string', maxLength: 2000, description: '现象、痛点与改进思路' },
         nextStep: { type: 'string', maxLength: 1000 },
         priority: { type: 'integer', minimum: 1, maximum: 10 },
+        ...(process.env.LIFE_ORIGIN === 'free_solo' ? { candidateId: { type: 'integer', minimum: 1 } } : {}),
       },
       required: ['title'],
       additionalProperties: false,
@@ -56,6 +57,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
         trigger: { type: 'string' },
         gitCommit: { type: 'string' },
         roleHash: { type: 'string' },
+        sourceScope: { type: 'string' },
         flag: { type: 'string' },
         reviewTag: { type: 'string' },
         q: { type: 'string' },
@@ -89,6 +91,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
         mode: { type: 'string', enum: ['worktree', 'hot_reload'] },
         acceptanceCriteria: { type: 'string', minLength: 10, maxLength: 2000 },
         observationMinTurns: { type: 'integer', minimum: 1, maximum: 100 },
+        observationProfile: { type: 'string', enum: ['life', 'relationship', 'runtime'] },
       },
       required: ['goalId', 'mode', 'acceptanceCriteria'],
       additionalProperties: false,
@@ -120,6 +123,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
         runId: { type: 'integer', minimum: 1 },
         decision: { type: 'string', enum: ['kept', 'extend_window', 'revert'] },
         evidence: { type: 'string', minLength: 5, maxLength: 3000 },
+        regression: { type: 'string', enum: ['scope_leak', 'unauthorized_write', 'proactive_bypass', 'continuity_loss'] },
         extendHours: { type: 'number', minimum: 1, maximum: 168 },
       },
       required: ['runId', 'decision', 'evidence'],
@@ -128,7 +132,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_verify',
-    description: '在主目录或指定 run worktree 跑边界校验、typecheck、单测与可选干跑探活。',
+    description: '在主目录或指定 run worktree 跑边界校验、typecheck、单测与可选干跑探活。传 runId 会执行匿名回放。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,7 +145,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_reload',
-    description: '0ms 零重启热重载 extensions/、提示词与角色卡，或推入 hot_reload 观测期。',
+    description: '成长实验传 runId 验收后热重载扩展或提示，并进入观测期。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -247,7 +251,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       method: 'POST',
       body: args,
       headers: actorHeaders,
-      timeoutMs: 240_000,
+      timeoutMs: 360_000,
     });
   }
   if (name === 'sys_reload') {
@@ -255,7 +259,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       method: 'POST',
       body: args,
       headers: actorHeaders,
-      timeoutMs: 45_000,
+      timeoutMs: 360_000,
     });
   }
   if (name === 'sys_deploy') {
@@ -263,7 +267,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       method: 'POST',
       body: args,
       headers: actorHeaders,
-      timeoutMs: 240_000,
+      timeoutMs: 360_000,
     });
   }
   if (name === 'sys_rollback') {

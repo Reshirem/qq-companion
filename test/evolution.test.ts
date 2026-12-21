@@ -1,3 +1,4 @@
+import { scenarios } from '../src/evolution/replay.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -463,6 +464,7 @@ test('EvolutionRunner aligns targetRoleHash with extension skill index and workt
     evolutionStore: evoStore,
     lifeStore,
     evalStore,
+    replayImpl: () => scenarios.map(scenarioId => ({ scenarioId, baseline: 'ok', candidate: 'ok', passed: true, details: '' })),
     verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
     fetchUsageImpl: async () => {
       reviewTriggerAttempts += 1;
@@ -544,6 +546,7 @@ test('EvolutionRunner aligns targetRoleHash with extension skill index and workt
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(reviewTriggerAttempts, 1);
 
+    await runner.verifyRun({ runId: hotObs.id });
     await runner.reviewRun({ runId: hotObs.id, decision: 'kept', evidence: '完成 hot_reload 观测计数验证' });
 
     // 2. Worktree deploy computes targetRoleHash using worktree prompts/core.md + worktree extensions/ + main non-Git roles/
@@ -718,6 +721,7 @@ test('computeRoleHash, buildSystemPrompt, ExtensionRegistry, and worktree deploy
     evolutionStore: evoStore,
     lifeStore,
     evalStore,
+    replayImpl: () => scenarios.map(scenarioId => ({ scenarioId, baseline: 'ok', candidate: 'ok', passed: true, details: '' })),
     verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
     now: () => now,
   });
@@ -900,6 +904,7 @@ test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEv
         evolutionStore: evoStore,
         lifeStore,
         evalStore,
+        replayImpl: () => scenarios.map(scenarioId => ({ scenarioId, baseline: 'ok', candidate: 'ok', passed: true, details: '' })),
         verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
         onRequestDeployRestart: () => { restartRequested += 1; },
         now: () => now,
@@ -967,6 +972,7 @@ test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEv
         evolutionStore: evoStore,
         lifeStore,
         evalStore,
+        replayImpl: () => scenarios.map(scenarioId => ({ scenarioId, baseline: 'ok', candidate: 'ok', passed: true, details: '' })),
         verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
         onRequestDeployRestart: () => {
           // Mirror src/app.ts shutdown() order: stop runner then close all SQLite stores synchronously
@@ -1032,6 +1038,7 @@ test('EvolutionRunner guards next_wake_at and closed SQLite stores against runEv
         evolutionStore: evoStore,
         lifeStore,
         evalStore,
+        replayImpl: () => scenarios.map(scenarioId => ({ scenarioId, baseline: 'ok', candidate: 'ok', passed: true, details: '' })),
         verifyRepositoryImpl: async () => ({ ok: true, steps: [], summary: 'mock:OK', touchedProtectedFiles: [] }),
         now: () => now,
       });
@@ -1525,7 +1532,7 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, e
       return { status: outStatus, body: outBody as Record<string, unknown> };
     };
 
-    // 1. Seed a far-future next_wake_at and POST /api/evolution/goals -> wakes EvolutionRunner promptly
+    // External proposals stay in the inbox without advancing the scheduled wake.
     evoStore.setMeta('next_wake_at', String(now + 2 * 60 * 60_000));
     const goalRes = await callSystemRoute(
       'POST',
@@ -1534,7 +1541,8 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, e
       { 'x-mcp-actor': 'foreground' },
     );
     assert.equal(goalRes.status, 200);
-    assert.ok(Number(evoStore.getMeta('next_wake_at', '0')) <= now, 'evo_propose should pull next_wake_at forward immediately');
+    assert.equal(Number(evoStore.getMeta('next_wake_at', '0')), now + 2 * 60 * 60_000);
+    assert.equal(goalRes.body.startedNow, false);
 
     const text = '检查夜间爬楼报错\n保留失败批次的游标';
     const direct = await callSystemRoute(

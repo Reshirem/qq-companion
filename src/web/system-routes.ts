@@ -15,6 +15,7 @@ import type {
   EvolutionGoalKind,
   EvolutionGoalStatus,
   EvolutionRunMode,
+  EvolutionObservationProfile,
   EvolutionStore,
 } from '../evolution/store.ts';
 import { getDirtyFiles, getGitCurrentBranch, getGitHead, runGit } from '../evolution/worktree.ts';
@@ -285,12 +286,14 @@ export async function handleSystemRoutes(
   }
 
   if (req.method === 'GET' && pathname === '/api/system/eval-query') {
+    if (!requireTrusted(req, res, ctx, 'sys_eval_query')) return true;
     const excludeRaw = url.searchParams.get('excludeTriggers') || 'decision-gate';
     const result = ctx.evalStore.listTurns({
       afterId: url.searchParams.get('afterId') ? Number(url.searchParams.get('afterId')) : undefined,
       trigger: url.searchParams.get('trigger') || undefined,
       brainEngine: url.searchParams.get('brainEngine') || undefined,
       gitCommit: url.searchParams.get('gitCommit') || undefined,
+      sourceScope: url.searchParams.get('sourceScope') || undefined,
       roleHash: url.searchParams.get('roleHash') || undefined,
       flag: url.searchParams.get('flag') || undefined,
       reviewTag: url.searchParams.get('reviewTag') || undefined,
@@ -319,6 +322,22 @@ export async function handleSystemRoutes(
     if (!requireTrusted(req, res, ctx, 'sys_reload')) return true;
     const body = await ctx.readJsonBody(req);
     const target = (body.target === 'extensions' || body.target === 'prompt' ? body.target : 'all') as 'all' | 'extensions' | 'prompt';
+    if (body.runId === undefined && resolveRequestTrust(req, ctx.scheduler).actor === 'evolution') {
+      ctx.sendJson(res, 400, { error: '成长热重载需要 runId' });
+      return true;
+    }
+    if (body.runId !== undefined) {
+      const runId = Number(body.runId);
+      if (!Number.isSafeInteger(runId) || ctx.evolutionStore.getRun(runId)?.mode !== 'hot_reload' || ctx.evolutionStore.getRun(runId)?.verdict !== 'in_progress') {
+        ctx.sendJson(res, 400, { error: '无效热重载实验' });
+        return true;
+      }
+      const verify = await ctx.evolutionRunner.verifyRun({ runId, runDryBoot: true });
+      if (!verify.ok) {
+        ctx.sendJson(res, 409, { error: verify.summary, verify });
+        return true;
+      }
+    }
     await ctx.onHotReload(target);
     let run = null;
     if (body.runId && Number.isInteger(Number(body.runId))) {
@@ -376,20 +395,36 @@ export async function handleSystemRoutes(
     if (url.searchParams.has('brief')) {
       const { sourceScope, trustTier } = resolveRequestTrust(req, ctx.scheduler);
       const goals = ctx.evolutionStore.listGoals({ status: statusParam, limit })
-        .filter(g => trustTier === 'trusted' || g.sourceScope === sourceScope);
+        .filter(g => trustTier === 'trusted' || (!g.candidateId && g.sourceScope === sourceScope));
       const runs = ctx.evolutionStore.listRuns({ verdict: 'all', limit });
       ctx.sendJson(res, 200, {
         goals: goals.map(({ id, title, status, nextStep, priority }) => ({ id, title, status, priority, nextStep: nextStep.slice(0, 160) })),
         runs: runs.filter(r => goals.some(g => g.id === r.goalId))
-          .map(({ id, goalId, mode, verdict }) => ({ id, goalId, mode, verdict })),
+          .map((run) => {
+            return {
+              id: run.id, goalId: run.goalId, mode: run.mode, verdict: run.verdict,
+              observationProfile: run.observationProfile,
+              observedSamples: ctx.evolutionRunner.getObservationSampleCount(run),
+              replayPassed: ctx.evolutionRunner.replayStatus(run.id),
+            };
+          }),
       });
       return true;
     }
+    if (!requireTrusted(req, res, ctx, 'evolution_details')) return true;
     ctx.sendJson(res, 200, {
       status: ctx.evolutionRunner.getStatus(),
       activeTurn: ctx.evolutionRunner.getActiveTurn(),
       goals: ctx.evolutionStore.listGoals({ status: statusParam, limit }),
-      runs: ctx.evolutionStore.listRuns({ verdict: 'all', limit }),
+      runs: ctx.evolutionStore.listRuns({ verdict: 'all', limit }).map((run) => ({
+        ...run,
+        candidateId: ctx.evolutionStore.getGoal(run.goalId)?.candidateId,
+        replayPassed: ctx.evolutionRunner.replayStatus(run.id),
+        regressions: ctx.evolutionRunner.getObservationSampleCount(run, true),
+        observationHashes: ctx.evolutionRunner.getObservationHashes(run),
+        observedSamples: ctx.evolutionRunner.getObservationSampleCount(run),
+        replays: ctx.evolutionStore.listReplays(run.id),
+      })),
       extensions: ctx.extensionRegistry.list(),
       identityAnchor: loadIdentityAnchor(ctx.rootDir),
     });
@@ -424,21 +459,34 @@ export async function handleSystemRoutes(
     // Open to ALL trust tiers — external turns are automatically stamped trustOrigin='external'
     const trust = resolveRequestTrust(req, ctx.scheduler);
     const body = await ctx.readJsonBody(req);
+    const candidateId = body.candidateId === undefined ? undefined : Number(body.candidateId);
+    if (candidateId !== undefined && (!['webui', 'free_solo'].includes(trust.actor) || trust.trustTier !== 'trusted' || !Number.isSafeInteger(candidateId) || candidateId <= 0)) {
+      ctx.sendJson(res, 403, { error: '只有受信任回合可以关联已采纳的生活候选' });
+      return true;
+    }
+    let candidate;
+    try {
+      candidate = candidateId === undefined ? undefined : ctx.evolutionRunner.getAdoptedCandidate(candidateId);
+    } catch (error) {
+      ctx.sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      return true;
+    }
     const goal = ctx.evolutionStore.createGoal({
       title: typeof body.title === 'string' ? body.title : '',
       text: typeof body.text === 'string' ? body.text : '',
       kind: (body.kind as EvolutionGoalKind) || 'explore',
-      trustOrigin: trust.trustTier,
-      sourceScope: trust.sourceScope,
+      trustOrigin: candidate?.trustOrigin ?? trust.trustTier,
+      sourceScope: candidate?.sourceScope ?? trust.sourceScope,
+      candidateId,
       priority: body.priority !== undefined ? Number(body.priority) : undefined,
       hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
     });
     let startedNow = false;
-    if (body.runNow === true && trust.trustTier === 'trusted' && !ctx.evolutionRunner.getStatus().running) {
+    if (!candidate && body.runNow === true && trust.trustTier === 'trusted' && !ctx.evolutionRunner.getStatus().running) {
       startedNow = true;
       void ctx.evolutionRunner.runNow(`直派任务：${goal.title}`, true);
-    } else {
+    } else if (!candidate && trust.trustTier === 'trusted') {
       ctx.evolutionRunner.wakeForNewGoal({ trustOrigin: trust.trustTier, title: goal.title });
     }
     ctx.onEvolutionChange?.();
@@ -478,6 +526,8 @@ export async function handleSystemRoutes(
       mode: (body.mode === 'hot_reload' ? 'hot_reload' : 'worktree') as EvolutionRunMode,
       acceptanceCriteria: String(body.acceptanceCriteria ?? ''),
       observationMinTurns: body.observationMinTurns !== undefined ? Number(body.observationMinTurns) : undefined,
+      observationProfile: ['life', 'relationship', 'runtime'].includes(String(body.observationProfile))
+        ? String(body.observationProfile) as EvolutionObservationProfile : undefined,
     });
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, { ok: true, ...result });
@@ -536,6 +586,7 @@ export async function handleSystemRoutes(
       runId: Number(body.runId),
       decision,
       evidence: String(body.evidence ?? ''),
+      regression: String(body.regression || ''),
       extendHours: body.extendHours !== undefined ? Number(body.extendHours) : undefined,
     });
     ctx.onEvolutionChange?.();

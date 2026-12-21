@@ -231,7 +231,7 @@ function allocateFreePort(): Promise<number> {
  * Spawns worktree's src/app.ts in QQ_COMPANION_DRY_RUN=1 mode on an ephemeral port
  * with an isolated temporary state dir (QQ disabled, no real LLM calls) to catch boot/import crashes.
  */
-async function runDryBootSmoke(worktreeDir: string, timeoutMs = 15_000): Promise<VerifyStepResult> {
+export async function runDryBootSmoke(worktreeDir: string, timeoutMs = 15_000, observeMs = 0): Promise<VerifyStepResult> {
   const t0 = Date.now();
   const port = await allocateFreePort();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-dryboot-'));
@@ -258,7 +258,8 @@ async function runDryBootSmoke(worktreeDir: string, timeoutMs = 15_000): Promise
   });
 
   try {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + timeoutMs + observeMs;
+    let healthySince = 0;
     while (Date.now() < deadline) {
       if (exited) {
         return {
@@ -274,7 +275,12 @@ async function runDryBootSmoke(worktreeDir: string, timeoutMs = 15_000): Promise
         });
         if (res.ok) {
           const data = (await res.json()) as Record<string, unknown>;
-          if (data.ok === true) {
+          if (data.ok === true && data.dryRun === true) {
+            healthySince ||= Date.now();
+            if (Date.now() - healthySince < observeMs) {
+              await new Promise(resolve => setTimeout(resolve, 500));
+              continue;
+            }
             return {
               name: 'dry_boot_smoke',
               ok: true,
@@ -284,6 +290,7 @@ async function runDryBootSmoke(worktreeDir: string, timeoutMs = 15_000): Promise
           }
         }
       } catch {}
+      if (healthySince) return { name: 'dry_boot_observation', ok: false, durationMs: Date.now() - t0, output: '短观察窗内健康探针失败' };
       await new Promise((r) => setTimeout(r, 250));
     }
     return {

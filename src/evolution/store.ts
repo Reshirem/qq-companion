@@ -8,6 +8,7 @@ export type EvolutionGoalKind = 'bugfix' | 'capability' | 'refactor' | 'persona'
 export type EvolutionGoalStatus = 'queued' | 'active' | 'observing' | 'completed' | 'abandoned';
 export type EvolutionRunMode = 'worktree' | 'hot_reload';
 export type EvolutionRunVerdict = 'in_progress' | 'observing' | 'kept' | 'reverted' | 'failed';
+export type EvolutionObservationProfile = 'life' | 'relationship' | 'runtime';
 
 export interface EvolutionGoalRow {
   id: number;
@@ -15,6 +16,7 @@ export interface EvolutionGoalRow {
   kind: EvolutionGoalKind;
   trustOrigin: TrustTier;
   sourceScope: string;
+  candidateId: number | null;
   priority: number;
   status: EvolutionGoalStatus;
   hypothesis: string;
@@ -37,6 +39,7 @@ export interface EvolutionRunRow {
   targetRoleHash: string;
   startTurnId: number;
   observationMinTurns: number;
+  observationProfile: EvolutionObservationProfile;
   observationExpiresAt: number;
   extendedCount: number;
   verdict: EvolutionRunVerdict;
@@ -48,6 +51,7 @@ export interface EvolutionRunRow {
 const VALID_GOAL_KINDS = new Set<EvolutionGoalKind>(['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore']);
 const VALID_GOAL_STATUSES = new Set<EvolutionGoalStatus>(['queued', 'active', 'observing', 'completed', 'abandoned']);
 const VALID_VERDICTS = new Set<EvolutionRunVerdict>(['in_progress', 'observing', 'kept', 'reverted', 'failed']);
+const VALID_OBSERVATION_PROFILES = new Set<EvolutionObservationProfile>(['life', 'relationship', 'runtime']);
 
 function mapGoal(r: Record<string, unknown>): EvolutionGoalRow {
   return {
@@ -56,6 +60,7 @@ function mapGoal(r: Record<string, unknown>): EvolutionGoalRow {
     kind: (VALID_GOAL_KINDS.has(r.kind as EvolutionGoalKind) ? r.kind : 'explore') as EvolutionGoalKind,
     trustOrigin: r.trust_origin === 'external' ? 'external' : 'trusted',
     sourceScope: String(r.source_scope ?? ''),
+    candidateId: Number(r.candidate_id ?? 0) > 0 ? Number(r.candidate_id) : null,
     priority: Number(r.priority ?? 5),
     status: (VALID_GOAL_STATUSES.has(r.status as EvolutionGoalStatus) ? r.status : 'queued') as EvolutionGoalStatus,
     hypothesis: String(r.hypothesis ?? ''),
@@ -80,6 +85,8 @@ function mapRun(r: Record<string, unknown>): EvolutionRunRow {
     targetRoleHash: String(r.target_role_hash ?? ''),
     startTurnId: Number(r.start_turn_id ?? 0),
     observationMinTurns: Number(r.observation_min_turns ?? 10),
+    observationProfile: VALID_OBSERVATION_PROFILES.has(r.observation_profile as EvolutionObservationProfile)
+      ? r.observation_profile as EvolutionObservationProfile : 'runtime',
     observationExpiresAt: Number(r.observation_expires_at ?? 0),
     extendedCount: Number(r.extended_count ?? 0),
     verdict: (VALID_VERDICTS.has(r.verdict as EvolutionRunVerdict) ? r.verdict : 'in_progress') as EvolutionRunVerdict,
@@ -131,6 +138,7 @@ export class EvolutionStore {
         target_role_hash TEXT NOT NULL DEFAULT '',
         start_turn_id INTEGER NOT NULL DEFAULT 0,
         observation_min_turns INTEGER NOT NULL DEFAULT 10,
+        observation_profile TEXT NOT NULL DEFAULT 'runtime',
         observation_expires_at INTEGER NOT NULL DEFAULT 0,
         extended_count INTEGER NOT NULL DEFAULT 0,
         verdict TEXT NOT NULL DEFAULT 'in_progress',
@@ -140,11 +148,35 @@ export class EvolutionStore {
       );
       CREATE INDEX IF NOT EXISTS idx_evo_runs_verdict ON evolution_runs(verdict, updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS evolution_replays (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        scenario_id TEXT NOT NULL,
+        baseline TEXT NOT NULL DEFAULT '',
+        candidate TEXT NOT NULL DEFAULT '',
+        passed INTEGER NOT NULL DEFAULT 0,
+        details TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_evo_replays_run ON evolution_replays(run_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS evolution_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
     `);
+    const runCols = new Set(
+      (this.db.prepare('PRAGMA table_info(evolution_runs)').all() as Array<{ name?: string }>).map((c) => String(c.name ?? '')),
+    );
+    if (!runCols.has('observation_profile')) {
+      this.db.exec("ALTER TABLE evolution_runs ADD COLUMN observation_profile TEXT NOT NULL DEFAULT 'runtime'");
+    }
+    const goalCols = new Set(
+      (this.db.prepare('PRAGMA table_info(evolution_goals)').all() as Array<{ name?: string }>).map((c) => String(c.name ?? '')),
+    );
+    if (!goalCols.has('candidate_id')) {
+      this.db.exec('ALTER TABLE evolution_goals ADD COLUMN candidate_id INTEGER');
+    }
   }
 
   getMeta(key: string, fallback = ''): string {
@@ -164,6 +196,7 @@ export class EvolutionStore {
     kind?: EvolutionGoalKind;
     trustOrigin?: TrustTier;
     sourceScope?: string;
+    candidateId?: number;
     priority?: number;
     hypothesis?: string;
     nextStep?: string;
@@ -191,14 +224,15 @@ export class EvolutionStore {
     const now = Date.now();
     const info = this.db
       .prepare(
-        `INSERT INTO evolution_goals (title, kind, trust_origin, source_scope, priority, status, hypothesis, progress_note, next_step, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+        `INSERT INTO evolution_goals (title, kind, trust_origin, source_scope, candidate_id, priority, status, hypothesis, progress_note, next_step, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
       )
       .run(
         title,
         kind,
         trustOrigin,
         String(input.sourceScope ?? '').trim().slice(0, 80),
+        Number.isSafeInteger(input.candidateId) && Number(input.candidateId) > 0 ? Number(input.candidateId) : null,
         priority,
         status,
         hypothesis,
@@ -268,18 +302,22 @@ export class EvolutionStore {
     snapshotDir?: string;
     startTurnId?: number;
     observationMinTurns?: number;
+    observationProfile?: EvolutionObservationProfile;
   }): EvolutionRunRow {
     const criteria = String(input.acceptanceCriteria ?? '').trim().slice(0, 2000);
     if (!criteria) throw new Error('必须预先冻结可观察的验收条件 acceptanceCriteria');
     const now = Date.now();
+    const observationProfile = VALID_OBSERVATION_PROFILES.has(input.observationProfile as EvolutionObservationProfile)
+      ? input.observationProfile as EvolutionObservationProfile
+      : 'runtime';
     const info = this.db
       .prepare(
         `INSERT INTO evolution_runs (
           goal_id, mode, acceptance_criteria, worktree_dir, worktree_branch,
           base_commit, applied_commit, snapshot_dir, target_role_hash,
-          start_turn_id, observation_min_turns, observation_expires_at,
+          start_turn_id, observation_min_turns, observation_profile, observation_expires_at,
           extended_count, verdict, verdict_evidence, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, 0, 0, 'in_progress', '', ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, ?, 0, 0, 'in_progress', '', ?, ?)`,
       )
       .run(
         input.goalId,
@@ -291,11 +329,61 @@ export class EvolutionStore {
         String(input.snapshotDir ?? ''),
         Math.max(0, Math.floor(input.startTurnId ?? 0)),
         Math.max(1, Math.min(200, Math.round(input.observationMinTurns ?? 10))),
+        observationProfile,
         now,
         now,
       );
     this.updateGoal(input.goalId, { status: 'active' });
     return this.getRun(Number(info.lastInsertRowid))!;
+  }
+
+  recordReplay(input: {
+    runId: number;
+    scenarioId: string;
+    baseline?: string;
+    candidate?: string;
+    passed: boolean;
+    details?: string;
+  }): void {
+    this.db.prepare(`
+      INSERT INTO evolution_replays (run_id, scenario_id, baseline, candidate, passed, details, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.runId,
+      String(input.scenarioId ?? '').trim().slice(0, 120),
+      String(input.baseline ?? '').slice(0, 4000),
+      String(input.candidate ?? '').slice(0, 4000),
+      input.passed ? 1 : 0,
+      String(input.details ?? '').slice(0, 4000),
+      Date.now(),
+    );
+  }
+
+  clearReplays(runId: number): void {
+    this.db.prepare('DELETE FROM evolution_replays WHERE run_id = ?').run(runId);
+  }
+
+  listReplays(runId: number): Array<{
+    id: number;
+    runId: number;
+    scenarioId: string;
+    baseline: string;
+    candidate: string;
+    passed: boolean;
+    details: string;
+    createdAt: number;
+  }> {
+    const rows = this.db.prepare('SELECT * FROM evolution_replays WHERE run_id = ? ORDER BY id ASC').all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      runId: Number(r.run_id),
+      scenarioId: String(r.scenario_id ?? ''),
+      baseline: String(r.baseline ?? ''),
+      candidate: String(r.candidate ?? ''),
+      passed: Number(r.passed ?? 0) === 1,
+      details: String(r.details ?? ''),
+      createdAt: Number(r.created_at ?? 0),
+    }));
   }
 
   getRun(id: number): EvolutionRunRow | null {
