@@ -72,6 +72,7 @@ export interface NativeBrainOptions {
   roleBytes: number;
   coreOverBudget: boolean;
   gitCommit?: string;
+  getGitCommit?: () => string;
   sessionId?: string;
   pendingCarryover?: string;
   mcpServers?: Record<string, McpServerEntry>;
@@ -723,6 +724,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
     const maxSteps = trigger === 'compact' ? 1 : Math.max(1, this.opts.maxSteps ?? 25);
     const turnTools = this.opts.noTools || trigger === 'compact' ? [] : this.buildTurnTools(trustTier);
+    const gitCommit = this.opts.getGitCommit?.() || this.opts.gitCommit || '';
+    const roleHash = computeRoleHash(this.opts.systemPrompt);
     const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
     const origin = { sourceScope, trustTier };
     const foreground = this.opts.slot === 'foreground';
@@ -975,8 +978,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           trigger,
           brainEngine: 'native',
           trustTier,
-          gitCommit: this.opts.gitCommit ?? '',
-          roleHash: computeRoleHash(this.opts.systemPrompt),
+          sourceScope,
+          gitCommit, roleHash,
           model: this.opts.model,
           reasoningEffort: this.opts.reasoningEffort,
           roleName: this.opts.roleName,

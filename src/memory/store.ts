@@ -306,13 +306,22 @@ export function extractPersonScopeParts(raw: string, scopeKey: string): { basicI
 export function filterPersonMarkdownByScope(raw: string, scopeKey: string): string {
   const cleanScope = scopeKey.trim().toLowerCase();
   if (!SCOPE_KEY_RE.test(cleanScope)) return raw.trim();
-  const { preamble, sections } = splitLevel2Sections(raw);
+  const { sections } = splitLevel2Sections(raw);
+  const { meta } = parsePersonFrontmatter(raw);
   const kept = sections.filter(
     (s) => isBasicImpressionHeading(s.heading) || sectionMatchesScope(s.heading, cleanScope),
   );
   if (!kept.length) return '';
   const blocks: string[] = [];
-  if (preamble) blocks.push(preamble);
+  // Legacy unsectioned prose and unknown frontmatter remain available to trusted
+  // readers. A scoped view only carries explicitly shared identity metadata.
+  const sharedMetadata = [
+    meta.name && `name: ${meta.name}`,
+    meta.aliases.length && `aliases: ${meta.aliases.join(', ')}`,
+    meta.relation && `relation: ${meta.relation}`,
+    meta.userIds.length && `userIds: ${meta.userIds.join(', ')}`,
+  ].filter(Boolean);
+  if (sharedMetadata.length) blocks.push(`---\n${sharedMetadata.join('\n')}\n---`);
   for (const sec of kept) {
     blocks.push(sec.body ? `## ${sec.heading}\n\n${sec.body}` : `## ${sec.heading}`);
   }
@@ -338,6 +347,9 @@ export function splicePersonScopeSection(
   nextBasicImpression?: string | null,
   defaultName?: string,
 ): string {
+  for (const body of [nextScopeNote, nextBasicImpression]) {
+    if (body && /^##\s+/m.test(body)) throw new Error('人物小节正文不能另起其他场合或基本印象');
+  }
   const cleanScope = scopeKey.trim().toLowerCase();
   if (!SCOPE_KEY_RE.test(cleanScope)) throw new Error(`人物小节仅支持 group:<id> 或 private:<id>：${scopeKey}`);
   const { meta, frontmatterBlock } = parsePersonFrontmatter(raw);
@@ -385,9 +397,11 @@ export function splicePersonScopeSection(
 }
 
 function filterDiaryByScope(raw: string, scopeKey: string): string {
-  const tag = `[${scopeKey.toLowerCase()}]`;
   const lines = String(raw ?? '').replace(/\r\n/g, '\n').split('\n');
-  const matched = lines.filter((line) => line.toLowerCase().includes(tag));
+  const matched = lines.filter((line) => {
+    const match = /^\s*(?:[-*•]\s*)?(?:\d{4}-\d{2}-\d{2}\s*[:：]?\s*)?\[(self|(?:group|private):[1-9]\d{4,19})\](?:\s|[:：]|$)/i.exec(line);
+    return match?.[1].toLowerCase() === scopeKey.toLowerCase();
+  });
   return matched.join('\n');
 }
 
@@ -696,16 +710,18 @@ export class MemoryStore {
       const rel = String(r.rel_path);
       const info = parseMemoryRelPath(rel);
       const content = String(r.content ?? '');
+      let visible = content;
       if (scope) {
         if (scope === 'self') {
           if (info.kind === 'scope' || info.kind === 'person') continue;
-          if (info.kind === 'diary' && !filterDiaryByScope(content, 'self')) continue;
+          if (info.kind === 'diary') visible = filterDiaryByScope(content, 'self');
         } else {
           if (info.kind === 'self') continue;
           if (info.kind === 'scope' && info.scopeKey !== scope) continue;
-          if (info.kind === 'person' && !filterPersonMarkdownByScope(content, scope)) continue;
-          if (info.kind === 'diary' && !filterDiaryByScope(content, scope)) continue;
+          if (info.kind === 'person') visible = filterPersonMarkdownByScope(content, scope);
+          if (info.kind === 'diary') visible = filterDiaryByScope(content, scope);
         }
+        if (!visible.trim()) continue;
       }
       const title = info.kind === 'person' ? parsePersonFrontmatter(content).meta.name : '';
       out.push({
@@ -714,9 +730,9 @@ export class MemoryStore {
         kind: info.kind,
         scopeKey: info.scopeKey,
         ...(title ? { title } : {}),
-        bytes: Number(r.bytes ?? 0),
+        bytes: scope ? Buffer.byteLength(visible, 'utf8') : Number(r.bytes ?? 0),
         softLimitBytes: info.softLimitBytes,
-        lineCount: Number(r.line_count ?? 0),
+        lineCount: scope ? visible.trimEnd().split('\n').length : Number(r.line_count ?? 0),
         updatedAt: Number(r.mtime_ms ?? 0),
       });
     }
@@ -932,7 +948,7 @@ export class MemoryStore {
       : formatLocalDate(this.nowFn());
     const scope = normalizeScopeFilter(params.scope);
     const existing = this.readRawRel(info.relPath);
-    const bullet = info.kind === 'diary' && scope && !cleanText.toLowerCase().includes(`[${scope}]`)
+    const bullet = info.kind === 'diary' && scope
       ? `- ${dateKey} [${scope}]: ${cleanText}`
       : `- ${dateKey}: ${cleanText}`;
 
@@ -951,6 +967,8 @@ export class MemoryStore {
   }
 
   appendDiaryLines(lines: readonly string[], defaultScope: string, nowMs = this.nowFn()): string[] {
+    const sourceScope = normalizeScopeFilter(defaultScope);
+    if (!sourceScope) throw new Error('月记归档需要明确来源场合');
     const grouped = new Map<string, string[]>();
     const fallbackDate = formatLocalDate(nowMs);
     for (const raw of lines) {
@@ -959,11 +977,11 @@ export class MemoryStore {
       this.assertNoSecrets(clean);
       const dm = /^(\d{4}-\d{2}-\d{2})\b[\s:：-]*(.*)$/.exec(clean);
       const dateStr = dm ? dm[1] : fallbackDate;
-      const rest = (dm ? dm[2] : clean).trim();
+      const rest = (dm ? dm[2] : clean).trim()
+        .replace(/^\[(?:self|group:[1-9]\d{4,19}|private:[1-9]\d{4,19})\]\s*[:：]?\s*/i, '');
       if (!rest) continue;
       const month = dateStr.slice(0, 7);
-      const hasTag = /^\[(?:self|group:[1-9]\d{4,19}|private:[1-9]\d{4,19})\]/i.test(rest);
-      const formatted = hasTag ? `- ${dateStr} ${rest}` : `- ${dateStr} [${defaultScope}]: ${rest}`;
+      const formatted = `- ${dateStr} [${sourceScope}]: ${rest}`;
       const list = grouped.get(month) ?? [];
       if (!list.includes(formatted)) list.push(formatted);
       grouped.set(month, list);

@@ -40,6 +40,7 @@ export interface BrainManagerOptions {
   getMcpSnapshot: (actor: 'foreground' | 'delegate' | 'evolution') => BrainMcpSnapshot;
   initialPrompt: SystemPromptBundle;
   gitCommit: string;
+  getGitCommit?: () => string;
   sessions?: Partial<BrainSessionMap>;
   pendingCarryover?: string;
   evalStore?: EvalStore;
@@ -137,7 +138,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         model: profile.model || 'claude-opus-5-5-high',
         reasoningEffort: profile.reasoningEffort,
         ...this.promptBundle,
-        gitCommit: this.opts.gitCommit,
+        gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
         sessionId: this.sessions.agy,
         pendingCarryover: this.pendingCarryover,
         mcpServers: mcp.mcpServers,
@@ -163,7 +164,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         model: profile.model,
         reasoningEffort: profile.reasoningEffort,
         ...this.promptBundle,
-        gitCommit: this.opts.gitCommit,
+        gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
         recentHistoryBytes: cfg.brain.recentHistoryBytes,
         sessionId: this.sessions.native,
         pendingCarryover: this.pendingCarryover,
@@ -197,7 +198,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       model: effectiveModel,
       reasoningEffort: profile.reasoningEffort,
       ...this.promptBundle,
-      gitCommit: this.opts.gitCommit,
+      gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
       sessionId: this.sessions.grok,
       pendingCarryover: this.pendingCarryover,
       evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
@@ -248,7 +249,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         model: params.profile.model || 'claude-opus-5-5-high',
         reasoningEffort: params.profile.reasoningEffort,
         ...promptInfo,
-        gitCommit: this.opts.gitCommit,
+        gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
         sessionId: params.sessionId,
         mcpServers: params.guardMode === 'no_tools' ? {} : (params.mcpServers ?? {}),
         skills: params.guardMode === 'no_tools' ? [] : params.skills,
@@ -270,7 +271,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         model: params.profile.model,
         reasoningEffort: params.profile.reasoningEffort,
         ...promptInfo,
-        gitCommit: this.opts.gitCommit,
+        gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
         sessionId: params.sessionId,
         mcpServers: params.guardMode === 'no_tools' ? {} : (params.mcpServers ?? {}),
         trustedExtensionIds: params.trustedExtensionIds,
@@ -297,7 +298,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       model: effectiveModel,
       reasoningEffort: params.profile.reasoningEffort,
       ...promptInfo,
-      gitCommit: this.opts.gitCommit,
+      gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
       sessionId: params.sessionId,
       evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
       onTrustTierChange,

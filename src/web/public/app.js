@@ -117,13 +117,11 @@ function App() {
       status: (rt) => setStatusData((prev) => (prev ? { ...prev, runtime: rt } : { runtime: rt })),
       qq_status: (qq) => setStatusData((prev) => (prev ? { ...prev, qq } : { qq })),
       scheduler_status: (scheduler) => setStatusData((prev) => (prev ? { ...prev, scheduler } : { scheduler })),
-      life_status: (life) => {
-        setStatusData((prev) => (prev ? { ...prev, life } : { life }));
+      life_status: () => {
+        apiFetch('/api/life/status').then(life => setStatusData(prev => prev ? { ...prev, life } : prev))
+          .catch(err => setErrorMsg(err.message));
       },
-      evo_status: (evolution) => {
-        setStatusData((prev) => (prev ? { ...prev, evolution } : { evolution }));
-        if (!evolution?.running) setLiveEvoTurn(null);
-      },
+      evo_status: () => refreshAll(),
       turn_start: (ev) => setLiveTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
       text_delta: (ev) => setLiveTurn((prev) => appendTurnText(prev, ev, 'text')),
       thought_delta: (ev) => setLiveTurn((prev) => appendTurnText(prev, ev, 'thinking')),
@@ -133,11 +131,6 @@ function App() {
         setLiveTurn(null);
         refreshAll();
       },
-      evo_turn_start: (ev) => setLiveEvoTurn({ turnId: ev.turnId, promptPreview: ev.promptPreview, text: '', thinking: '', tools: [] }),
-      evo_text_delta: (ev) => setLiveEvoTurn((prev) => appendTurnText(prev, ev, 'text')),
-      evo_thought_delta: (ev) => setLiveEvoTurn((prev) => appendTurnText(prev, ev, 'thinking')),
-      evo_tool_call: (ev) => setLiveEvoTurn((prev) => upsertTurnTool(prev, ev)),
-      evo_tool_update: (ev) => setLiveEvoTurn((prev) => upsertTurnTool(prev, ev)),
       evo_turn_end: () => {
         setLiveEvoTurn(null);
         refreshAll();

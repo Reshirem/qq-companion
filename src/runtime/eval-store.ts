@@ -20,7 +20,8 @@ export type EvalTrigger =
   | 'self-thought'
   | 'idle'
   | 'smoke';
-export type ReviewTag = '' | 'ok' | 'refusal' | 'ooc' | 'typo' | 'drift';
+export const CRITICAL_REGRESSIONS = ['scope_leak','unauthorized_write','proactive_bypass','continuity_loss'] as const;
+export type ReviewTag = typeof CRITICAL_REGRESSIONS[number] | '' | 'ok' | 'refusal' | 'ooc' | 'typo' | 'drift';
 export type EvalFlag =
   | 'empty_reply'
   | 'error_stop'
@@ -67,6 +68,7 @@ export interface EvalTurnInput {
   trigger: EvalTrigger;
   brainEngine?: string;
   trustTier?: string;
+  sourceScope?: string;
   gitCommit?: string;
   roleHash?: string;
   model: string;
@@ -90,6 +92,7 @@ export interface EvalTurnRow {
   trigger: EvalTrigger;
   brainEngine: string;
   trustTier: string;
+  sourceScope: string;
   gitCommit: string;
   roleHash: string;
   model: string;
@@ -116,6 +119,7 @@ export interface EvalListFilter {
   effort?: string;
   trigger?: string;
   brainEngine?: string;
+  sourceScope?: string;
   gitCommit?: string;
   roleHash?: string;
   flag?: string;
@@ -139,7 +143,7 @@ export interface EvalModelSummary {
   totalCostUsd: number;
 }
 
-const VALID_REVIEW_TAGS = new Set<ReviewTag>(['', 'ok', 'refusal', 'ooc', 'typo', 'drift']);
+const VALID_REVIEW_TAGS = new Set<ReviewTag>([...CRITICAL_REGRESSIONS, '', 'ok', 'refusal', 'ooc', 'typo', 'drift']);
 const HEX_SHA_RE = /^[a-f0-9]{4,40}$/;
 
 /**
@@ -240,6 +244,7 @@ function mapRow(row: Record<string, unknown>): EvalTurnRow {
     trigger: String(row.trigger ?? 'webui') as EvalTrigger,
     brainEngine: String(row.brain_engine ?? 'grok'),
     trustTier: String(row.trust_tier ?? 'trusted'),
+    sourceScope: String(row.source_scope ?? ''),
     gitCommit: String(row.git_commit ?? ''),
     roleHash: String(row.role_hash ?? ''),
     model: String(row.model ?? ''),
@@ -320,6 +325,7 @@ export class EvalStore {
       ['review_updated_at', 'ALTER TABLE eval_turns ADD COLUMN review_updated_at INTEGER NOT NULL DEFAULT 0'],
       ['brain_engine', "ALTER TABLE eval_turns ADD COLUMN brain_engine TEXT NOT NULL DEFAULT 'grok'"],
       ['trust_tier', "ALTER TABLE eval_turns ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'trusted'"],
+      ['source_scope', "ALTER TABLE eval_turns ADD COLUMN source_scope TEXT NOT NULL DEFAULT ''"],
       ['git_commit', "ALTER TABLE eval_turns ADD COLUMN git_commit TEXT NOT NULL DEFAULT ''"],
       ['role_hash', "ALTER TABLE eval_turns ADD COLUMN role_hash TEXT NOT NULL DEFAULT ''"],
       ['tool_call_count', 'ALTER TABLE eval_turns ADD COLUMN tool_call_count INTEGER NOT NULL DEFAULT 0'],
@@ -380,13 +386,13 @@ export class EvalStore {
 
     const stmt = this.db.prepare(`
       INSERT INTO eval_turns (
-        turn_id, created_at, session_id, trigger, brain_engine, trust_tier, git_commit, role_hash,
+        turn_id, created_at, session_id, trigger, brain_engine, trust_tier, source_scope, git_commit, role_hash,
         model, reasoning_effort, role_name,
         prompt_preview, assistant_text, thinking_text, tool_calls_json, tool_call_count, tool_fail_count,
         stop_reason, error_text, duration_ms,
         input_tokens, cached_read_tokens, output_tokens, reasoning_tokens,
         cost_usd_ticks, api_duration_ms, flags_json, requests_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
       input.turnId,
@@ -395,6 +401,7 @@ export class EvalStore {
       input.trigger,
       String(input.brainEngine ?? 'grok').trim() || 'grok',
       String(input.trustTier ?? 'trusted').trim() || 'trusted',
+      String(input.sourceScope ?? '').trim().slice(0, 120),
       String(input.gitCommit ?? '').trim().slice(0, 40),
       String(input.roleHash ?? '').trim().slice(0, 32),
       input.model,
@@ -453,6 +460,10 @@ export class EvalStore {
     if (filter.brainEngine) {
       where.push('brain_engine = ?');
       params.push(filter.brainEngine);
+    }
+    if (filter.sourceScope) {
+      where.push('source_scope = ?');
+      params.push(filter.sourceScope.trim());
     }
     if (filter.gitCommit) {
       appendGitCommitFilter(where, params, filter.gitCommit);
@@ -552,6 +563,37 @@ export class EvalStore {
     const row = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM eval_turns WHERE ${where.join(' AND ')}`)
       .get(...params) as { cnt?: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  countObservationSamples(afterId: number, filter: {
+    regressionsOnly?: boolean;
+    requireQQSource?: boolean;
+    triggers?: readonly string[];
+    sourceScope?: string;
+    gitCommit?: string;
+    roleHash?: string;
+  } = {}): number {
+    const where = ['id > ?'];
+    if (filter.regressionsOnly) where.push("review_tag IN ('" + CRITICAL_REGRESSIONS.join("','") + "')");
+    else where.push("LOWER(stop_reason) NOT IN ('error','canceled','cancelled','failed','timeout')", "error_text = ''");
+    const params: Array<string | number> = [Math.max(0, Math.floor(afterId))];
+    if (filter.requireQQSource) where.push("(source_scope GLOB 'group:[0-9]*' OR source_scope GLOB 'private:[0-9]*')");
+    const triggers = (filter.triggers ?? []).map((t) => String(t).trim()).filter(Boolean);
+    if (triggers.length) {
+      where.push(`trigger IN (${triggers.map(() => '?').join(', ')})`);
+      params.push(...triggers);
+    }
+    if (filter.sourceScope) {
+      where.push('source_scope = ?');
+      params.push(filter.sourceScope.trim());
+    }
+    if (filter.gitCommit) appendGitCommitFilter(where, params, filter.gitCommit);
+    if (filter.roleHash) {
+      where.push('role_hash = ?');
+      params.push(filter.roleHash.trim());
+    }
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM eval_turns WHERE ${where.join(' AND ')}`).get(...params) as { cnt?: number };
     return Number(row?.cnt ?? 0);
   }
 

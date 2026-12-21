@@ -1,3 +1,4 @@
+import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
 import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { MemoryStore } from '../memory/store.ts';
@@ -30,6 +31,8 @@ import type { EvalStore } from '../runtime/eval-store.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
 export interface LifeRouteContext {
+  getSecrets?: () => readonly string[];
+  getForegroundTurnId?: () => string;
   rootDir: string;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
@@ -134,6 +137,7 @@ export function buildLifeStatusSnapshot(deps: {
     runner: runnerStatus,
     state: deps.lifeStore.getState(),
     counts: deps.lifeStore.getCounts(),
+    candidateRevision: deps.lifeStore.getCandidateRevision(),
     ownerQQ: cfg.qq.ownerQQ || '',
     proactiveAllowPrivate: cfg.autonomy.proactiveAllowPrivate,
     proactiveAllowGroups: cfg.autonomy.proactiveAllowGroups,
@@ -155,6 +159,13 @@ export async function handleLifeRoutes(
     return true;
   }
 
+  const { actor, trustTier, sourceScope: source, parentTaskId, replyTarget } = resolveRequestTrust(req, ctx.scheduler);
+  const external = trustTier === 'external';
+  if (external && !['/api/life/state', '/api/life/intents', '/api/life/intents/update', '/api/life/thoughts',
+    '/api/life/thoughts/resolve', '/api/life/delegates', '/api/life/delegates/cancel'].includes(pathname)) {
+    ctx.sendJson(res, 403, { error: '当前场合不可访问私人生活' });
+    return true;
+  }
   if (req.method === 'POST' && pathname === '/api/life/memory-review' && ctx.memoryStore) {
     const body = await ctx.readJsonBody(req);
     try {
@@ -165,8 +176,6 @@ export async function handleLifeRoutes(
     } catch (e) { ctx.sendJson(res, 409, { error: String(e) }); }
     return true;
   }
-  const { actor, trustTier, sourceScope: source, parentTaskId, replyTarget } = resolveRequestTrust(req, ctx.scheduler);
-  const external = trustTier === 'external';
   const background = !['foreground', 'webui'].includes(actor);
   const scoped = actor !== 'webui' && (background || external);
   const canAccess = (task: DelegateTaskRow | null) => task && (!scoped ||
@@ -309,14 +318,96 @@ export async function handleLifeRoutes(
 
   if (req.method === 'POST' && pathname === '/api/life/state') {
     const body = await ctx.readJsonBody(req);
+    if (![body.focus, body.statusText].every(v => checkKnownSecretLeak(String(v ?? ''), ctx.getSecrets?.() || []).ok)) {
+      ctx.sendJson(res, 400, { error: '状态中包含敏感凭据' });
+      return true;
+    }
+    if (external) {
+      const focus = body.focus !== undefined ? String(body.focus ?? '') : '';
+      const statusText = body.statusText !== undefined ? String(body.statusText ?? '') : '';
+      if (!focus.trim() && !statusText.trim()) {
+        ctx.sendJson(res, 400, { error: '外部状态候选至少需要 statusText 或 focus' });
+        return true;
+      }
+      try {
+        const candidate = ctx.lifeStore.createCandidate({
+          kind: 'state',
+          sourceTurnId: actor === 'foreground' ? ctx.getForegroundTurnId?.() : ctx.lifeRunner?.getActiveTurnId?.(parentTaskId),
+          title: focus.trim() || '近期状态',
+          stateFields: focus.trim() ? (statusText.trim() ? ['focus','statusText'] : ['focus']) : ['statusText'],
+          detail: statusText,
+          sourceScope: source,
+          trustOrigin: 'external',
+          rationale: '来自当前外部场合的状态提示，等待自由独处决定是否采纳',
+        });
+        ctx.onLifeChange?.();
+        ctx.sendJson(res, 200, { ok: true, queued: Boolean(candidate.id) });
+      } catch (err) {
+        ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
     const updated = ctx.lifeStore.updateState({
       statusText: body.statusText !== undefined ? String(body.statusText ?? '') : undefined,
       focus: body.focus !== undefined ? String(body.focus ?? '') : undefined,
-      updatedBy: typeof body.updatedBy === 'string' ? (body.updatedBy as LifeActor) : 'webui',
+      updatedBy: actor === 'webui' || actor === 'foreground' ? actor : 'solo',
     });
     ctx.onLifeChange?.();
-    ctx.sendJson(res, 200, external ? { ok: true } : { ok: true, state: updated });
+    ctx.sendJson(res, 200, { ok: true, state: updated });
     return true;
+  }
+
+  if (pathname === '/api/life/candidates' || pathname === '/api/life/candidates/decide') {
+    if (external || !['webui', 'free_solo'].includes(actor)) {
+      ctx.sendJson(res, 403, { error: '当前回合不能查看或决定私人候选' });
+      return true;
+    }
+    if (req.method === 'GET' && pathname === '/api/life/candidates') {
+      if (url.searchParams.has('id')) {
+        const item = ctx.lifeStore.getCandidate(Number(url.searchParams.get('id')));
+        ctx.sendJson(res, item ? 200 : 404, item ? { item } : { error: '候选不存在' });
+        return true;
+      }
+      ctx.sendJson(res, 200, {
+        items: ctx.lifeStore.listCandidates({
+          kind: url.searchParams.get('kind') || undefined,
+          status: url.searchParams.get('status') || undefined,
+          limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 30,
+        }).map(({id, title, status, kind, sourceScope, updatedAt}) => ({id, title, status, kind, sourceScope, updatedAt})),
+      });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/life/candidates/decide') {
+
+      const body = await ctx.readJsonBody(req);
+      if (![body.detail, body.rationale, body.nextStep].every(v => checkKnownSecretLeak(String(v ?? ''), ctx.getSecrets?.() || []).ok)) {
+        ctx.sendJson(res, 400, { error: '候选中包含敏感凭据' });
+        return true;
+      }
+      const id = Number(body.id);
+      const status = String(body.status ?? '').trim().toLowerCase();
+      if (!Number.isInteger(id) || id <= 0 || !['active', 'paused', 'dismissed', 'done'].includes(status)) {
+        ctx.sendJson(res, 400, { error: '需要有效的候选 id 和 status' });
+        return true;
+      }
+      try {
+        const item = ctx.lifeStore.updateCandidate(id, {
+          status,
+          rationale: body.rationale !== undefined ? String(body.rationale ?? '') : undefined,
+          nextStep: body.nextStep !== undefined ? String(body.nextStep ?? '') : undefined,
+          detail: body.detail !== undefined ? String(body.detail ?? '') : undefined,
+        }, { applyState: status === 'active', updatedBy: actor === 'free_solo' ? 'solo' : 'webui' });
+        if (!item) {
+          ctx.sendJson(res, 404, { error: `未找到候选 #${id}` });
+          return true;
+        }
+        ctx.onLifeChange?.();
+        ctx.sendJson(res, 200, { ok: true, item });
+      } catch (err) {
+        ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
   }
 
   if (req.method === 'GET' && pathname === '/api/life/intents') {
@@ -483,7 +574,7 @@ export async function handleLifeRoutes(
     }
     ctx.sendJson(res, 200, {
       items: ctx.lifeStore.listDelegateTasks(limit, scoped ? source : undefined, scoped ? replyTarget : undefined, scoped ? trustTier : undefined),
-      runner: ctx.lifeRunner?.getStatus() ?? null,
+      runner: external ? undefined : ctx.lifeRunner?.getStatus() ?? null,
     });
     return true;
   }

@@ -68,6 +68,7 @@ export interface GrokAcpOptions {
   roleBytes: number;
   coreOverBudget: boolean;
   gitCommit?: string;
+  getGitCommit?: () => string;
   sessionId?: string;
   pendingCarryover?: string;
   evalStore?: EvalStore;
@@ -1094,6 +1095,9 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
 
     const trigger: EvalTrigger = options.trigger ?? 'webui';
     const trustTier: TrustTier = options.trustTier ?? 'trusted';
+    const gitCommit = this.opts.getGitCommit?.() || this.opts.gitCommit || '';
+    const roleHash = computeRoleHash(this.opts.systemPrompt);
+    const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
     const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
     const input = trigger === 'webui'
       ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
@@ -1193,8 +1197,8 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
           trigger,
           brainEngine: 'grok',
           trustTier,
-          gitCommit: this.opts.gitCommit ?? '',
-          roleHash: computeRoleHash(this.opts.systemPrompt),
+          sourceScope,
+          gitCommit, roleHash,
           model: this.opts.model,
           reasoningEffort: this.opts.reasoningEffort,
           roleName: this.opts.roleName,

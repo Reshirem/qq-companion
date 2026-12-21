@@ -89,7 +89,7 @@ const getMcpSnapshot = (actor: 'foreground' | 'delegate' | 'evolution'): BrainMc
     memory: {
       command: process.execPath,
       args: [path.join(ROOT, 'src', 'memory', 'mcp-server.ts')],
-      env: envBase,
+      env: { ...envBase, LIFE_MCP_ACTOR: actor },
     },
     web: {
       command: process.execPath,
@@ -128,7 +128,7 @@ const runtime = new BrainManager({
   getConfig: () => config,
   getMcpSnapshot,
   initialPrompt,
-  gitCommit,
+  gitCommit, getGitCommit: () => getGitHead(ROOT, true),
   sessions: savedState.sessions,
   pendingCarryover: savedState.pendingCarryover,
   evalStore: config.eval.enabled ? evalStore : undefined,

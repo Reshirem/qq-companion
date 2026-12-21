@@ -23,10 +23,11 @@ import { formatLocalClockLabel, formatLocalDateKey, type LifeStore } from './sto
 export type RoutineInvokeFn = (params: {
   pluginDirName: string;
   trigger: 'memory-consolidate';
+  sourceScope: string;
   systemPrompt: string;
   userPrompt: string;
   sessionLabel: string;
-}) => Promise<{ ok: boolean; text: string; canceled?: boolean; error?: string }>;
+}) => Promise<{ ok: boolean; text: string; evalId?: number; canceled?: boolean; error?: string }>;
 
 export interface ConsolidateQQChannelLike {
   isKeyAllowed(key: string): boolean;
@@ -587,7 +588,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
 
       const res = await deps.invokeModel({
         pluginDirName: 'grok-memory-consolidate-plugin',
-        trigger: 'memory-consolidate',
+        trigger: 'memory-consolidate', sourceScope: scopeKey,
         systemPrompt,
         userPrompt: userPrompt.toWellFormed(),
         sessionLabel: `consolidate:${scopeKey}`,
@@ -705,7 +706,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
           ].join('\n');
           const res = await deps.invokeModel({
             pluginDirName: 'grok-memory-consolidate-plugin',
-            trigger: 'memory-consolidate',
+            trigger: 'memory-consolidate', sourceScope: 'self',
             systemPrompt,
             userPrompt: userPrompt.toWellFormed(),
             sessionLabel: 'consolidate:self',

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -84,6 +85,26 @@ export interface PromptChangeRow {
 export type ThoughtKind = 'share' | 'activity' | 'checkin';
 export type ThoughtStatus = 'ready' | 'handed_off' | 'sent' | 'dismissed' | 'expired';
 
+export type LifeCandidateKind = 'interest' | 'state';
+export type LifeCandidateStatus = 'candidate' | 'active' | 'paused' | 'dismissed' | 'done';
+
+export interface LifeCandidateRow {
+  id: number;
+  kind: LifeCandidateKind;
+  title: string;
+  detail: string;
+  sourceScope: string;
+  trustOrigin: TrustTier;
+  sourceEvalId: number;
+  stateFields: string;
+  evidenceHash: string;
+  status: LifeCandidateStatus;
+  rationale: string;
+  nextStep: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface SelfIntentRow {
   id: number;
   kind: IntentKind;
@@ -145,6 +166,8 @@ const VALID_INTENT_KINDS = new Set<IntentKind>(['reminder', 'followup', 'activit
 const VALID_INTENT_STATUSES = new Set<IntentStatus>(['pending', 'triggered', 'done', 'canceled', 'expired']);
 const VALID_THOUGHT_KINDS = new Set<ThoughtKind>(['share', 'activity', 'checkin']);
 const VALID_THOUGHT_STATUSES = new Set<ThoughtStatus>(['ready', 'handed_off', 'sent', 'dismissed', 'expired']);
+const VALID_CANDIDATE_KINDS = new Set<LifeCandidateKind>(['interest', 'state']);
+const VALID_CANDIDATE_STATUSES = new Set<LifeCandidateStatus>(['candidate', 'active', 'paused', 'dismissed', 'done']);
 const VALID_ACTORS = new Set<LifeActor>(['foreground', 'solo', 'webui', 'system']);
 const TARGET_KEY_RE = /^(group|private):([1-9]\d{4,19})$/;
 const MAX_WORKSPACE_PREVIEW_BYTES = 64 * 1024;
@@ -222,6 +245,25 @@ function mapThought(row: Record<string, unknown>): SelfThoughtRow {
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
     handedOffAt: Number(row.handed_off_at ?? 0),
+  };
+}
+
+function mapLifeCandidate(row: Record<string, unknown>): LifeCandidateRow {
+  return {
+    id: Number(row.id ?? 0),
+    kind: String(row.kind ?? 'interest') as LifeCandidateKind,
+    title: String(row.title ?? ''),
+    detail: String(row.detail ?? ''),
+    sourceScope: String(row.source_scope ?? ''),
+    trustOrigin: row.trust_origin === 'external' ? 'external' : 'trusted',
+    sourceEvalId: Number(row.source_eval_id ?? 0),
+    stateFields: String(row.state_fields || ''),
+    evidenceHash: String(row.evidence_hash ?? ''),
+    status: String(row.status ?? 'candidate') as LifeCandidateStatus,
+    rationale: String(row.rationale ?? ''),
+    nextStep: String(row.next_step ?? ''),
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
   };
 }
 
@@ -313,6 +355,28 @@ export class LifeStore {
         updated_at INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS life_candidates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL DEFAULT 'interest',
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        source_scope TEXT NOT NULL DEFAULT '',
+        trust_origin TEXT NOT NULL DEFAULT 'trusted',
+        source_eval_id INTEGER NOT NULL DEFAULT 0,
+        source_turn_id TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        state_fields TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'candidate',
+        rationale TEXT NOT NULL DEFAULT '',
+        next_step TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_life_candidates_status ON life_candidates(status, updated_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_life_candidates_dedupe
+        ON life_candidates(kind, title, source_scope, evidence_hash)
+        WHERE evidence_hash <> '';
+
       CREATE TABLE IF NOT EXISTS proactive_log (
         target_key TEXT PRIMARY KEY,
         last_proactive_at INTEGER NOT NULL DEFAULT 0,
@@ -378,6 +442,22 @@ export class LifeStore {
 
       CREATE INDEX IF NOT EXISTS idx_prompt_proposals_created ON prompt_proposals(id DESC);
     `);
+    const candidateCols = this.db.prepare('PRAGMA table_info(life_candidates)').all();
+    if (!candidateCols.some(row => row.name === 'state_fields')) {
+      this.db.exec("ALTER TABLE life_candidates ADD COLUMN state_fields TEXT NOT NULL DEFAULT ''");
+    }
+    if (!candidateCols.some(row => row.name === 'source_turn_id')) {
+      this.db.exec("ALTER TABLE life_candidates ADD COLUMN source_turn_id TEXT NOT NULL DEFAULT ''");
+    }
+    // The foreground evaluation is inserted after its MCP calls have returned.
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eval_turns'").get()) {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_life_candidate_turn ON life_candidates(source_turn_id) WHERE source_eval_id=0;
+        CREATE TRIGGER IF NOT EXISTS link_life_candidate_eval AFTER INSERT ON eval_turns
+        WHEN NEW.turn_id <> '' BEGIN
+          UPDATE life_candidates SET source_eval_id = NEW.id WHERE source_eval_id=0
+            AND source_turn_id=NEW.turn_id AND source_scope=NEW.source_scope;
+        END;`);
+    }
     const intentCols = this.db.prepare('PRAGMA table_info(self_intents)').all() as Array<{ name?: string }>;
     if (!intentCols.some((c) => c.name === 'allow_agy')) {
       this.db.exec('ALTER TABLE self_intents ADD COLUMN allow_agy INTEGER NOT NULL DEFAULT 1');
@@ -408,11 +488,20 @@ export class LifeStore {
 
   getSolo(): SoloState {
     const row = this.db.prepare('SELECT data FROM free_solo WHERE id=1').get();
-    return { ...initialSolo, ...(row ? JSON.parse(String(row.data)) : {}) };
+    const state: SoloState = { ...initialSolo, ...(row ? JSON.parse(String(row.data)) : {}) };
+    if (!state.lastExperience?.summary.trim() && state.lastStatus === 'ok' && state.lastSummary.trim()) {
+      state.lastExperience = { at: state.lastAt, summary: state.lastSummary.trim() };
+    }
+    return state;
   }
 
   saveSolo(change: Partial<SoloState>): SoloState {
-    const state = { ...this.getSolo(), ...change };
+    const previous = this.getSolo();
+    const state = { ...previous, ...change };
+    if (change.lastStatus) {
+      state.lastExperience = change.lastStatus === 'ok' && change.lastSummary?.trim()
+        ? { at: state.lastAt, summary: change.lastSummary.trim() } : previous.lastExperience;
+    }
     this.db.prepare('INSERT OR REPLACE INTO free_solo VALUES (1, ?)').run(JSON.stringify(state));
     return state;
   }
@@ -462,6 +551,112 @@ export class LifeStore {
       .run(statusText, focus, updatedBy, now);
     if (focus && focus !== prev.focus) this.recordLife('focus', focus, now);
     return { statusText, focus, updatedBy, updatedAt: now };
+  }
+
+  createCandidate(input: {
+    kind?: LifeCandidateKind | string;
+    title: string;
+    detail?: string;
+    sourceScope?: string;
+    trustOrigin?: TrustTier;
+    sourceEvalId?: number;
+    sourceTurnId?: string;
+    evidenceHash?: string;
+    stateFields?: Array<'focus' | 'statusText'>;
+    rationale?: string;
+    nextStep?: string;
+  }): LifeCandidateRow {
+    const kindRaw = String(input.kind ?? 'interest').trim().toLowerCase() as LifeCandidateKind;
+    const kind = VALID_CANDIDATE_KINDS.has(kindRaw) ? kindRaw : 'interest';
+    const title = cleanSingleLine(input.title, 120);
+    if (!title) throw new Error('候选标题 title 不能为空');
+    const detail = cleanSingleLine(input.detail ?? '', 600);
+    const sourceScope = cleanSingleLine(input.sourceScope ?? '', 80).toLowerCase();
+    const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
+    const sourceEvalId = Number.isSafeInteger(input.sourceEvalId) ? Number(input.sourceEvalId) : 0;
+    if (!sourceScope) throw Error('缺少候选来源');
+    const stateFields = kind === 'state' ? (input.stateFields || ['focus', 'statusText']).join(',') : '';
+    const evidenceHash = createHash('sha256').update(JSON.stringify([sourceScope, input.evidenceHash || [input.sourceTurnId || sourceEvalId, title, detail, stateFields]])).digest('hex');
+    const status = 'candidate';
+    const rationale = cleanSingleLine(input.rationale ?? '', 600);
+    const nextStep = cleanSingleLine(input.nextStep ?? '', 300);
+    const now = this.nowFn();
+
+    this.db.prepare(`INSERT INTO life_candidates
+      (kind, title, detail, source_scope, trust_origin, source_eval_id, evidence_hash, status, rationale, next_step, created_at, updated_at, state_fields, source_turn_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(
+      kind, title, detail, sourceScope, trustOrigin, sourceEvalId, evidenceHash, status, rationale, nextStep, now, now, stateFields, input.sourceTurnId || '',
+    );
+    const row = this.db.prepare('SELECT * FROM life_candidates WHERE kind = ? AND title = ? AND source_scope = ? AND evidence_hash = ?')
+      .get(kind, title, sourceScope, evidenceHash)!;
+    return mapLifeCandidate(row);
+  }
+
+  getCandidateRevision(): number {
+    const row = this.db.prepare('SELECT MAX(updated_at) AS revision FROM life_candidates').get();
+    return Number(row?.revision || 0);
+  }
+
+  getCandidate(id: number): LifeCandidateRow | null {
+    const row = this.db.prepare('SELECT * FROM life_candidates WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? mapLifeCandidate(row) : null;
+  }
+
+  listCandidates(options: {
+    kind?: LifeCandidateKind | string;
+    status?: LifeCandidateStatus | string;
+    sourceScope?: string;
+    limit?: number;
+  } = {}): LifeCandidateRow[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    const kind = String(options.kind ?? '').trim().toLowerCase();
+    const status = String(options.status ?? '').trim().toLowerCase();
+    if (VALID_CANDIDATE_KINDS.has(kind as LifeCandidateKind)) {
+      clauses.push('kind = ?');
+      args.push(kind);
+    }
+    if (VALID_CANDIDATE_STATUSES.has(status as LifeCandidateStatus)) {
+      clauses.push('status = ?');
+      args.push(status);
+    }
+    if (options.sourceScope) {
+      clauses.push('source_scope = ?');
+      args.push(String(options.sourceScope).trim().toLowerCase());
+    }
+    const limit = Math.min(100, Math.max(1, Math.round(Number(options.limit) || 30)));
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM life_candidates ${where}
+      ORDER BY CASE status WHEN 'candidate' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
+      updated_at DESC, id DESC LIMIT ?`).all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapLifeCandidate);
+  }
+
+  updateCandidate(
+    id: number,
+    input: { status?: LifeCandidateStatus | string; rationale?: string; nextStep?: string; detail?: string },
+    options: { applyState?: boolean; updatedBy?: LifeActor } = {},
+  ): LifeCandidateRow | null {
+    const current = this.getCandidate(id);
+    if (!current) return null;
+    const statusRaw = input.status === undefined ? current.status : String(input.status).trim().toLowerCase();
+    if (!VALID_CANDIDATE_STATUSES.has(statusRaw as LifeCandidateStatus)) throw new Error(`无效候选状态：${input.status}`);
+    const status = statusRaw as LifeCandidateStatus;
+    const rationale = input.rationale === undefined ? current.rationale : cleanSingleLine(input.rationale, 600);
+    const nextStep = input.nextStep === undefined ? current.nextStep : cleanSingleLine(input.nextStep, 300);
+    const detail = input.detail === undefined ? current.detail : cleanSingleLine(input.detail, 600);
+    const now = this.nowFn();
+    this.db.prepare(`UPDATE life_candidates SET status = ?, detail = ?, rationale = ?, next_step = ?, updated_at = ? WHERE id = ?`)
+      .run(status, detail, rationale, nextStep, now, id);
+    if (options.applyState && current.kind === 'state' && status === 'active') {
+      const fields = current.stateFields.split(',');
+      this.updateState({
+        statusText: fields.includes('statusText') ? detail : undefined,
+        focus: fields.includes('focus') ? current.title : undefined,
+        updatedBy: options.updatedBy ?? 'solo',
+      });
+    }
+    return this.getCandidate(id);
   }
 
   createIntent(input: {
@@ -638,8 +833,7 @@ export class LifeStore {
       return { now: new Date(now).toISOString(), experiences };
     }
     const solo = this.getSolo();
-    const lastSolo = solo.lastExperience ?? (solo.lastStatus === 'ok' && solo.lastSummary
-      ? { at: solo.lastAt, summary: solo.lastSummary } : null);
+    const lastSolo = solo.lastExperience;
     return { now: new Date(now).toISOString(), state, lastSolo, counts: this.getCounts() };
   }
 

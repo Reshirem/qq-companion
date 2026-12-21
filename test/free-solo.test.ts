@@ -76,6 +76,7 @@ test('free time survives a restart and connects a personal project, a scoped tho
   assert.match(calls[0].system, /小雨/);
   assert.equal(calls[0].cwd, desk);
   assert.equal(calls[0].origin, 'free_solo');
+  assert.equal(calls[0].options.sourceScope, 'free_solo');
   assert.equal(calls[0].options.trustTier, 'trusted');
   assert.equal(calls[0].options.timeoutMs, 1800000);
   assert.equal(store.getSolo().nextAt, later);
@@ -111,6 +112,7 @@ test('free time survives a restart and connects a personal project, a scoped tho
   assert.equal(store.getIntent(intent.id)?.status, 'done');
   assert.equal(calls[2].options.trustTier, 'external');
   assert.equal(calls[2].origin, 'external');
+  assert.equal(calls[2].options.sourceScope, 'group:12345');
   await runner.tick();
   assert.equal(calls.length, 3);
   await runner.startDelegate({ title: '调查', prompt: '找资料', trustOrigin: 'external', notifyTargetKey: 'group:12345' });
@@ -133,6 +135,12 @@ test('free time survives a restart and connects a personal project, a scoped tho
   assert.equal(await runner.cancelRoutine(), true);
   await flush();
   assert.equal(store.getSolo().lastStatus, 'canceled');
+  for (const call of calls.slice(4)) {
+    assert.match(call.prompt, /我画好了第一颗星/);
+    assert.ok(Buffer.byteLength(call.prompt) <= 6144);
+  }
+  assert.equal(store.getSolo().lastExperience?.summary, '我画好了第一颗星');
+  assert.equal(store.recallLife().lastSolo?.summary, '我画好了第一颗星');
   assert.equal(runner.getStatus().runningRoutine, false);
 });
 

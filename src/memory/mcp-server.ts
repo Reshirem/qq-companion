@@ -6,6 +6,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.QQ_COMPANION_ROOT
   ? path.resolve(process.env.QQ_COMPANION_ROOT)
   : path.resolve(__dirname, '..', '..');
+const ACTOR = process.env.LIFE_MCP_ACTOR || 'foreground';
+const origin = process.env.LIFE_ORIGIN || ACTOR;
 const callCompanionApi = createCompanionApiClient(ROOT);
 
 const TOOLS: readonly McpToolDef[] = [
@@ -68,6 +70,11 @@ async function callApi(apiPath: string, opts: { method?: string; body?: unknown 
   const body = await callCompanionApi<Record<string, unknown>>(apiPath, {
     method: opts.method,
     body: opts.body,
+    headers: {
+      'x-mcp-actor': origin,
+      'x-life-task': process.env.LIFE_TASK_ID || '',
+      'x-life-target': process.env.LIFE_TARGET || '',
+    },
     timeoutMs: 20_000,
   });
   if (body.ok === false) {

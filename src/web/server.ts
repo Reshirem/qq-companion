@@ -1,3 +1,4 @@
+import { collectConfigSecrets } from '../config.ts';
 import { resolveProviderModelMeta } from '../runtime/llm-providers.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -159,30 +160,25 @@ export function createWebServer(deps: WebServerDeps): http.Server {
     deps.runtime.on(evName, (payload: unknown) => broadcast(evName, payload));
   }
   const broadcastLife = () => {
-    const snap = buildLifeStatusSnapshot({
-      getConfig: deps.getConfig,
-      lifeStore: deps.lifeStore,
-      lifeRunner: deps.lifeRunner,
-      qqChannel: deps.qqChannel,
+    if (deps.lifeStore) broadcast('life_status', {
+      running: Boolean(deps.lifeRunner?.getStatus().runningRoutine), counts: deps.lifeStore.getCounts(),
     });
-    if (snap) broadcast('life_status', snap);
   };
   const broadcastEvolution = () => {
-    broadcast('evo_status', deps.evolutionRunner.getStatus());
+    const { running, paused } = deps.evolutionRunner.getStatus();
+    broadcast('evo_status', { running, paused });
   };
   deps.qqChannel?.on('status', (payload: unknown) => broadcast('qq_status', payload));
   deps.scheduler?.on('status', (payload: unknown) => broadcast('scheduler_status', payload));
   deps.evolutionRunner.on('status', () => {
     broadcastEvolution();
   });
-  for (const evName of ['evo_turn_start', 'evo_text_delta', 'evo_thought_delta', 'evo_tool_call', 'evo_tool_update', 'evo_turn_end']) {
-    deps.evolutionRunner.on(evName, (payload: unknown) => broadcast(evName, payload));
-  }
+  deps.evolutionRunner.on('evo_turn_end', () => broadcast('evo_turn_end', {}));
   deps.lifeRunner?.on('status', () => {
     broadcastLife();
   });
-  deps.lifeRunner?.on('delegate_done', (payload: unknown) => {
-    broadcast('delegate_done', payload);
+  deps.lifeRunner?.on('delegate_done', () => {
+    broadcast('delegate_done', {});
     broadcastLife();
   });
 
@@ -587,6 +583,8 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (
         await handleLifeRoutes(req, res, url, {
+          getForegroundTurnId: () => deps.runtime.getActiveTurn?.()?.turnId || '',
+          getSecrets: () => collectConfigSecrets(deps.getConfig(), deps.consoleToken),
           memoryStore: deps.memoryStore,
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
@@ -619,11 +617,13 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (
         await handleMemoryRoutes(req, res, url, {
+          lifeStore: deps.lifeStore,
           rootDir: deps.rootDir,
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
           memoryStore: deps.memoryStore,
           qqChannel: deps.qqChannel,
+          scheduler: deps.scheduler,
           readJsonBody,
           sendJson,
         })
