@@ -132,7 +132,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_delegate',
-    description: '委派后台子任务，可查证资料、读写本机、执行 PowerShell、只读查 QQ。结果自动交还发起者，续做传 resumeId。',
+    description: '委派后台子任务，可查证资料、读写本机、执行 PowerShell、只读查 QQ。QQ 回合调用前先用 qq_send_message 说明已接下并传 continueTurn=true。结果自动交还发起者，续做传 resumeId。',
     inputSchema: {
       type: 'object',
       properties: {
