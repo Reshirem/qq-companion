@@ -1136,7 +1136,7 @@ export class QQChannel extends EventEmitter {
         for (const [uid, prof] of Object.entries(rawPeople)) {
           const digest = JSON.stringify(prof);
           const prev = conv.announcedPeopleDigests.get(uid);
-          if (prev && prev.digest === digest && now - prev.at <= PEOPLE_RECENT_WINDOW_MS) continue;
+          if (!(params.staged && (prof.basicImpression || prof.scopeNote)) && prev && prev.digest === digest && now - prev.at <= PEOPLE_RECENT_WINDOW_MS) continue;
           filtered[uid] = prof;
           digestsToCommit.push([uid, digest]);
         }

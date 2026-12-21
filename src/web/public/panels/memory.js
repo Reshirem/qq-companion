@@ -30,6 +30,13 @@ function fmtDateTime(ms) {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+export function ScopePreview({ doc, text }) {
+  return html`<article class="paper">
+    ${doc.filtered && html`<div class="msg-meta">场合预览 · ${doc.filtered} ${doc.kind === 'person' ? ' · 共同基础印象与当前场合小节' : ''}</div>`}
+    ${text ? preview(text) : '暂无内容'}
+  </article>`;
+}
+
 export function MemoryPanel({ statusData, onRefresh, onError }) {
   const [editing, setEditing] = useState(false);
   const request = useRef(0);
@@ -39,6 +46,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
   const [editText, setEditText] = useState('');
   const [newTargetInput, setNewTargetInput] = useState('');
   const [query, setQuery] = useState('');
+  const [sources, setSources] = useState([]);
   const [scopeFilter, setScopeFilter] = useState('');
   const [searchResult, setSearchResult] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -58,21 +66,23 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [isDirty]);
 
-  async function loadIndex(keepSelection = true, saved = false) {
+  async function loadIndex(keepSelection = true, saved = false, scope = scopeFilter.trim()) {
     try {
-      const res = await apiFetch('/api/memory/index?admin=1');
+      const res = await apiFetch('/api/memory/index?admin=1&scope=' + encodeURIComponent(scope));
+      setSources(res?.result?.sources || []);
       const items = res?.result?.items || [];
       setDocs(items);
-      if (!keepSelection || !selectedTarget) {
+      if (!keepSelection || !selectedTarget || !items.some(d => d.target === selectedTarget)) {
         const first = items.find(d => d.kind === 'self')?.target || items[0]?.target || '';
-        if (first) await openTarget(first, saved);
+        if (first) await openTarget(first, saved, scope);
+        else { setActiveDoc(null); setSelectedTarget(''); setEditText(''); }
       }
     } catch (err) {
       onError(err.message);
     }
   }
 
-  async function openTarget(target, saved = false) {
+  async function openTarget(target, saved = false, scope = scopeFilter.trim()) {
     const clean = String(target || '').trim();
     if (!clean || (!saved && isDirty && !window.confirm('放弃当前未保存的编辑？'))) return;
     const id = ++request.current;
@@ -80,11 +90,12 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
     try {
       const res = await apiFetch('/api/memory/read', {
         method: 'POST',
-        body: { target: clean, admin: true },
+        body: { target: clean, admin: true, scope: scope || undefined },
       });
       const doc = res?.result;
       if (!doc || id !== request.current) return;
-      setEditing(!doc.found);
+      doc.filtered = scope;
+      setEditing(!doc.found && !doc.filtered);
       setSelectedTarget(doc.target);
       setActiveDoc(doc);
       setEditText(doc.content || '');
@@ -156,7 +167,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
   }
 
   async function saveDoc() {
-    if (!activeDoc) return;
+    if (!activeDoc || activeDoc.filtered) return;
     setBusy(true);
     setNotice('');
     try {
@@ -214,10 +225,12 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
           onKeyDown=${e => { if (!e.isComposing && e.key === 'Enter') runSearch(); }} />
         <input placeholder="范围（可选）" title="self / group:群号 / private:QQ号" value=${scopeFilter}
           onInput=${e => setScopeFilter(e.target.value)} onKeyDown=${e => { if (!e.isComposing && e.key === 'Enter') runSearch(); }} />
+        <button class="btn" disabled=${busy || isDirty} onClick=${() => {setSearchResult(null); loadIndex(false);}}>按场合查看</button>
         <button class="btn primary" disabled=${busy || !query.trim()} onClick=${runSearch}>搜索</button>
-        ${searchResult && html`<button class="btn" onClick=${() => { setSearchResult(null); setQuery(''); setScopeFilter(''); }}>清空</button>`}
-        <button class="btn" disabled=${busy || isDirty} onClick=${() => { onRefresh(); loadIndex(true); if (selectedTarget) openTarget(selectedTarget); }}>刷新</button>
+        ${(searchResult || scopeFilter || activeDoc?.filtered) && html`<button class="btn" disabled=${busy || isDirty} onClick=${() => { setSearchResult(null); setQuery(''); setScopeFilter(''); loadIndex(false, false, ''); }}>清空</button>`}
+        <button class="btn" disabled=${busy || isDirty} onClick=${() => { onRefresh(); loadIndex(false); }}>刷新</button>
       </div>
+      <details><summary>整理来源（${sources.length}）</summary>${sources.map(row => html`<div class="msg-meta">${row.sourceKey} · ${fmtDateTime(row.updatedAt)}</div>`)}</details>
       <section class="library">
         <div class="directory">
           <div class="topbar-group">
@@ -251,7 +264,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
                   <button class="btn primary" disabled=${busy || !isDirty} onClick=${saveDoc}>保存</button>
                   <button class="btn" disabled=${busy} onClick=${() => { setEditText(activeDoc.content || ''); setEditing(false); }}>取消</button>
                   ${activeDoc.found && html`<button class="btn danger" disabled=${busy} onClick=${deleteDoc}>删除</button>`}`
-                : html`<button class="btn" onClick=${() => setEditing(true)}>编辑</button>`}
+                : html`<button class="btn" disabled=${!!activeDoc.filtered} onClick=${() => setEditing(true)}>编辑</button>`}
               </div>
             </div>
             <div class="msg-meta">
@@ -262,7 +275,7 @@ export function MemoryPanel({ statusData, onRefresh, onError }) {
             </div>
             ${editing ? html`<textarea class="mono" data-unsaved=${isDirty ? "true" : null} disabled=${busy} value=${editText}
               placeholder="使用 Markdown 编写记忆…" onInput=${e => setEditText(e.target.value)}/>`
-              : html`<article class="paper">${editText ? preview(editText) : '暂无内容'}</article>`}`
+              : html`<${ScopePreview} doc=${activeDoc} text=${editText}/>`}`
             : html`<div class="empty">选择或新建一篇记忆</div>`}
         </div>
       </section>

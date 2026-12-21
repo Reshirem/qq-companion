@@ -182,6 +182,8 @@ export interface PersonFrontmatterMeta {
 }
 
 export interface CompactMemoryPerson {
+  basicImpression?: string;
+  scopeNote?: string;
   [key: string]: unknown;
   target: string;
   name?: string;
@@ -691,6 +693,8 @@ export class MemoryStore {
           ...(meta.relation ? { relation: meta.relation } : {}),
           ...(linked.length ? { linkedUserIds: linked } : {}),
           ...(hasNote ? { hasNote: true } : {}),
+          ...(parts.basicImpression ? { basicImpression: parts.basicImpression.slice(0, 160) } : {}),
+          ...(parts.scopeNote ? { scopeNote: parts.scopeNote.slice(-200) } : {}),
           ...(mentionedByAlias ? { mentionedByAlias: true } : {}),
         };
       }

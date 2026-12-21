@@ -55,6 +55,11 @@ test('external memory routes bind reads and notes to the active source scope', a
     const blocked = await callRoute(request('POST',foreground), '/api/memory/read',store,{ target,scope:'self',admin:true });
     assert.equal(blocked.status,400);
   }
+  for (const scopeKey of ['private:30003','group:10001']) {
+    const profile = store.resolvePeopleForMessages({scopeKey,messages:[{userId:'30003'}]})['30003'];
+    assert.equal(profile.basicImpression,'共享绘画兴趣');
+    assert.equal(profile.scopeNote,scopeKey.startsWith('group') ? '群里画展' : 'private-secret 私聊未完');
+  }
   for (const target of ['person:30003', 'diary/2026-12.md']) {
     const result = await callRoute(request('POST', foreground), '/api/memory/read',store,{ target,scope:'private:30003' });
     assert.equal(result.status,200);
