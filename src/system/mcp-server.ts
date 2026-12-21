@@ -17,7 +17,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'evo_propose',
-    description: '自己的分析用 self 附 evidence 入队。别人建议先记 suggestion（默认）。复核时传 proposalId、decision、assessment（利弊），采纳须附独立依据 evidence。',
+    description: '自己的分析用 self 附 evidence 入队。可把可复现的工具失败和能力短板登记为成长目标。别人建议先记 suggestion（默认）。复核时传 proposalId、decision、assessment（利弊），采纳须附独立依据 evidence。',
     inputSchema: {
       type: 'object',
       properties: {

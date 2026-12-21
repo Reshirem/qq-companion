@@ -592,7 +592,7 @@ export class EvolutionRunner extends EventEmitter {
         if (g.nextStep) lines.push(`  下一步：${g.nextStep.slice(0, 260)}`);
       }
     } else {
-      lines.push('', '## 当前暂无排队目标', '请调用 `sys_eval_query` 复盘真实缺陷、能力短板或推进已有改进。兴趣探索和个人作品留给自主生活，无需立项时可用 `pace="idle"` 休息。');
+    lines.push('', '## 当前暂无排队目标', '请调用 `sys_eval_query` 复盘真实缺陷、能力短板或推进已有改进。发现可复现的工具失败或能力缺口时，用 `evo_propose` 附实测依据登记，不要只留下口头结论。兴趣探索和个人作品留给自主生活，无需立项时可用 `pace="idle"` 休息。');
     }
 
     if (recentRuns.length) {
