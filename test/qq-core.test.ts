@@ -290,7 +290,7 @@ test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, histor
   channel.stop();
 });
 
-test('qq stdio MCP server responds to initialize and exposes the 20 QQ, media, card, and social-request MCP tools', async () => {
+test('qq stdio MCP server responds to initialize and exposes the 22 QQ, media, card, and social-request MCP tools', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -326,6 +326,8 @@ test('qq stdio MCP server responds to initialize and exposes the 20 QQ, media, c
       'qq_list_conversations',
       'qq_get_conversation_history',
       'qq_send_message',
+      'qq_view_local_image',
+      'qq_send_image',
       'qq_send_poke',
       'qq_get_group_members',
       'qq_get_message_images',

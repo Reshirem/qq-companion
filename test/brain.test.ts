@@ -898,7 +898,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const server = path.join(rootDir, 'qq.mjs');
   fs.writeFileSync(server, `
     import readline from 'node:readline';
-    const tools = ['qq_get_conversation_history','qq_send_message'].map(name => ({
+    const tools = ['qq_get_conversation_history','qq_send_message','qq_send_image','evo_propose'].map(name => ({
       name, description: name, inputSchema: { type:'object',properties: {key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
     }));
     for await (const line of readline.createInterface({input:process.stdin})) {
@@ -924,10 +924,10 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     streamFn: (model, context) => {
       inputs.push(JSON.stringify(context.messages));
       const stream = createAssistantMessageEventStream();
-      const send = ['send','bad','continue'].includes(action);
+      const send = ['send','bad','continue','image','fail1','fail2','report','propose'].includes(action);
       const content: AssistantMessage['content'] = send
-        ? [{type:'toolCall', id:'call_'+inputs.length, name:'qq_send_message',
-            arguments:{key:scope, messages:action, continueTurn:action==='continue'}}]
+        ? [{type:'toolCall', id:'call_'+inputs.length, name:action === 'propose' ? 'evo_propose' : action === 'image' || action.startsWith('fail') ? 'qq_send_image' : 'qq_send_message',
+            arguments:{key:scope, messages:action.startsWith('fail') ? 'bad' : action, continueTurn:action==='continue'}}]
         : [{type:'text',text:action}];
       const message: AssistantMessage = {
         role:'assistant', content, api:model.api, model:model.id, provider:model.provider,
@@ -935,7 +935,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
         usage:{input:80,cacheRead:20,cacheWrite:0,output:4,totalTokens:104,
           cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
       };
-      action = action === 'bad' ? 'send' : 'done';
+      action = ({bad:'send', fail1:'fail2', fail2:'report', report:'propose'} as Record<string,string>)[action] || 'done';
       queueMicrotask(() => {
         stream.push({type:'start',partial:message});
         stream.push({type:'done',reason:send?'toolUse':'stop',message});
@@ -990,6 +990,20 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   assert.match(inputs.at(-1)!,/untrusted-marker/);
   assert.match(inputs.at(-1)!,/group:12345/);
 
+  await brain.start({ resetSession: true });
+  action = 'image';
+  assert.equal((await wake()).usage.requests?.calls, 1);
+  action = 'fail1';
+  const recovered = await wake();
+  assert.equal(recovered.stopReason, 'end_turn');
+  assert.deepEqual(recovered.record?.toolCalls.slice(1).map(t => [t.name,t.status]), [
+    ['qq_send_image','failed'],['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','done'],
+  ]);
+  assert.match(inputs.at(-1)!, /内部复盘/);
+  assert.ok(recovered.record?.flags.includes('tool_failed'));
+  action = 'done';
+  await wake();
+  assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
   await brain.start({ resetSession: true });
   const replay = async (target: string, rows: object[], answer: string) => {
     action = answer;

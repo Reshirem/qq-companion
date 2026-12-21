@@ -743,6 +743,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     let page: Awaited<ReturnType<NonNullable<BrainTurnOptions['prepareQQ']>>> | undefined;
     let sent = false;
     let failedSend = false;
+    let reviewing = false;
+    let reviewStart = -1;
     let stoppedAtLimit = false;
 
     let modelCalls = 0;
@@ -783,8 +785,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       finishTurn: ({ message, toolResults }) => {
         if (ordinary && message.role === 'assistant') {
           const calls = message.content.filter(c => c.type === 'toolCall');
+          if (reviewing) {
+            if (calls.some(c => c.name === 'evo_propose') || modelCalls >= maxSteps) return { action: 'end' };
+            return;
+          }
           for (const call of calls) {
-            if (!/^qq_send_(message|card|sticker|poke)$/.test(call.name) || call.arguments.key !== sourceScope) continue;
+            if (!/^qq_send_(message|card|sticker|poke|image)$/.test(call.name) || call.arguments.key !== sourceScope) continue;
             const result = toolResults.find(r => r.toolCallId === call.id);
             failedSend = !result || result.isError;
             if (!failedSend) sent = true;
@@ -803,6 +809,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
     const unsubscribe = agent.subscribe((event: AgentEvent) => {
       if (event.type === 'message_update') {
+        if (reviewing) return;
         const ae = event.assistantMessageEvent;
         if (ae.type === 'text_delta' && ae.delta) {
           turnBuf.text += ae.delta;
@@ -909,15 +916,39 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       } else {
         await agent.prompt(user);
       }
-      const finalMsg = lastAssistantMsg as AssistantMessage | null;
+      // A final QQ receipt closes the conversation. Give repeated failures one
+      // separate decision, without any sending tools or synthetic chat history.
+      const completed = lastAssistantMsg as AssistantMessage | null;
+      const tools = [...turnBuf.tools.values()];
+      const failures = tools.filter(t => t.status === 'failed');
+      const reviewTools = turnTools.filter(t => t.name === 'evo_propose' || t.name === 'evo_list');
+      if (ordinary && !stoppedAtLimit && modelCalls < maxSteps &&
+          failures.length >= 2 && !tools.some(t => t.name === 'evo_propose') &&
+          reviewTools.some(t => t.name === 'evo_propose') && !agent.state.errorMessage &&
+          completed && ['stop', 'toolUse'].includes(completed.stopReason) && this.activeCancelReason === 'none') {
+        reviewing = true;
+        reviewStart = agent.state.messages.length;
+        agent.state.tools = reviewTools;
+        try {
+          await agent.prompt({ role: 'user', timestamp: Date.now(), content:
+            '【内部复盘】本轮聊天已结束，不再发言。核对本轮失败和委派结果，判断是否暴露自身可修复的缺口。' +
+            '可用 evo_list 查重。确认有缺口时用 evo_propose，ideaOrigin=self，evidence 写工具现象和依据，nextStep 写修复和验收方向。' +
+            '别人建议仍按 suggestion。已有目标、临时故障或只是用错参数可简述理由，不必立项。' });
+        } catch (err) {
+          console.warn('[qq] 复盘未完成', err instanceof Error ? err.name : 'error');
+        }
+      }
+      const finalMsg = completed;
       const finalStop = finalMsg?.stopReason;
       const cancelReason = this.activeCancelReason as 'none' | 'canceled' | 'timeout';
-      if (cancelReason === 'timeout') {
+      if (reviewing && sent && !failedSend && cancelReason !== 'none') {
+        stopReason = 'end_turn';
+      } else if (cancelReason === 'timeout') {
         stopReason = 'error';
         errorText = `请求超时 (${Math.round(timeoutMs / 1000)}s)`;
       } else if (cancelReason === 'canceled' || finalStop === 'aborted') {
         stopReason = 'canceled';
-      } else if (finalStop === 'error' || (agent.state.errorMessage && ![...turnBuf.tools.values()].some(t => t.status === 'failed'))) {
+      } else if (finalStop === 'error' || (!reviewing && agent.state.errorMessage)) {
         stopReason = 'error';
         errorText = finalMsg?.errorMessage || agent.state.errorMessage || '模型请求返回 error';
       } else if (ordinary && (!finalMsg || stoppedAtLimit || failedSend || finalStop === 'length')) {
@@ -938,7 +969,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       }
 
       if (trigger !== 'compact' && (stopReason === 'end_turn' || stopReason === 'max_tokens')) {
-        const conversational = agent.state.messages.filter(
+        const transcript = reviewStart < 0 ? agent.state.messages : agent.state.messages.slice(0, reviewStart);
+        const conversational = transcript.filter(
           (m): m is Exclude<Message, { role: 'system' }> =>
             m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
         );

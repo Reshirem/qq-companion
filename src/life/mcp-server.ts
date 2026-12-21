@@ -142,7 +142,7 @@ const TOOLS: readonly McpToolDef[] = [
         model: { type: 'string' },
         cwd: { type: 'string' },
         ...(origin === 'foreground' ? { notifyTargetKey: { type: 'string', description: '受信任回合可指定回报场合' } } : {}),
-        resumeId: { type: 'integer', minimum: 1 },
+        resumeId: { type: 'integer', minimum: 0, description: '新任务填 0，续做才填旧编号' },
       },
       required: ['title', 'prompt'],
       additionalProperties: false,

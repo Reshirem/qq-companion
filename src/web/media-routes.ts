@@ -153,6 +153,7 @@ export async function handleMediaRoutes(
   }
 
   if (
+    pathname === '/api/qq/send-image' ||
     pathname.startsWith('/api/qq/media/') ||
     pathname === '/api/qq/forward' ||
     pathname === '/api/qq/members' ||
@@ -160,6 +161,23 @@ export async function handleMediaRoutes(
   ) {
     if (!ctx.mediaService || !ctx.marketStickers) {
       ctx.sendJson(res, 503, { error: 'QQ 媒体服务未初始化' });
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/send-image') {
+      const body = await ctx.readJsonBody(req);
+      if (Object.keys(body).some(k => !['key', 'path', 'imageRef', 'quality', 'replyToMessageId'].includes(k))) {
+        ctx.sendJson(res, 400, { error: '不支持的图片发送参数' });
+        return true;
+      }
+      ctx.sendJson(res, 200, await ctx.mediaService.sendImage({
+        key: String(body.key ?? ''), path: String(body.path ?? ''), imageRef: String(body.imageRef ?? ''),
+        quality: String(body.quality ?? ''), replyToMessageId: body.replyToMessageId as string | number | undefined,
+      }));
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/media/local') {
+      const body = await ctx.readJsonBody(req);
+      ctx.sendJson(res, 200, await ctx.mediaService.viewLocalImage(String(body.path ?? '')));
       return true;
     }
     if (req.method === 'GET' && pathname === '/api/qq/media/images') {

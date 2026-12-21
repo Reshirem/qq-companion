@@ -338,8 +338,11 @@ export class LifeRunner extends EventEmitter {
     const requestedResumeId = input.resumeId;
     let previous = requestedResumeId ? store.getDelegateTask(requestedResumeId) : null;
     let resumeWarning = '';
-    if (requestedResumeId && (!previous || previous.status === 'running' || previous.trustOrigin !== trustOrigin ||
-        previous.sourceScope !== sourceScope || previous.replyTarget !== replyTarget || !previous.conversationId)) {
+    if (previous && (previous.status === 'running' || previous.trustOrigin !== trustOrigin ||
+        previous.sourceScope !== sourceScope || previous.replyTarget !== replyTarget)) {
+      return { started: false, error: '不可续做该任务。新任务请传 resumeId=0' };
+    }
+    if (requestedResumeId && !previous?.conversationId) {
       resumeWarning = `续做任务 #${requestedResumeId} 不可用，已改为新任务。`;
       previous = null;
     }

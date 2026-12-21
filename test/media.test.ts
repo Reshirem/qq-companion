@@ -18,6 +18,7 @@ import {
   parseQQSegmentCard,
   renderCardTemplate,
 } from '../src/qq/card.ts';
+import { QQMediaService } from '../src/qq/media-service.ts';
 import { QQCardService } from '../src/qq/card-service.ts';
 import { CardTemplateStore } from '../src/qq/card-templates.ts';
 import { QQChannel, type QQTransportLike } from '../src/qq/channel.ts';
@@ -62,6 +63,52 @@ function makeValidPng(width: number, height: number): Buffer {
 }
 
 const TINY_PNG = makeValidPng(4, 4);
+
+test('local viewing, direct image upload and scoped QQ preview reuse are independent', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-image-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, '图 片.png');
+  fs.writeFileSync(file, TINY_PNG);
+  const sent: QQSegment[][] = [];
+  let replies = 0;
+  let account = '12345';
+  const key = 'group:34567';
+  const transport = {
+    getHistory: async () => [{ message_id: '42', message: [{ type: 'image', data: { file: 'a'.repeat(32) } }] }],
+    sendMessage: async ({segments}: {segments: QQSegment[]}) => { sent.push(segments); return {message_id:'99'}; },
+  };
+  const bridge = { account, closed:false, call: async () => ({}),
+    read: async () => ({ file, representation: 'preview', originalAvailable: false }) };
+  const host = {
+    getTransport: () => transport, getAccount: () => account, isAllowed: () => true,
+    getNativeQQ: () => ({getMediaBridge: () => bridge}), getSecrets: () => ['local-test-secret'],
+    recordAiReply: () => replies++, resolveRef: (_key: string, id?: string) => id?.slice(3),
+  };
+  const service = new QQMediaService({channel: {getMediaHost: () => host} as unknown as QQChannel,
+    marketStickers: {} as MarketStickerStore});
+  const result = await service.sendImage({ key, path: file });
+  assert.equal(result.messageId, '99');
+  assert.equal(sent[0][0].data?.file, 'base64://' + TINY_PNG.toString('base64'));
+  assert.equal(sent[0][0].data?.picSubType, 0);
+  assert.ok((await service.viewLocalImage(file)).images[0].data);
+  const imageRef = (await service.getMessageImages({key, messageId:'id:42'})).images[0].imageRef!;
+  assert.ok(imageRef);
+  assert.equal(sent.length, 1);
+  await assert.rejects(service.sendImage({key, imageRef}), /原图/);
+  await assert.rejects(service.sendImage({key:'private:54321', imageRef, quality:'preview'}), /引用/);
+  const receipt = await service.sendImage({key, imageRef, quality:'preview', replyToMessageId:'id:42'});
+  assert.equal(receipt.representation, 'preview');
+  assert.equal(sent[1][0].data?.id, '42');
+  assert.equal(sent[1][1].data?.file, sent[0][0].data?.file);
+  account = '99999';
+  await assert.rejects(service.sendImage({key, imageRef, quality:'preview'}), /引用/);
+  fs.writeFileSync(file, 'not an image');
+  await assert.rejects(service.sendImage({key, path:file}), /PNG/);
+  fs.writeFileSync(file, Buffer.concat([TINY_PNG,Buffer.from('local-test-secret')]));
+  await assert.rejects(service.sendImage({key, path:file}), /凭据/);
+  assert.equal(replies, 2);
+  assert.equal(sent.length, 2);
+});
 
 test('card.ts parses Ark JSON cards, strips tracking query params, and flags cover presence', () => {
   const raw = JSON.stringify({

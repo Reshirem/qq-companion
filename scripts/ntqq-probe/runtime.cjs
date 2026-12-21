@@ -1159,7 +1159,7 @@ module.exports = function startChannel(receiver, endpoint) {
           if (!size.width || !size.height) throw Error('QQ 无法识别这张图片');
           const md5HexStr = crypto.createHash('md5').update(bytes).digest('hex');
           const fileName = md5HexStr + '.' + ext;
-          const picSubType = 1;
+          const picSubType = d.picSubType === 0 ? 0 : 1;
           const sourcePath = svc.getRichMediaFilePathForGuild({
             elementType: 2, elementSubType: picSubType, fileName, md5HexStr,
             downloadType: 1, thumbSize: 0, needCreate: true, file_uuid: '',

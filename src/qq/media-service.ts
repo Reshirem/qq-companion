@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
 import { prepareImageDetail, type NormalizedCropRect } from '../media/detail.ts';
 import { mimeForFormat, normalizeImageForModel, sniffImage } from '../media/normalize.ts';
 import { extractVideoStoryboard } from '../media/video.ts';
@@ -244,6 +246,75 @@ export class QQMediaService {
       images.push(await this.resolveImagePreview(key, descriptors[i], { messageId: realId }, i + 1));
     }
     return { key, messageId: `id:${realId}`, images };
+  }
+
+  private async localImage(file: string) {
+    if (!file || /^(?:[\\/]{2}|[a-z]+:\/\/|qqimg:)/i.test(file)) throw Error('请使用本地文件路径，QQ 图片请传 imageRef');
+    const handle = await fs.promises.open(path.resolve(file), 'r');
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || !stat.size || stat.size > 50 * 1024 * 1024) throw Error('需要非空且不超过 50 MiB 的图片文件');
+      const bytes = await handle.readFile();
+      if (bytes.length !== stat.size) throw Error('读取期间文件发生变化');
+      return bytes;
+    } finally { await handle.close(); }
+  }
+
+  private validateImage(bytes: Buffer) {
+    const info = sniffImage(bytes);
+    if (!info) throw Error('需要有效的 PNG、JPEG、GIF 或 WebP 图片');
+    const check = checkKnownSecretLeak(bytes.toString('utf8'), this.channel.getMediaHost().getSecrets());
+    if (!check.ok) throw Error(check.reason);
+    return info;
+  }
+
+  async viewLocalImage(file: string) {
+    const bytes = await this.localImage(file);
+    this.validateImage(bytes);
+    const image = await normalizeImageForModel(bytes, '', {});
+    if (!image.ok || !image.buffer) throw Error(image.error || '图片预览失败');
+    return { images: [{ kind: 'image', index: 1, data: image.buffer.toString('base64'), mimeType: image.mimeType }] };
+  }
+
+  async sendImage(params: { key: string; path?: string; imageRef?: string; quality?: string; replyToMessageId?: string | number }) {
+    const host = this.channel.getMediaHost();
+    const { key, kind, peerId } = parseQQKey(params.key);
+    const transport = host.getTransport();
+    const account = host.getAccount();
+    if (!transport || !account || !host.isAllowed(kind, peerId)) throw Error('QQ 未连接或目标会话未获允许');
+    const reply = host.resolveRef(key, params.replyToMessageId);
+    const file = params.path?.trim();
+    const ref = params.imageRef?.trim() || (file?.startsWith('qqimg:') ? file : '');
+    if (!ref && !file || ref && file && ref !== file) throw Error('请提供 path 或 imageRef 其中一项');
+    const quality = params.quality || 'original';
+    if (!['original', 'preview'].includes(quality)) throw Error('quality 应为 original 或 preview');
+    let bytes: Buffer;
+    let representation = 'local';
+    if (ref) {
+      const entry = this.imageRefs.resolve(ref, { account, key });
+      if (!entry || !['image', 'sticker'].includes(entry.media.kind)) throw Error('请重新获取本会话有效的图片引用');
+      const result = await this.nativeMedia.getImage({
+        key, file: entry.media.file, emojiId: entry.media.emojiId, emojiPackageId: entry.media.emojiPackageId,
+        messageId: entry.media.nativeMessageId || entry.context.messageId,
+        forwardId: entry.media.nativeForwardId || entry.context.forwardId,
+        quality: quality === 'preview' ? 'preview' : 'original',
+      });
+      if (!result.file) throw Error('没有可发送的本地 QQ 图片缓存');
+      representation = result.representation || quality;
+      bytes = await fs.promises.readFile(result.file);
+    } else {
+      bytes = await this.localImage(file!);
+    }
+    const info = this.validateImage(bytes);
+    if (host.getAccount() !== account || host.getTransport() !== transport || !host.isAllowed(kind, peerId)) {
+      throw Error('账号、连接或权限变化，未发送');
+    }
+    const segments: QQSegment[] = [];
+    if (reply) segments.push({ type: 'reply', data: { id: reply } });
+    segments.push({ type: 'image', data: { file: 'base64://' + bytes.toString('base64'), picSubType: 0, summary: '[图片]' } });
+    const receipt = await transport.sendMessage({ kind, peerId, segments });
+    host.recordAiReply(key);
+    return { ok: true, key, representation, bytes: bytes.length, mimeType: mimeForFormat(info.format), messageId: receipt.message_id };
   }
 
   async getImageDetail(params: {

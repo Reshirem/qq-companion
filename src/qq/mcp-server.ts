@@ -105,16 +105,22 @@ const TOOLS: readonly McpToolDef[] = [
     },
   },
   {
+    name: 'qq_view_local_image',
+    description: '仅查看本地图片，不发送。',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+  },
+  {
     name: 'qq_send_image',
-    description: '发送一张本机图片。只负责发送，不负责查看或判断图片内容。path 可来自后台生图结果，查看与发送是两个独立动作。',
+    description: '发普通图片，传本地 path 或本会话 imageRef。引用默认原图，允许预览时显式选 preview。无需先看。',
     inputSchema: {
       type: 'object',
       properties: {
         key: { type: 'string', description: 'group:群号 或 private:QQ号' },
-        path: { type: 'string', minLength: 1, description: '本机图片文件路径' },
+        path: { type: 'string' }, imageRef: { type: 'string' },
+        quality: { type: 'string', enum: ['original','preview'] }, continueTurn: { type: 'boolean' },
         replyToMessageId: { type: ['string', 'number'], description: '可选回复引用 id:/seq:' },
       },
-      required: ['key', 'path'],
+      required: ['key'],
       additionalProperties: false,
     },
   },
@@ -153,7 +159,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'qq_get_image_detail',
-    description: '按 imageRef 读单张原图（quality=original）或归一化 crop 裁剪。',
+    description: '查看 imageRef，不返回路径。preview 省略 crop，只有 original 可裁剪。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -456,6 +462,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
   if (name === 'qq_send_message') {
     const data = await callApi('/api/qq/send', { method: 'POST', body: JSON.stringify(args) }, 60_000);
     return { content: [{ type: 'text', text: serializeModelData(data) }] };
+  }
+  if (name === 'qq_view_local_image') {
+    const data = await callApi('/api/qq/media/local', { method: 'POST', body: JSON.stringify(args) }, 60_000);
+    return { content: formatImageBlocks(data.images as Record<string, unknown>[], '本地图片') };
   }
   if (name === 'qq_send_image') {
     const data = await callApi('/api/qq/send-image', { method: 'POST', body: JSON.stringify(args) }, 120_000);

@@ -205,7 +205,7 @@ export class NativeMediaBridge {
       await new Promise((r) => setTimeout(r, 250));
     } while (Date.now() < deadline);
 
-    throw new Error(p.quality === 'original' ? 'QQ 未能在规定时间内完成原图缓存，未使用预览代替' : 'QQ 未能在规定时间内完成图片缓存');
+    throw new Error(p.quality === 'original' ? 'QQ 原图缓存超时，未用预览代替。如可接受预览，可用原 imageRef 和 quality=preview，不传 crop' : 'QQ 未能在规定时间内完成图片缓存');
   }
 
   async getVideo(params: {
