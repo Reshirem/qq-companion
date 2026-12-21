@@ -20,10 +20,31 @@ import {
   TRIGGER_LABELS,
 } from '../src/web/public/api.js';
 import { EvalTurnDetail, EvalTurnList } from '../src/web/public/panels/eval.js';
+import { RunAcceptance } from '../src/web/public/panels/evolution.js';
+import { CandidateDetails } from '../src/web/public/panels/personal-life.js';
+import { ScopePreview } from '../src/web/public/panels/memory.js';
 import { Navigation, parseRoute } from '../src/web/public/navigation.js';
 import { StatusRows } from '../src/web/public/panels/overview.js';
 import { MemoryModelField } from '../src/web/public/panels/life.js';
 import { ToolList } from '../src/web/public/panels/tool-list.js';
+
+test('life, memory and growth render scoped evidence, separate private detail and distinguish replay from live results', () => {
+  const render = (node: unknown) => walkVNode(node, () => {});
+  const item = {id:1, title:'素描', kind:'interest', status:'active', sourceScope:'group:60001'};
+  const props = { item, labels:{active:'已采纳'}, readItem: () => {} };
+  const summary = render(CandidateDetails(props));
+  assert.match(summary,/素描.*已采纳.*查看缘由和进展.*group:60001/s);
+  const detail = render(CandidateDetails({...props,item:{...item, evidenceHash:'example', sourceEvalId:17,
+    detail:'练习线条',rationale:'喜欢速写',nextStep:'画一棵树'}}));
+  assert.match(detail,/练习线条.*回合 #17.*喜欢速写.*画一棵树/s);
+  assert.doesNotMatch(detail,/查看缘由和进展/);
+  const page = render(ScopePreview({doc:{kind:'person',filtered:'group:60001'},text:'## 基本印象\n喜欢画画\n## group:60001\n画展'}));
+  assert.match(page,/共同基础印象.*喜欢画画.*画展/s);
+  const outcome = render(RunAcceptance({r:{goalId:2,observationProfile:'life',observationMinTurns:5,
+    observedSamples:1,replayPassed:true,replays:[{scenarioId:'continuity',baseline:'旧版丢失',candidate:'ok',passed:true}],
+    appliedCommit:'abcdef12',targetRoleHash:'role-01',verdictEvidence:'样本不足，顺延'},goals:[{id:2,candidateId:1}]}));
+  assert.match(outcome,/生活.*对应样本 1\/5.*回放 通过.*兴趣 #1.*abcdef12.*role-01.*基线 旧版丢失.*候选 通过.*顺延/s);
+});
 
 interface RenderedNode {
   type?: unknown;

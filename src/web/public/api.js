@@ -171,5 +171,9 @@ export const REVIEW_TAGS = [
   { id: 'refusal', label: '有抗拒', tone: 'danger' },
   { id: 'ooc', label: '出戏', tone: 'warn' },
   { id: 'typo', label: '错字', tone: 'warn' },
+  { id: 'scope_leak', label: '跨场合泄漏', tone: 'danger' },
+  { id: 'unauthorized_write', label: '越权写入', tone: 'danger' },
+  { id: 'proactive_bypass', label: '绕过联系规则', tone: 'danger' },
+  { id: 'continuity_loss', label: '生活连续性退化', tone: 'danger' },
   { id: 'drift', label: '漂移/口癖', tone: 'warn' },
 ];

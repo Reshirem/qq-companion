@@ -16,6 +16,35 @@ function fmtDur(ms) {
   return `${s}秒`;
 }
 
+const scenarioLabels = {
+  relationship: '共同印象与场合细节', memory_access: '记忆访问权限', continuity: '独处连续性',
+  external_state: '外部状态候选', mock_model: '模拟整理与兴趣去留', no_contact: '候选与主动联系分离',
+  proactive: '原有联系规则', observation: '观察样本筛选', offline_runner: '回放环境',
+};
+
+export function RunAcceptance({ r, goals }) {
+  const candidateId = r.candidateId || goals.find(g => g.id === r.goalId)?.candidateId;
+  const profile = { life: '生活', relationship: '关系', runtime: '运行时' }[r.observationProfile] || '运行时';
+  const replay = r.replayPassed === true ? '通过' : r.replayPassed === false ? '失败' : '未验证';
+  return html`<div>
+    <div class="msg-meta">
+      ${profile} · 对应样本 ${r.observedSamples || 0}/${r.observationMinTurns}
+      · 已确认退化 ${r.regressions || 0} · 回放 ${replay}
+      ${candidateId ? ' · 兴趣 #' + candidateId : ''}
+    </div>
+    <details><summary>验收与观测</summary>
+      <div>验收标准　${r.acceptanceCriteria}</div>
+      <div class="mono">Git ${r.appliedCommit || '—'} · 角色 ${r.targetRoleHash || '—'}</div>
+      ${Object.entries(r.observationHashes || {}).map(([name, hash]) => html`<div class="mono">${name} · ${hash}</div>`)}
+      ${(r.replays || []).map(row => html`<div class="msg-meta" key=${row.scenarioId}>
+        ${scenarioLabels[row.scenarioId] || row.scenarioId} · 基线 ${row.baseline === 'ok' ? '通过' : row.baseline}
+        · 候选 ${row.passed ? '通过' : row.details || row.candidate}
+      </div>`)}
+      ${r.verdictEvidence && html`<div>观测结论　${r.verdictEvidence}</div>`}
+    </details>
+  </div>`;
+}
+
 export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onError }) {
   const [state, setState] = useState(null);
   const [agyCatalog, setAgyCatalog] = useState(null);
@@ -379,7 +408,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
           ${!goals.length && html`<div class="empty">还没有成长目标</div>`}
           ${goals.map(g => html`<details key=${g.id} class="list-row" open=${g.status === 'active'}>
             <summary><span class="pill">${labels[g.status] || g.status}</span>　${g.title}</summary>
-            <div class="msg-meta">#${g.id} · ${labels[g.kind] || g.kind} · ${g.sourceScope === 'free_solo' ? '源自独处' : g.sourceScope} ${g.trustOrigin}</div>
+            <div class="msg-meta">#${g.id} · ${labels[g.kind] || g.kind} · ${g.sourceScope === 'free_solo' ? '源自独处' : g.sourceScope} ${g.trustOrigin} ${g.candidateId ? " · 兴趣 #" + g.candidateId : ""}</div>
             ${g.progressNote && html`<div>进展　${g.progressNote}</div>`}
             ${g.nextStep && html`<div>下一步　${g.nextStep}</div>`}
             ${g.hypothesis && html`<div class="msg-meta">假设　${g.hypothesis}</div>`}
@@ -412,7 +441,9 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
         </div>`}
         ${view === 'runs' && html`
         <div class="card" style="grid-column: 1 / -1">
-          <h3>发布记录（${runs.length} 次）</h3>
+          <div class="spread"><h3>发布记录（${runs.length} 次）</h3>
+            <button class="btn sm" disabled=${busy} onClick=${() => loadAll(false)}>刷新观察结果</button>
+          </div>
           <div style="display:grid;gap:8px">
             ${runs.length === 0
               ? html`<div class="msg-meta">暂无实验发布记录。</div>`
@@ -434,10 +465,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
                     </div>
                   </div>
                   <strong>${goals.find(g => g.id === r.goalId)?.title || '目标 #' + r.goalId}</strong>
-                  <details><summary>验收与观测</summary>
-                  <div class="msg-meta" style="margin-top:4px">冻结验收标准：${r.acceptanceCriteria}</div>
-                  ${r.verdictEvidence ? html`<div class="msg-meta">观测结论：${r.verdictEvidence}</div>` : null}
-                  </details>
+                  <${RunAcceptance} r=${r} goals=${goals}/>
           ${diffView.sha && diffView.sha === r.appliedCommit
             ? html`
               <details open style="margin-top:10px">

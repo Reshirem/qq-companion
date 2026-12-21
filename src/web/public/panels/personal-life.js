@@ -109,14 +109,17 @@ export function CandidateDetails({ item, labels, readItem }) {
 
 function CandidatePanel({ onError, onRefresh, revision }) {
   const [items, setItems] = useState(null);
+  const [statusFilter, setStatusFilter] = useState('');
+  const request = useRef(0);
   const [busy, setBusy] = useState(false);
   async function load() {
     try {
-      const res = await apiFetch('/api/life/candidates?limit=30');
-      setItems(res.items || []);
+      const id = ++request.current;
+      const res = await apiFetch('/api/life/candidates?limit=100&status=' + encodeURIComponent(statusFilter));
+      if (request.current === id) setItems(res.items || []);
     } catch (e) { onError(e.message); }
   }
-  useEffect(() => { load(); }, [revision]);
+  useEffect(() => { load(); }, [revision, statusFilter]);
   async function readItem(id) {
     try {
       const { item } = await apiFetch('/api/life/candidates?id=' + id);
@@ -134,8 +137,16 @@ function CandidatePanel({ onError, onRefresh, revision }) {
   }
   const labels = { candidate: '候选', active: '已采纳', paused: '暂缓', dismissed: '已放弃', done: '已完成' };
   return html`<section class="card" style="grid-column:1/-1">
-    <div class="spread"><h3>兴趣与生活候选</h3><button class="btn sm" disabled=${busy} onClick=${load}>刷新</button></div>
-    ${!items ? html`<div class="empty">读取中…</div>` : !items.length ? html`<div class="empty">还没有待决定的候选</div>` : html`
+    <div class="spread"><h3>兴趣与生活候选</h3>
+      <div class="topbar-group">
+        <select aria-label="候选状态" value=${statusFilter} onChange=${e => setStatusFilter(e.target.value)}>
+          <option value="">全部状态</option>
+          ${Object.entries(labels).map(([value, label]) => html`<option value=${value}>${label}</option>`)}
+        </select>
+        <button class="btn sm" disabled=${busy} onClick=${load}>刷新</button>
+      </div>
+    </div>
+    ${!items ? html`<div class="empty">读取中…</div>` : !items.length ? html`<div class="empty">暂无符合条件的候选</div>` : html`
       <div class="stack">
         ${items.map(item => html`<article class="life-entry" key=${item.id}>
           <div style="flex:1">
@@ -143,7 +154,7 @@ function CandidatePanel({ onError, onRefresh, revision }) {
           </div>
           ${!['dismissed','done'].includes(item.status) && html`<div class="topbar-group">
             <button class="btn sm" disabled=${busy} onClick=${() => decide(item.id, item.status === 'active' ? 'done' : 'active')}>${item.status === 'active' ? '完成' : '采纳'}</button>
-            <button class="btn sm" disabled=${busy} onClick=${() => decide(item.id, 'paused')}>暂缓</button>
+            ${item.status !== 'paused' && html`<button class="btn sm" disabled=${busy} onClick=${() => decide(item.id, 'paused')}>暂缓</button>`}
             <button class="btn sm danger" disabled=${busy} onClick=${() => decide(item.id, 'dismissed')}>放弃</button>
           </div>`}
         </article>`)}

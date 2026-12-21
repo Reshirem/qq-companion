@@ -2,6 +2,37 @@
 
 > **核心定位**：运行在专用 Windows 整机上的**自演进数字角色运行时**——保留桌面 NTQQ 原生探针、多模态媒体/卡片与分级注意调度底座，通过「不死守护启动器 + Pi 底座可插拔四槽主脑 + 跨引擎动态器官 + 生活委派与自主成长双轨分离」，让角色既能流畅承担日常聊天与异步调研，又能基于真实留底持续改造自己、生长新工具并在生产观测中优胜劣汰。
 
+## 长期生活、场合记忆与成长验收（2026-12-21）
+
+### 私人生活
+
+- 最近一次独处的状态、错误和回合编号单独记录。只有成功且非空的独处才更新 `lastExperience`。旧账本读取时会从最后一次成功的 `lastSummary` 兼容恢复。跨日、取消、重启和安静休息沿用此前经历。
+- 角色可以休息、写作、发展私人项目，也可什么都不留下。兴趣不生成日程、念头、委派或成长任务。主动联系仍需由前台通过原有 `checkProactiveEligibility` 与 QQ 通道检查。
+- 外部调用 `self_state_update` 产生状态候选。夜间整理可以在 `<<<END>>>` 前给出可选的 `<<<INTEREST>>>` 块，一次整理跨所有会话和个人批次共用三个名额。正文仅保留标题、摘要、缘由和下一步。证据由服务端使用实际来源和批次引用生成摘要指纹。相同种类、标题、场合与证据重复出现时沿用原决定。
+- 只有自由独处提供 `self_candidate_list` 和 `self_candidate_decide`。列表可按状态筛选，传入 `id` 才读取详情。可采纳、暂缓、放弃、完成或更新进展。控制台也可查看和决定。状态候选采纳时只更新它涉及的字段。
+- 仍在进行的兴趣可以另行使用带 `candidateId` 的 `evo_propose`，沿用最初的来源和信任级别。外部提案和兴趣关联只入队，保持原有暂停状态。
+
+### 关系与记忆
+
+- Markdown 仍为长期记忆真源。人物页的 `## 基本印象` 记录可复用的共同印象。群内经历、私聊细节与未完话题保留在 `## group:群号`、`## private:QQ号` 或相应会话页。旧的无标题正文仍可由受信任回合显式读取。
+- `resolveRequestTrust` 使用前台调度来源或后台继承的来源。外部读、搜和索引统一按实际场合投影，只能追加人物当前小节和带真实来源标记的月记。来源不明或请求自我笔记时拒绝。受信任回合保留完整查询能力。
+- Native 当前轮预取在 QQ 历史工具结果内附上共同印象和当前场合的人物摘要，遵守原有消息预算。控制台的场合预览只读，清空过滤后可编辑原文。生活与成长的后台 SSE 只传运行状态和计数，正文通过鉴权请求获取。
+
+### 成长验证与裁决
+
+1. 用 `evo_begin_run` 冻结验收标准，按改动选择下表中的观察类型，保留原有 `observationTurns`。角色调整使用轻量热重载，核心修改使用隔离工作树。
+2. `sys_verify(runId, runDryBoot=true)` 依次执行边界检查、类型检查、单测、干跑探活、匿名回放和三秒连续健康观察。回放在临时目录分别执行基线提交与当前候选的程序接口，使用虚构记录和模拟模型。回放过程不用真实 QQ、私有角色、在线模型或个人工作区。
+3. 带编号的 `sys_reload` 和 `sys_deploy` 会在应用前重新验证。观测从应用时的回合游标开始，按提交、实际提示指纹、来源和触发类型统计。生活专用的三种提示分别计算指纹。旧版本样本和模拟数据不得用来证明线上质量。
+4. `evo_review` 遇到回放失败、确认的跨场合泄漏、越权写入、主动联系绕过或连续性退化时回滚。证据可以由回合复核标签或裁决中的 `regression` 指明。缺少完整回放不能固化。回放通过而有效样本不足时顺延，数量达标并经复核无退化时才能保留。最终裁决冻结样本数。
+
+| 观察类型 | 样本 | 场合选择 |
+| --- | --- | --- |
+| `life` | `free-solo`、`solo-life`、`memory-consolidate` | 自由独处使用 `free_solo`。预约与整理匹配目标 QQ 来源，无指定 QQ 来源时分别使用 `solo` 和 `self` |
+| `relationship` | `qq-p1/p2/p3`、`self-intent`、`self-thought` | 限定 QQ 场合，来自具体会话的目标只计该会话 |
+| `runtime` | 现有前台回合 | 来自具体 QQ 会话的目标限定该来源，通用目标沿用前台范围 |
+
+SQLite 使用增量迁移。候选记录保存在 `life_candidates`，目标使用可空的 `candidate_id`，观察类型保存在 `evolution_runs.observation_profile`，匿名对照保存在 `evolution_replays`，运行来源保存在 `eval_turns.source_scope`。迁移不补写历史结果，不恢复暂停的成长，不自动处理未完实验。
+
 ## 单一主会话、注意力与 MCP（2026-12-19）
 
 - 群聊门卫的主模型、备用模型、连通测试共用协议选择。Jev 和只提供 System One 端点的供应商直接走 System One。其余按供应商目录识别决策和聊天类型，类型不明时以模型名中的独立 decision 段识别决策模型，默认走 Chat Completions。目录与控制台共用 10 分钟缓存。
@@ -60,7 +91,7 @@
   - **自主演进加固（`evo-run #2–#7`）**：沉淀 QQ 历史局部锚点已读确认 + 14 KB 预算 + `pendingOlderUnread` 跨页续读、Windows CRLF 安全的 `roleHash` 归一化、双向 `gitCommit` 前缀匹配、`HotReloadCoordinator` 原子合并忙时重载、主动唤醒按目标严格划分 `TrustTier`、以及 `memory_consolidate` 真实运行态（`ok`/`error`/`skipped`/`canceled`）落盘；
   - **Pi 底座 `native` 主脑**：引入 `@earendil-works/pi-ai` + `@earendil-works/pi-agent-core` 重铸 `native` 为推荐主力，全协议原生流式 + 双帧 MCP 看图（超 2 轮剪旧图）+ 彻底消除 `grok` CLI 的 `SearchTool` 折叠失忆；
   - **5 组 MCP 瘦身**：重修全部自定义 MCP 描述，前台总线上体积控制在 `< 20 KB`；
-  - **生活委派与自主成长彻底分离**：抽出独立 `LifeRunner` + `LifeStore` 接管 `self_delegate`/`self_delegate_list`、`delegate_tasks`、`solo` 预约与 `04:00` 记忆整理，默认跟随 `brain.delegate ?? brain.foreground`（零触碰 `agy` 成长配额）；`EvolutionRunner` 与「自主成长」回归纯自我迭代（`system` 前台仅 3 工具、成长 12 工具，`evo_propose` 入队即秒唤醒）。
+  - **生活委派与自主成长彻底分离**：抽出独立 `LifeRunner` + `LifeStore` 接管 `self_delegate`/`self_delegate_list`、`delegate_tasks`、`solo` 预约与 `04:00` 记忆整理，默认跟随 `brain.delegate ?? brain.foreground`（零触碰 `agy` 成长配额）；`EvolutionRunner` 与「自主成长」回归纯自我迭代（`system` 前台仅 3 工具、成长 12 工具，普通受信任提案可唤醒，外部提案与关联兴趣只入队）。
 
 ## 四、现行开发口径与暂不做（观察项）
 

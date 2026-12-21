@@ -75,6 +75,7 @@ export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSav
         <span class="mono eval-detail-time">${fullTime}</span>
         <span class="pill">${TRIGGER_LABELS[selected.trigger] || selected.trigger}</span>
         ${selected.trustTier ? html`<span class="pill">${selected.trustTier}</span>` : null}
+        ${selected.sourceScope && html`<span class="pill mono">${selected.sourceScope}</span>`}
         ${selected.gitCommit ? html`<span class="pill mono">${String(selected.gitCommit).slice(0, 7)}</span>` : null}
       </div>
       <div class="msg-meta mono">
