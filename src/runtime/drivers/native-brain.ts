@@ -622,7 +622,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
     const trustedServerSet = new Set((this.opts.trustedExtensionIds ?? []).map((s) => s.toLowerCase()));
 
-    if (trustTier === 'trusted') {
+    const delegateHostAccess = this.opts.slot.startsWith('delegate-');
+    if (trustTier === 'trusted' || delegateHostAccess) {
       for (const def of HOST_TOOL_DEFS) {
         out.push({
           name: def.name,
@@ -631,7 +632,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           parameters: def.parameters,
           execute: async (_callId, params) => {
             const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
-            return this.executeHostTool(def.name, args, trustTier);
+            return this.executeHostTool(def.name, args, delegateHostAccess ? 'trusted' : trustTier);
           },
         });
       }

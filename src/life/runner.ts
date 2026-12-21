@@ -335,10 +335,13 @@ export class LifeRunner extends EventEmitter {
     const background = ['solo', 'free_solo', 'evolution'].includes(input.replyTarget || '');
     const replyTarget = parent ? 'task:' + parent.id : background ? input.replyTarget! :
       trustOrigin === 'external' ? sourceScope : input.notifyTargetKey || sourceScope;
-    const previous = input.resumeId ? store.getDelegateTask(input.resumeId) : null;
-    if (input.resumeId && (!previous || previous.status === 'running' || previous.trustOrigin !== trustOrigin ||
+    const requestedResumeId = input.resumeId;
+    let previous = requestedResumeId ? store.getDelegateTask(requestedResumeId) : null;
+    let resumeWarning = '';
+    if (requestedResumeId && (!previous || previous.status === 'running' || previous.trustOrigin !== trustOrigin ||
         previous.sourceScope !== sourceScope || previous.replyTarget !== replyTarget || !previous.conversationId)) {
-      return { started: false, error: '仅能续做本来源已结束且有会话记录的任务' };
+      resumeWarning = `续做任务 #${requestedResumeId} 不可用，已改为新任务。`;
+      previous = null;
     }
     const resolved = await this.resolveDelegateBrain({
       override: {
@@ -366,7 +369,7 @@ export class LifeRunner extends EventEmitter {
 
     const task = this.opts.lifeStore.createDelegateTask({
       title,
-      prompt,
+      prompt: resumeWarning ? `${resumeWarning}\n${prompt}` : prompt,
       trustOrigin,
       engine: resolved.profile.engine,
       model: resolved.profile.model,
