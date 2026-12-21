@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { CompanionConfig } from '../config.ts';
 import { checkQQOutboundText } from '../runtime/outbound-guard.ts';
@@ -1652,6 +1653,37 @@ export class QQChannel extends EventEmitter {
       messageIds: sentIds,
       ...(mentioned.length ? { mentionedUserIds: mentioned } : {}),
     };
+  }
+
+  /** Send one local image as an independent QQ action. Viewing and sending stay separate. */
+  async sendImage(params: {
+    key: string;
+    path: string;
+    replyToMessageId?: string | number;
+  }): Promise<Record<string, unknown>> {
+    if (!this.transport) throw new Error('QQ 通道未启动');
+    const { key, kind, peerId } = parseQQKey(params.key);
+    if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
+    const imagePath = path.resolve(String(params.path ?? '').trim());
+    if (!imagePath || !fs.existsSync(imagePath)) throw new Error('图片路径不存在');
+    const stat = fs.statSync(imagePath);
+    if (!stat.isFile()) throw new Error('图片路径不是文件');
+    if (stat.size <= 0 || stat.size > 50 * 1024 * 1024) throw new Error('图片文件大小必须在 1B 到 50MB 之间');
+    const ext = path.extname(imagePath).toLowerCase();
+    const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : 'image/png';
+    const replyId = params.replyToMessageId === undefined ? undefined : resolveReferenceMessageId(
+      { bufferId: this.bufferId, unread: this.ensureConv(kind, peerId).unread, readReferences: this.ensureConv(kind, peerId).readReferences },
+      params.replyToMessageId, '引用目标',
+    );
+    const segments: QQSegment[] = [];
+    if (replyId) segments.push({ type: 'reply', data: { id: replyId } });
+    segments.push({ type: 'image', data: { file: imagePath, summary: `[${mime}]` } });
+    const receipt = await this.transport.sendMessage({ kind, peerId, segments });
+    const conv = this.ensureConv(kind, peerId);
+    conv.lastAiReplyAt = this.nowFn();
+    this.reminders?.save(key, convMeta(conv));
+    this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
+    return { ok: true, key, path: imagePath, mimeType: mime, bytes: stat.size, ...(receipt?.message_id ? { messageId: String(receipt.message_id) } : {}) };
   }
 
   async sendPoke(params: { key: string; targetUserId?: string | number }): Promise<Record<string, unknown>> {

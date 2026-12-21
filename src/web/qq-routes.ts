@@ -264,6 +264,22 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 200, data);
       return true;
     }
+    if (req.method === 'POST' && pathname === '/api/qq/send-image') {
+      const body = await ctx.readJsonBody(req);
+      const allowedKeys = new Set(['key', 'path', 'replyToMessageId']);
+      const unknownKeys = Object.keys(body).filter((k) => !allowedKeys.has(k));
+      if (unknownKeys.length) {
+        ctx.sendJson(res, 400, { error: `不支持的图片发送参数：${unknownKeys.join(', ')}` });
+        return true;
+      }
+      const data = await ctx.qqChannel.sendImage({
+        key: String(body.key ?? ''),
+        path: String(body.path ?? ''),
+        replyToMessageId: body.replyToMessageId as string | number | undefined,
+      });
+      ctx.sendJson(res, 200, data);
+      return true;
+    }
     if (req.method === 'GET' && pathname === '/api/qq/friend-requests') {
       const data = await ctx.qqChannel.listFriendRequests();
       ctx.sendJson(res, 200, data);

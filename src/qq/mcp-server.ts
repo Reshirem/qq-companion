@@ -105,6 +105,20 @@ const TOOLS: readonly McpToolDef[] = [
     },
   },
   {
+    name: 'qq_send_image',
+    description: '发送一张本机图片。只负责发送，不负责查看或判断图片内容。path 可来自后台生图结果，查看与发送是两个独立动作。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'group:群号 或 private:QQ号' },
+        path: { type: 'string', minLength: 1, description: '本机图片文件路径' },
+        replyToMessageId: { type: ['string', 'number'], description: '可选回复引用 id:/seq:' },
+      },
+      required: ['key', 'path'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'qq_send_poke',
     description: '发戳一戳（群聊必填 targetUserId）。',
     inputSchema: {
@@ -441,6 +455,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
   }
   if (name === 'qq_send_message') {
     const data = await callApi('/api/qq/send', { method: 'POST', body: JSON.stringify(args) }, 60_000);
+    return { content: [{ type: 'text', text: serializeModelData(data) }] };
+  }
+  if (name === 'qq_send_image') {
+    const data = await callApi('/api/qq/send-image', { method: 'POST', body: JSON.stringify(args) }, 120_000);
     return { content: [{ type: 'text', text: serializeModelData(data) }] };
   }
   if (name === 'qq_send_poke') {
