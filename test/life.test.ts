@@ -89,6 +89,33 @@ test('LifeStore persists self_state, intents, thoughts, and proactive eligibilit
   }
 });
 
+test('life candidates deduplicate by source and evidence and only trusted adoption updates state', () => {
+  const store = new LifeStore(':memory:');
+  try {
+    const first = store.createCandidate({
+      kind: 'interest', title: '研究像素风地图', detail: '最近多次提到地图编辑',
+      sourceScope: 'group:60001', trustOrigin: 'trusted', evidenceHash: 'same-evidence',
+    });
+    const second = store.createCandidate({
+      kind: 'interest', title: '研究像素风地图', detail: '补充说明',
+      sourceScope: 'group:60001', trustOrigin: 'trusted', evidenceHash: 'same-evidence',
+    });
+    assert.equal(second.id, first.id);
+    assert.equal(store.listCandidates({ sourceScope: 'group:60001' }).length, 1);
+
+    const state = store.createCandidate({
+      kind: 'state', title: '最近关注', detail: '想继续看独立游戏资料',
+      sourceScope: 'private:88888', trustOrigin: 'external',
+    });
+    assert.equal(store.getState().focus, '');
+    store.updateCandidate(state.id, { status: 'active' }, { applyState: true, updatedBy: 'solo' });
+    assert.equal(store.getState().focus, '最近关注');
+    assert.equal(store.getState().statusText, '想继续看独立游戏资料');
+  } finally {
+    store.close();
+  }
+});
+
 test('workspace file preview lists safe files and blocks path traversal', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-ws-'));
   try {
@@ -201,9 +228,17 @@ test('memory_consolidate sentinel parsing, negative 64-bit cursor, and direct ru
       '- 周末一起打"怪猎" (id:7718082256134749278)',
       '<<<PERSON:20002|impression>>>',
       '动作游戏常客',
+      '<<<INTEREST>>>',
+      '研究像素风地图',
+      'detail: 想试试地图编辑',
+      'rationale: 最近多次提到相关内容',
+      'next: 独处时先看一个教程',
+      'evidence: group-10002-interest-1',
       '<<<END>>>',
     ].join('\n'));
     assert.equal(parsed.summary, '整理群聊事实');
+    assert.equal(parsed.interestCandidates[0]?.title, '研究像素风地图');
+    assert.equal(parsed.interestCandidates[0]?.nextStep, '独处时先看一个教程');
     assert.ok(!parsed.scopeContent?.includes('id:7718'));
     assert.equal(stripMessageIdAnchors('事实 (id:7718082256134749278)。'), '事实。');
     assert.equal(validateScopeRewrite('a\n'.repeat(20), 'a\n'.repeat(18), 4096, false).ok, true);

@@ -14,6 +14,32 @@ const TOOLS: readonly McpToolDef[] = [
   ...(origin === 'free_solo' ? [{
     name: 'self_next_solo', description: '安排下次独处，dueAt 为带时区的 ISO 时间，至少 15 分钟后。',
     inputSchema: { type: 'object' as const, properties: { dueAt: { type: 'string' }, reason: { type: 'string' } }, required: ['dueAt'] },
+  }, {
+    name: 'self_candidate_list', description: '查看私人候选，传 id 读缘由和进展。',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'integer', minimum: 1 },
+        kind: { type: 'string', enum: ['interest', 'state', 'all'] },
+        status: { type: 'string', enum: ['candidate', 'active', 'paused', 'dismissed', 'done', 'all'] },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+      additionalProperties: false,
+    },
+  }, {
+    name: 'self_candidate_decide', description: '决定私人候选的去留或补充下一步。',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'integer', minimum: 1 },
+        status: { type: 'string', enum: ['active', 'paused', 'dismissed', 'done'] },
+        rationale: { type: 'string', maxLength: 600 },
+        nextStep: { type: 'string', maxLength: 300 },
+        detail: { type: 'string', maxLength: 600 },
+      },
+      required: ['id', 'status'],
+      additionalProperties: false,
+    },
   }] : []),
   {
     name: 'self_state_get',
@@ -22,7 +48,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_state_update',
-    description: '更新当下自然语言生活状态或近期关注点。',
+    description: '更新生活状态或关注点。外部场合仅提交候选。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -152,6 +178,17 @@ async function callApi(
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (origin === 'free_solo' && name === 'self_next_solo') return callApi('/api/life/solo/next', { method: 'POST', body: args });
+  if (origin === 'free_solo' && name === 'self_candidate_list') {
+    const qs = new URLSearchParams();
+    if (args.id) qs.set('id', String(args.id));
+    if (args.kind && args.kind !== 'all') qs.set('kind', String(args.kind));
+    if (args.status && args.status !== 'all') qs.set('status', String(args.status));
+    qs.set('limit', String(args.limit ?? 20));
+    return callApi(`/api/life/candidates?${qs}`);
+  }
+  if (origin === 'free_solo' && name === 'self_candidate_decide') {
+    return callApi('/api/life/candidates/decide', { method: 'POST', body: args });
+  }
   if (name === 'self_state_get') return callApi('/api/life/state');
   if (name === 'self_state_update') {
     return await callApi('/api/life/state', {

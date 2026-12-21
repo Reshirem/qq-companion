@@ -95,6 +95,62 @@ function Desk({ onError }) {
   </section>`;
 }
 
+export function CandidateDetails({ item, labels, readItem }) {
+  return html`<div>
+    <div class="spread"><strong>${item.title || '未命名候选'}</strong><span class="pill">${labels[item.status] || item.status}</span></div>
+    ${!item.evidenceHash && html`<button class="btn sm" onClick=${() => readItem(item.id)}>查看缘由和进展</button>`}
+    ${item.detail && html`<div class="body-text">${item.detail}</div>`}
+    <div class="msg-meta">${item.kind === 'interest' ? '兴趣' : '状态'} · 来源 ${item.sourceScope || '自由独处'} · ${new Date(item.updatedAt || item.createdAt || Date.now()).toLocaleString('zh-CN', { hour12: false })}</div>
+    ${item.evidenceHash && html`<div class="msg-meta">证据 ${item.sourceEvalId ? "回合 #" + item.sourceEvalId + " · " : ""}${item.evidenceHash.slice(0,12)}</div>`}
+    ${item.rationale && html`<div class="msg-meta">缘由　${item.rationale}</div>`}
+    ${item.nextStep && html`<div class="msg-meta">下一步　${item.nextStep}</div>`}
+  </div>`;
+}
+
+function CandidatePanel({ onError, onRefresh, revision }) {
+  const [items, setItems] = useState(null);
+  const [busy, setBusy] = useState(false);
+  async function load() {
+    try {
+      const res = await apiFetch('/api/life/candidates?limit=30');
+      setItems(res.items || []);
+    } catch (e) { onError(e.message); }
+  }
+  useEffect(() => { load(); }, [revision]);
+  async function readItem(id) {
+    try {
+      const { item } = await apiFetch('/api/life/candidates?id=' + id);
+      setItems(prev => prev.map(row => row.id === id ? item : row));
+    } catch (e) { onError(e.message); }
+  }
+  async function decide(id, status) {
+    setBusy(true);
+    try {
+      await apiFetch('/api/life/candidates/decide', { method: 'POST', body: { id, status } });
+      await load();
+      await onRefresh();
+    } catch (e) { onError(e.message); }
+    finally { setBusy(false); }
+  }
+  const labels = { candidate: '候选', active: '已采纳', paused: '暂缓', dismissed: '已放弃', done: '已完成' };
+  return html`<section class="card" style="grid-column:1/-1">
+    <div class="spread"><h3>兴趣与生活候选</h3><button class="btn sm" disabled=${busy} onClick=${load}>刷新</button></div>
+    ${!items ? html`<div class="empty">读取中…</div>` : !items.length ? html`<div class="empty">还没有待决定的候选</div>` : html`
+      <div class="stack">
+        ${items.map(item => html`<article class="life-entry" key=${item.id}>
+          <div style="flex:1">
+            <${CandidateDetails} item=${item} labels=${labels} readItem=${readItem}/>
+          </div>
+          ${!['dismissed','done'].includes(item.status) && html`<div class="topbar-group">
+            <button class="btn sm" disabled=${busy} onClick=${() => decide(item.id, item.status === 'active' ? 'done' : 'active')}>${item.status === 'active' ? '完成' : '采纳'}</button>
+            <button class="btn sm" disabled=${busy} onClick=${() => decide(item.id, 'paused')}>暂缓</button>
+            <button class="btn sm danger" disabled=${busy} onClick=${() => decide(item.id, 'dismissed')}>放弃</button>
+          </div>`}
+        </article>`)}
+      </div>`}
+  </section>`;
+}
+
 export function PersonalLife({ view, life, providers, fallback, openEval, onRefresh, onError }) {
   const running = life.runner?.routineKind === 'free_solo';
   const solo = life.runner?.solo || {};
@@ -166,9 +222,10 @@ export function PersonalLife({ view, life, providers, fallback, openEval, onRefr
       ${life.state?.focus && html`<div>最近关注　${life.state.focus}</div>`}
       <div class="msg-meta">上次独处　${date(solo.lastAt)}　·　下次　${cfg.enabled ? date(solo.nextAt) : '暂停中'} ${cfg.enabled && solo.reason}</div>
       ${solo.lastError && html`<div class="error-banner">${solo.lastError}</div>`}
-      ${solo.lastSummary && html`<details><summary>上次独处摘要</summary><div class="body-text">${solo.lastSummary}</div></details>`}
+      ${solo.lastExperience && html`<details><summary>最近一次有内容的独处</summary><div class="body-text">${solo.lastExperience.summary}</div></details>`}
       ${life.running && html`<strong>${life.runner.routineReason}</strong>`}
       ${running && html`<pre>${life.runner.live?.text || '正在独处，等待输出…'}\n${life.runner.live?.tools?.join('\n')}</pre>`}
     </section>
+    <${CandidatePanel} revision=${life.candidateRevision} onError=${onError} onRefresh=${onRefresh}/>
     <section class="card"><h3>生活时间线</h3><${Timeline} life=${life} openEval=${openEval}/></section>`;
 }

@@ -76,11 +76,13 @@ const MEMORY_CONSOLIDATE_SYSTEM_PROMPT = [
   '<<<SCOPE>>>',
   '完整更新后的活页纸 Markdown 全文（若无变化只写一行 UNCHANGED）',
   '<<<PERSON:QQ号|impression>>>',
-  '（可选，可按人重复）该人物更新后的跨场合基本印象',
+  '（可选，可按人重复）仅写能跨场合复用的基础印象。私聊细节、群内经历、未完话题只写入原场合小节，禁止写入基本印象',
   '<<<PERSON:QQ号|note>>>',
   '（可选，可按人重复）该人物在当前场合更新后的小节正文（清空该小节只写一行 DELETE）',
   '<<<DIARY>>>',
   '（可选）从活页纸归档移出的单行旧记录，每行一条：YYYY-MM-DD [scope]: 简述',
+  '<<<INTEREST>>>',
+  '（可选）一个低置信私人兴趣候选，第一行写标题，后续可写 detail:、rationale:、next:、evidence:，每次整理合计最多 3 个。只写摘要，禁止摘录整段原话，候选不会自动分享或立项',
   '<<<END>>>',
   '整理规则：',
   '- 若本批没有值得长期保留的新增/更新/纠偏信息，只输出 <<<SUMMARY>>>（写“无新增长期信息”）、<<<SCOPE>>>（写“UNCHANGED”）与 <<<END>>> 即可。',
@@ -253,11 +255,12 @@ export interface ParsedConsolidateOutput {
   scopeContent: string | null;
   peopleSections: Record<string, { basicImpression?: string; scopeNote?: string | null }>;
   diaryLines: string[];
+  interestCandidates: Array<{ title: string; detail: string; rationale: string; nextStep: string; evidenceHash: string }>;
   summary: string;
 }
 
-const HAS_SENTINEL_HEADER_RE = /^\s*<<<\s*(?:SUMMARY|SCOPE|PERSON\b|DIARY|END)\b[^\n]*>>>\s*$/im;
-const SENTINEL_SIMPLE_RE = /^\s*<<<\s*(SUMMARY|SCOPE|DIARY|END)\s*>>>\s*$/i;
+const HAS_SENTINEL_HEADER_RE = /^\s*<<<\s*(?:SUMMARY|SCOPE|PERSON\b|DIARY|INTEREST|END)\b[^\n]*>>>\s*$/im;
+const SENTINEL_SIMPLE_RE = /^\s*<<<\s*(SUMMARY|SCOPE|DIARY|INTEREST|END)\s*>>>\s*$/i;
 const SENTINEL_PERSON_RE =
   /^\s*<<<\s*PERSON\s*:\s*(?:uid\s*=\s*|person\s*:\s*)?([1-9]\d{4,19})\s*\|\s*(impression|basic_?impression|note|scope_?note)\s*>>>\s*$/i;
 const SENTINEL_ANY_RE = /^\s*<<<[^>\n]+>>>\s*$/;
@@ -278,6 +281,7 @@ function parseSentinelConsolidateOutput(cleaned: string): ParsedConsolidateOutpu
     | { kind: 'summary'; lines: string[] }
     | { kind: 'scope'; lines: string[] }
     | { kind: 'diary'; lines: string[] }
+    | { kind: 'interest'; lines: string[] }
     | { kind: 'person'; uid: string; slot: 'basicImpression' | 'scopeNote'; lines: string[] };
 
   const blocks: ActiveBlock[] = [];
@@ -295,7 +299,7 @@ function parseSentinelConsolidateOutput(cleaned: string): ParsedConsolidateOutpu
         break;
       }
       if (tag === 'SCOPE') sawScope = true;
-      const nextBlock: ActiveBlock = { kind: tag.toLowerCase() as 'summary' | 'scope' | 'diary', lines: [] };
+      const nextBlock: ActiveBlock = { kind: tag.toLowerCase() as 'summary' | 'scope' | 'diary' | 'interest', lines: [] };
       current = nextBlock;
       blocks.push(nextBlock);
       continue;
@@ -329,6 +333,7 @@ function parseSentinelConsolidateOutput(cleaned: string): ParsedConsolidateOutpu
   let scopeContent: string | null = null;
   const peopleSections: ParsedConsolidateOutput['peopleSections'] = {};
   const diaryLines: string[] = [];
+  const interestCandidates: ParsedConsolidateOutput['interestCandidates'] = [];
 
   for (const b of blocks) {
     if (b.kind === 'summary') {
@@ -363,10 +368,27 @@ function parseSentinelConsolidateOutput(cleaned: string): ParsedConsolidateOutpu
         if (!cleanLine || /^(?:NONE|UNCHANGED|NULL|无|（无）|无归档)$/i.test(cleanLine)) continue;
         if (diaryLines.length < 30) diaryLines.push(cleanLine);
       }
+    } else if (b.kind === 'interest') {
+      if (interestCandidates.length >= 3) continue;
+      const lines = b.lines.map((line) => line.trim()).filter(Boolean);
+      const titleLine = lines.find((line) => /^title\s*:/i.test(line))
+        || lines.find((line) => !/^(?:detail|rationale|next|evidence)\s*:/i.test(line))
+        || '';
+      const title = titleLine.replace(/^title\s*:\s*/i, '').trim().slice(0, 120);
+      if (!title) continue;
+      const field = (name: string) => lines.find((line) => new RegExp(`^${name}\\s*:\\s*`, 'i').test(line))
+        ?.replace(new RegExp(`^${name}\\s*:\\s*`, 'i'), '').trim() || '';
+      interestCandidates.push({
+        title,
+        detail: field('detail').slice(0, 600),
+        rationale: field('rationale').slice(0, 600),
+        nextStep: field('next').slice(0, 300),
+        evidenceHash: field('evidence').slice(0, 128),
+      });
     }
   }
 
-  return { scopeContent, peopleSections, diaryLines, summary };
+  return { scopeContent, peopleSections, diaryLines, interestCandidates, summary };
 }
 
 function parseJsonConsolidateOutput(rawText: string): ParsedConsolidateOutput {
@@ -405,8 +427,23 @@ function parseJsonConsolidateOutput(rawText: string): ParsedConsolidateOutput {
   const diaryLines = Array.isArray(obj.diaryLines)
     ? obj.diaryLines.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 30)
     : [];
+  const interestCandidates: ParsedConsolidateOutput['interestCandidates'] = [];
+  const rawInterests = Array.isArray(obj.interestCandidates) ? obj.interestCandidates : Array.isArray(obj.interests) ? obj.interests : [];
+  for (const item of rawInterests.slice(0, 3)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const val = item as Record<string, unknown>;
+    const title = String(val.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!title) continue;
+    interestCandidates.push({
+      title,
+      detail: String(val.detail ?? '').replace(/\s+/g, ' ').trim().slice(0, 600),
+      rationale: String(val.rationale ?? '').replace(/\s+/g, ' ').trim().slice(0, 600),
+      nextStep: String(val.nextStep ?? val.next ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
+      evidenceHash: String(val.evidenceHash ?? val.evidence ?? '').replace(/\s+/g, ' ').trim().slice(0, 128),
+    });
+  }
   const summary = typeof obj.summary === 'string' ? obj.summary.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
-  return { scopeContent, peopleSections, diaryLines, summary };
+  return { scopeContent, peopleSections, diaryLines, interestCandidates, summary };
 }
 
 function sanitizeConsolidateOutput(parsed: ParsedConsolidateOutput): ParsedConsolidateOutput {
@@ -431,10 +468,20 @@ function sanitizeConsolidateOutput(parsed: ParsedConsolidateOutput): ParsedConso
   const diaryLines = parsed.diaryLines
     .map((line) => stripMessageIdAnchors(line))
     .filter((line) => line.length > 0);
+  const interestCandidates = parsed.interestCandidates
+    .map((item) => ({
+      title: stripMessageIdAnchors(item.title).slice(0, 120),
+      detail: stripMessageIdAnchors(item.detail).slice(0, 600),
+      rationale: stripMessageIdAnchors(item.rationale).slice(0, 600),
+      nextStep: stripMessageIdAnchors(item.nextStep).slice(0, 300),
+      evidenceHash: stripMessageIdAnchors(item.evidenceHash).slice(0, 128),
+    }))
+    .filter((item) => item.title);
   return {
     scopeContent,
     peopleSections,
     diaryLines,
+    interestCandidates,
     summary: stripMessageIdAnchors(parsed.summary).slice(0, 120),
   };
 }
@@ -447,11 +494,46 @@ export function parseConsolidateOutput(rawText: string): ParsedConsolidateOutput
   return sanitizeConsolidateOutput(parseJsonConsolidateOutput(rawText));
 }
 
-function buildSystemPromptForConsolidate(rootDir: string, cfg: CompanionConfig): string {
+export function buildSystemPromptForConsolidate(rootDir: string, cfg: CompanionConfig): string {
   const roleName = cfg.activeRole.trim();
   const base = roleName ? readRoleCardParts(rootDir, cfg, roleName).base : '';
   if (!base) return MEMORY_CONSOLIDATE_SYSTEM_PROMPT;
   return `${MEMORY_CONSOLIDATE_SYSTEM_PROMPT}\n\n---\n\n【当前角色基础设定：${roleName}（仅供身份、称谓与关系识别，不扮演聊天）】\n${base}`;
+}
+
+function validateCandidates(items: ParsedConsolidateOutput['interestCandidates'], secrets: readonly string[]) {
+  for (const item of items) {
+    for (const field of [item.title, item.detail, item.rationale, item.nextStep]) {
+      const leak = checkKnownSecretLeak(field, secrets);
+      if (!leak.ok) throw new Error('兴趣候选包含敏感凭据');
+    }
+  }
+}
+
+function persistInterestCandidates(
+  lifeStore: LifeStore,
+  candidates: ParsedConsolidateOutput['interestCandidates'],
+  sourceScope: string,
+  evidenceHash: string, sourceEvalId: number,
+): number {
+  let count = 0;
+  for (const item of candidates.slice(0, 3)) {
+    const title = item.title.trim();
+    if (!title) continue;
+    const row = lifeStore.createCandidate({
+      kind: 'interest',
+      title,
+      detail: item.detail,
+      sourceScope,
+      trustOrigin: sourceScope === 'self' ? 'trusted' : 'external',
+      sourceEvalId,
+      evidenceHash,
+      rationale: item.rationale || '夜间整理从近期记录中提取的低置信兴趣候选',
+      nextStep: item.nextStep,
+    });
+    if (row.id > 0) count += 1;
+  }
+  return count;
 }
 
 export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise<MemoryConsolidateResult> {
@@ -462,6 +544,7 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
   const nowMs = deps.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const secrets = deps.getSecrets();
+  let remainingInterests = 3;
   const systemPrompt = buildSystemPromptForConsolidate(deps.rootDir, cfg).toWellFormed();
 
   // Lazy single disk-only backup directory shared by all files modified in this run.
@@ -603,7 +686,9 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
 
       try {
         const out = parseConsolidateOutput(res.text);
+        validateCandidates(out.interestCandidates.slice(0, remainingInterests), secrets);
         const pendingWrites: Array<{ rel: string; content: string; maxBytes: number }> = [];
+        let interestCount = 0;
 
         if (out.scopeContent !== null) {
           const check = validateScopeRewrite(prevScope, out.scopeContent, softLimit, out.diaryLines.length > 0);
@@ -658,7 +743,14 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
             filesWritten += deps.memoryStore.appendDiaryLines(out.diaryLines, scopeKey, nowMs).length;
           }
           scopesUpdated += 1;
-          notes.push(`${scopeKey}: ${out.summary || '已更新'}`);
+        }
+        interestCount = persistInterestCandidates(deps.lifeStore, out.interestCandidates.slice(0, remainingInterests),
+          scopeKey, JSON.stringify(rows.slice(0, consumedIdx + 1).map(row => row.nativeId)), res.evalId || 0);
+        remainingInterests -= interestCount;
+        if (pendingWrites.length || out.diaryLines.length) {
+          notes.push(scopeKey + ': ' + (out.summary || '已更新') + (interestCount ? '，兴趣候选 ' + interestCount + ' 个' : ''));
+        } else if (interestCount) {
+          notes.push(`${scopeKey}: 新增兴趣候选 ${interestCount} 个`);
         }
         deps.lifeStore.saveMemoryScopeCursor(scopeKey, tail.unixSec, tail.nativeId, nowMs);
         cursor = { afterUnixSec: tail.unixSec, afterNativeId: tail.nativeId };
@@ -720,7 +812,9 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
           } else {
             try {
               const out = parseConsolidateOutput(res.text);
+              validateCandidates(out.interestCandidates.slice(0, remainingInterests), secrets);
               let wrote = false;
+              let interestCount = 0;
               if (out.scopeContent !== null) {
                 const check = validateScopeRewrite(prevSelf, out.scopeContent, MEMORY_SOFT_LIMITS.self, out.diaryLines.length > 0);
                 if (!check.ok) throw new Error(`self.md: ${check.reason}`);
@@ -749,9 +843,13 @@ export async function runMemoryConsolidate(deps: MemoryConsolidateDeps): Promise
                 filesWritten += deps.memoryStore.appendDiaryLines(out.diaryLines, 'self', nowMs).length;
                 wrote = true;
               }
+              interestCount = persistInterestCandidates(deps.lifeStore, out.interestCandidates.slice(0, remainingInterests), 'self', String(lastTurnId), lastTurnId);
+              remainingInterests -= interestCount;
               if (wrote) {
                 scopesUpdated += 1;
-                notes.push(`self: ${out.summary || '已更新'}`);
+                notes.push(`self: ${out.summary || '已更新'}${interestCount ? `，新增兴趣候选 ${interestCount} 个` : ''}`);
+              } else if (interestCount) {
+                notes.push(`self: 新增兴趣候选 ${interestCount} 个`);
               }
               deps.lifeStore.saveRoutineRun('memory_consolidate', { cursorId: lastTurnId });
               cursor = lastTurnId;
