@@ -293,7 +293,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
   const evoSt = statusData?.evolution || state?.status || {};
   const goals = [...(state?.goals || [])].sort((a,b) => Number(b.status === 'active') - Number(a.status === 'active'));
   const labels = {
-    active:'进行中', abandoned:'已放弃', in_progress:'执行中', queued:'排队中', pending:'待处理', completed:'已完成', paused:'已暂停', canceled:'已取消', failed:'失败',
+    proposed:'待判断', active:'进行中', abandoned:'已放弃', in_progress:'执行中', queued:'排队中', pending:'待处理', completed:'已完成', paused:'已暂停', canceled:'已取消', failed:'失败',
     capability:'新增能力', bugfix:'修复', refactor:'重构', persona:'角色', project:'作品', explore:'探索',
     observing:'观测中', kept:'已保留', reverted:'已回滚', worktree:'代码发布', hot_reload:'热重载',
   };
@@ -379,14 +379,14 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
               value=${quickTask}
               onInput=${(e) => setQuickTask(e.target.value)}
               onKeyDown=${(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && quickTask.trim() && !busy) {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && quickTask.trim() && !busy && !evoSt.paused) {
                   e.preventDefault();
                   submitGoal(true);
                 }
               }}
             ></textarea>
             <div class="topbar-group">
-              <button class="btn primary" disabled=${busy || !quickTask.trim() || evoSt.running} onClick=${() => submitGoal(true)}>直派并立即开始</button>
+              <button class="btn primary" disabled=${busy || !quickTask.trim() || evoSt.running || evoSt.paused} onClick=${() => submitGoal(true)}>直派并立即开始</button>
               <button class="btn" disabled=${busy || !quickTask.trim()} onClick=${() => submitGoal(false)}>仅加入队列</button>
             </div>
             <details class="msg-meta">
@@ -409,6 +409,9 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
           ${goals.map(g => html`<details key=${g.id} class="list-row" open=${g.status === 'active'}>
             <summary><span class="pill">${labels[g.status] || g.status}</span>　${g.title}</summary>
             <div class="msg-meta">#${g.id} · ${labels[g.kind] || g.kind} · ${g.sourceScope === 'free_solo' ? '源自独处' : g.sourceScope} ${g.trustOrigin} ${g.candidateId ? " · 兴趣 #" + g.candidateId : ""}</div>
+            <div class="msg-meta">${({ self: '自主分析', suggestion: '他人建议', assigned: '控制台指派', legacy: '历史目标' })[g.ideaOrigin]}</div>
+            ${g.evidence && html`<div>依据　${g.evidence}</div>`}
+            ${g.assessment && html`<div>取舍　${g.assessment}</div>`}
             ${g.progressNote && html`<div>进展　${g.progressNote}</div>`}
             ${g.nextStep && html`<div>下一步　${g.nextStep}</div>`}
             ${g.hypothesis && html`<div class="msg-meta">假设　${g.hypothesis}</div>`}

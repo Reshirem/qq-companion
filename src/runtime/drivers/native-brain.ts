@@ -352,6 +352,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
   private sessionId: string;
   private pendingCarryover: string;
   private history: AgentMessage[] = [];
+  // A session can be restored before its first model request, including on hot reload.
+  private pendingSessionReadBytes = 0;
   private mcpClients: McpClientHandle[] = [];
   private mcpToolMap = new Map<string, { serverId: string; spec: McpToolSpec; client: McpClientHandle }>();
   private activeTurnId = '';
@@ -380,8 +382,9 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
   private loadHistory(): void {
     try {
-      const raw = fs.readFileSync(this.sessionFilePath(), 'utf8');
-      const parsed = JSON.parse(raw);
+      const raw = fs.readFileSync(this.sessionFilePath());
+      this.pendingSessionReadBytes += raw.byteLength;
+      const parsed = JSON.parse(raw.toString('utf8'));
       if (Array.isArray(parsed) && parsed.every(isPersistedPiMessage)) {
         this.history = trimHistoryToUserBoundary(parsed);
         this.context.chatMessages = this.history.length;
@@ -395,18 +398,23 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     }
   }
 
-  private saveHistory(): void {
+  private saveHistory(io: { sessionWriteBytes: number }): void {
     const file = this.sessionFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const clean = pruneOldImages(trimHistoryToUserBoundary(this.history, 160), 2);
     this.history = clean;
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const bytes = Buffer.from(JSON.stringify(clean, null, 2) + '\n');
+    const write = (target: string) => {
+      fs.writeFileSync(target, bytes);
+      io.sessionWriteBytes += bytes.byteLength;
+    };
     try {
-      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+      write(tmp);
       fs.renameSync(tmp, file);
     } catch {
       try { fs.unlinkSync(tmp); } catch {}
-      fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+      write(file);
     }
   }
 
@@ -755,7 +763,9 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       historyBytes: 0,
       eventBytes: Buffer.byteLength(wirePrompt),
       prefetchBytes: 0, resultBytes: 0,
+      sessionReadBytes: this.pendingSessionReadBytes, sessionWriteBytes: 0,
     };
+    this.pendingSessionReadBytes = 0;
     const agent = new Agent({
       initialState: {
         systemPrompt: this.opts.systemPrompt,
@@ -933,7 +943,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         );
         const current = conversational.slice(initialHistory.length);
         this.history = [...this.history, ...current];
-        this.saveHistory();
+        this.saveHistory(requests);
       }
     } catch (err) {
       errorText = err instanceof Error ? err.message : String(err);

@@ -233,6 +233,27 @@ export async function handleSystemRoutes(
   // ---- System Introspection / Telemetry / Verify / Reload / Deploy / Rollback ----
   if (req.method === 'GET' && pathname === '/api/system/introspect') {
     const cfg = ctx.getConfig();
+    const { trustTier, sourceScope, actor } = resolveRequestTrust(req, ctx.scheduler);
+    const external = trustTier === 'external';
+    if (external && !sourceScope) {
+      ctx.sendJson(res, 403, { error: '缺少来源' });
+      return true;
+    }
+    const runtime = {
+      actor,
+      foreground: ctx.brainManager.engine,
+      delegate: cfg.brain.delegate?.model ? cfg.brain.delegate.engine : cfg.brain.foreground.engine,
+      localWork: actor === 'foreground' ? 'self_delegate' : actor === 'delegate' ? 'worker' : actor,
+      uptimeSec: Math.floor(process.uptime()),
+      processRssBytes: process.memoryUsage.rss(),
+      recording: cfg.eval.enabled,
+      ...ctx.evalStore.runtimeStats(external ? sourceScope : undefined),
+    };
+    // Keep private configuration, paths, error bodies and account identity out of external context.
+    if (external) {
+      ctx.sendJson(res, 200, { runtime });
+      return true;
+    }
     const recentCommitsRes = runGit(ctx.rootDir, ['log', '-n', '10', '--oneline']);
     const agyUsage = (cfg.brain.evolution.engine === 'agy' || cfg.brain.foreground.engine === 'agy')
       ? await fetchAgyUsage({
@@ -244,6 +265,7 @@ export async function handleSystemRoutes(
       : null;
 
     ctx.sendJson(res, 200, {
+      runtime,
       supervised: process.env.QQ_COMPANION_SUPERVISED === '1',
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
@@ -394,11 +416,13 @@ export async function handleSystemRoutes(
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 30));
     if (url.searchParams.has('brief')) {
       const { sourceScope, trustTier } = resolveRequestTrust(req, ctx.scheduler);
-      const goals = ctx.evolutionStore.listGoals({ status: statusParam, limit })
-        .filter(g => trustTier === 'trusted' || (!g.candidateId && g.sourceScope === sourceScope));
+      const goals = ctx.evolutionStore.listGoals({ status: statusParam, limit,
+        sourceScope: trustTier === 'trusted' ? undefined : sourceScope });
       const runs = ctx.evolutionStore.listRuns({ verdict: 'all', limit });
       ctx.sendJson(res, 200, {
-        goals: goals.map(({ id, title, status, nextStep, priority }) => ({ id, title, status, priority, nextStep: nextStep.slice(0, 160) })),
+        goals: goals.map(({ id, title, status, nextStep, priority, ideaOrigin, hypothesis, assessment, evidence, sourceScope }) =>
+          ({ id, title, status, priority, ideaOrigin, sourceScope, nextStep: nextStep.slice(0, 160),
+            ...(status === 'proposed' ? { hypothesis: hypothesis.slice(0, 500), assessment, evidence } : {}) })),
         runs: runs.filter(r => goals.some(g => g.id === r.goalId))
           .map((run) => {
             return {
@@ -459,6 +483,28 @@ export async function handleSystemRoutes(
     // Open to ALL trust tiers — external turns are automatically stamped trustOrigin='external'
     const trust = resolveRequestTrust(req, ctx.scheduler);
     const body = await ctx.readJsonBody(req);
+    if (trust.trustTier === 'external' && !trust.sourceScope) {
+      ctx.sendJson(res, 403, { error: '缺少来源' });
+      return true;
+    }
+    const evidence = typeof body.evidence === 'string' ? body.evidence.trim() : '';
+    if (body.proposalId !== undefined || body.decision !== undefined) {
+      const proposal = ctx.evolutionStore.getGoal(Number(body.proposalId));
+      if (!proposal || (trust.trustTier === 'external' && (proposal.sourceScope !== trust.sourceScope || proposal.candidateId))) {
+        ctx.sendJson(res, 404, { error: '找不到建议' });
+        return true;
+      }
+      try {
+        const goal = ctx.evolutionStore.decideSuggestion(proposal.id, body.decision as 'adopt' | 'defer' | 'dismiss',
+          typeof body.assessment === 'string' ? body.assessment : '', evidence);
+        if (goal.status === 'queued') ctx.evolutionRunner.wakeForNewGoal(goal);
+        ctx.onEvolutionChange?.();
+        ctx.sendJson(res, 200, { ok: true, goal, startedNow: false });
+      } catch (err) {
+        ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
     const candidateId = body.candidateId === undefined ? undefined : Number(body.candidateId);
     if (candidateId !== undefined && (!['webui', 'free_solo'].includes(trust.actor) || trust.trustTier !== 'trusted' || !Number.isSafeInteger(candidateId) || candidateId <= 0)) {
       ctx.sendJson(res, 403, { error: '只有受信任回合可以关联已采纳的生活候选' });
@@ -471,7 +517,18 @@ export async function handleSystemRoutes(
       ctx.sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
       return true;
     }
+    // A person's suggestion remains a lead even in an owner chat. Direct console assignments are explicit.
+    const ideaOrigin = body.ideaOrigin === 'suggestion' ? 'suggestion'
+      : body.ideaOrigin === 'self' ? 'self'
+      : trust.actor === 'webui' ? 'assigned'
+      : candidate ? 'self' : 'suggestion';
+    if (ideaOrigin === 'self' && !evidence && !candidate) {
+      ctx.sendJson(res, 400, { error: '请说明自主分析的依据，尚未核实可记为 suggestion' });
+      return true;
+    }
     const goal = ctx.evolutionStore.createGoal({
+      ideaOrigin,
+      evidence: evidence || (candidate ? candidate.rationale || '自主采纳的兴趣 #' + candidate.id : ''),
       title: typeof body.title === 'string' ? body.title : '',
       text: typeof body.text === 'string' ? body.text : '',
       kind: (body.kind as EvolutionGoalKind) || 'explore',
@@ -483,11 +540,12 @@ export async function handleSystemRoutes(
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
     });
     let startedNow = false;
-    if (!candidate && body.runNow === true && trust.trustTier === 'trusted' && !ctx.evolutionRunner.getStatus().running) {
+    if (goal.status === 'queued' && !candidate && body.runNow === true && trust.actor === 'webui'
+        && !ctx.evolutionRunner.getStatus().paused && !ctx.evolutionRunner.getStatus().running) {
       startedNow = true;
       void ctx.evolutionRunner.runNow(`直派任务：${goal.title}`, true);
-    } else if (!candidate && trust.trustTier === 'trusted') {
-      ctx.evolutionRunner.wakeForNewGoal({ trustOrigin: trust.trustTier, title: goal.title });
+    } else if (!candidate && goal.status === 'queued') {
+      ctx.evolutionRunner.wakeForNewGoal(goal);
     }
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, { ok: true, goal, startedNow });

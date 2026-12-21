@@ -12,23 +12,27 @@ const callApi = createCompanionApiClient(ROOT);
 const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   {
     name: 'sys_introspect',
-    description: '查看运行全景（多脑配置、配额、Git、扩展器官与自主成长账本）。',
+    description: '核实自身运行机制、能力、资源占用、近期错误和会话读写量。受信任时也可查看多脑配置、配额、Git、扩展与成长。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'evo_propose',
-    description: '向自主成长账本登记自身短板、新能力点子或源码改进目标（可与日常委派并行，暂停时保留队列）。',
+    description: '自己的分析用 self 附 evidence 入队。别人建议先记 suggestion（默认）。复核时传 proposalId、decision、assessment（利弊），采纳须附独立依据 evidence。',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 120 },
+        ideaOrigin: { type: 'string', enum: ['self', 'suggestion'] },
+        evidence: { type: 'string', maxLength: 1000 },
+        proposalId: { type: 'integer', minimum: 1 },
+        decision: { type: 'string', enum: ['adopt', 'defer', 'dismiss'] },
+        assessment: { type: 'string', maxLength: 1000 },
         kind: { type: 'string', enum: ['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore'] },
         hypothesis: { type: 'string', maxLength: 2000, description: '现象、痛点与改进思路' },
         nextStep: { type: 'string', maxLength: 1000 },
         priority: { type: 'integer', minimum: 1, maximum: 10 },
         ...(process.env.LIFE_ORIGIN === 'free_solo' ? { candidateId: { type: 'integer', minimum: 1 } } : {}),
       },
-      required: ['title'],
       additionalProperties: false,
     },
   },
@@ -38,7 +42,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        status: { type: 'string', enum: ['open', 'all', 'queued', 'active', 'observing', 'completed', 'abandoned'] },
+        status: { type: 'string', enum: ['open', 'all', 'proposed', 'queued', 'active', 'observing', 'completed', 'abandoned'] },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
       },
       additionalProperties: false,
@@ -68,7 +72,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_qq_history_readonly',
-    description: '只读 QQ 原文，不改未读。外部任务仅限来源会话。',
+    description: '按会话只读回想 QQ 原文，不改未读。',
     inputSchema: {
       type: 'object',
       properties: {

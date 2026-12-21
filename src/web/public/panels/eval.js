@@ -144,7 +144,8 @@ export function EvalTurnDetail({ selected, noteDraft, saving, onNoteInput, onSav
         ${selected.usage?.requests && Object.entries({
           calls: '请求次数', firstInput: '首请求输入', lastInput: '末请求输入', promptBytes: '系统提示 B',
           toolsBytes: '工具声明 B', historyBytes: '历史 B', eventBytes: '事件 B',
-          lifeBytes: '生活 B', prefetchBytes: '历史预取 B', resultBytes: '工具结果 B'
+          lifeBytes: '生活 B', prefetchBytes: '历史预取 B', resultBytes: '工具结果 B',
+          sessionReadBytes: '会话快照读取 B', sessionWriteBytes: '会话快照写入 B'
         }).filter(([k]) => selected.usage.requests[k] != null).map(([k,label]) => html`<span>${label} ${selected.usage.requests[k]}</span>`)}
         <span>缓存 ${selected.usage?.cachedReadTokens || 0}</span>
         <span>输出 ${selected.usage?.outputTokens || 0}</span>

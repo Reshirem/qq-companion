@@ -49,6 +49,9 @@ export interface RequestStats {
   lifeBytes?: number; // Historical evaluations only.
   prefetchBytes: number;
   resultBytes: number;
+  /** Successful Native snapshot file operations. Missing on older turns. */
+  sessionReadBytes?: number;
+  sessionWriteBytes?: number;
 }
 
 export interface TurnUsage {
@@ -612,6 +615,42 @@ export class EvalStore {
       )
       .get(Math.max(0, Math.floor(afterId))) as { cnt?: number };
     return Number(row?.cnt ?? 0);
+  }
+
+  /** Only aggregate measured I/O. Request sizes and legacy turns are not disk samples. */
+  runtimeStats(sourceScope?: string, now = Date.now()) {
+    const end = new Date(now).toISOString();
+    const since = (days: number) => new Date(now - days * 86_400_000).toISOString();
+    const io = this.db.prepare(`
+      WITH samples AS (
+        SELECT substr(created_at, 1, 10) AS day,
+          json_extract(requests_json, '$.sessionReadBytes') AS readBytes,
+          json_extract(requests_json, '$.sessionWriteBytes') AS writeBytes
+        FROM eval_turns WHERE brain_engine = 'native' AND trigger <> 'smoke'
+          AND created_at BETWEEN ? AND ? AND json_valid(requests_json)
+      )
+      SELECT COUNT(*) AS samples, COUNT(DISTINCT day) AS sampledDays,
+        MIN(day) AS firstDayUTC, MAX(day) AS lastDayUTC,
+        SUM(readBytes) AS readBytes, SUM(writeBytes) AS writeBytes
+      FROM samples WHERE typeof(readBytes) = 'integer' AND readBytes >= 0
+        AND typeof(writeBytes) = 'integer' AND writeBytes >= 0
+    `).get(since(30), end);
+    const errors = this.db.prepare(`
+      SELECT COUNT(*) AS turns,
+        COUNT(*) FILTER (WHERE flags_json LIKE '%"error_stop"%') AS errors,
+        COUNT(*) FILTER (WHERE tool_fail_count > 0) AS toolFailures
+      FROM eval_turns WHERE created_at BETWEEN ? AND ?
+        AND trigger NOT IN ('smoke', 'decision-gate', 'compact')
+        AND (? IS NULL OR (source_scope = ? AND trust_tier = 'external'))
+    `).get(since(1), end, sourceScope ?? null, sourceScope ?? null);
+    return {
+      nativeSessionIO: {
+        ...io, windowDays: 30,
+        coverage: '仅统计已留底的 Native 会话 JSON 快照。恢复时读取，保存时重写保留的历史。读取计入恢复后首轮。缺测为 null，勿当作完整月用量。',
+        excluded: '不含 SQLite、媒体和其他文件，无法据此确定物理磁盘读写或 SSD 寿命。',
+      },
+      last24Hours: { ...errors, scope: sourceScope === undefined ? 'runtime' : 'current' },
+    };
   }
 
   getStats(): { totalTurns: number; byModel: EvalModelSummary[] } {
