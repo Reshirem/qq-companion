@@ -917,7 +917,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         errorText = `请求超时 (${Math.round(timeoutMs / 1000)}s)`;
       } else if (cancelReason === 'canceled' || finalStop === 'aborted') {
         stopReason = 'canceled';
-      } else if (finalStop === 'error' || agent.state.errorMessage) {
+      } else if (finalStop === 'error' || (agent.state.errorMessage && ![...turnBuf.tools.values()].some(t => t.status === 'failed'))) {
         stopReason = 'error';
         errorText = finalMsg?.errorMessage || agent.state.errorMessage || '模型请求返回 error';
       } else if (ordinary && (!finalMsg || stoppedAtLimit || failedSend || finalStop === 'length')) {
