@@ -182,6 +182,38 @@ test('foreground memory tools can explicitly recall one allowed QQ scope without
   assert.ok((await callRoute(foreground, '/api/memory/read', store, lookup, '')).status >= 400);
   assert.ok((await callRoute(foreground, '/api/memory/note', store, { ...lookup, text: '越界' })).status >= 400);
   assert.doesNotMatch(store.readRawRel('people/30003.md'), /越界/);
+
+  // Explicit null optional recallScope/scope/limit must behave as omitted and never trigger cross-scope denial or limit=0
+  const trustedSelfRead = await callRoute(
+    foreground,
+    '/api/memory/read',
+    store,
+    { target: 'self', scope: null, recallScope: null },
+    recallScope,
+    'trusted',
+  );
+  assert.equal(trustedSelfRead.status, 200);
+  assert.match(trustedSelfRead.body.result.content, /私人日记/);
+
+  const trustedSearchNull = await callRoute(
+    foreground,
+    '/api/memory/search',
+    store,
+    { query: '私聊', scope: null, recallScope: null, limit: null },
+    recallScope,
+    'trusted',
+  );
+  assert.equal(trustedSearchNull.status, 200);
+  assert.ok((trustedSearchNull.body.result.hits as unknown[]).length >= 1);
+
+  const noteNullRecall = await callRoute(
+    foreground,
+    '/api/memory/note',
+    store,
+    { target: 'person:30003', text: '正常补记', scope: null, recallScope: null },
+    group,
+  );
+  assert.equal(noteNullRecall.status, 200);
 });
 
 test('recent history drops cross-scope lookups while retaining same-scope tool pairs', () => {

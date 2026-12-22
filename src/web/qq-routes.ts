@@ -204,10 +204,10 @@ export async function handleQQRoutes(
       }
       const data = await ctx.qqChannel.inspectHistoryReadonly({
         key: String(body.key ?? ''),
-        afterUnixSec: body.afterUnixSec !== undefined ? Number(body.afterUnixSec) : undefined,
-        anchorMessageId: body.anchorMessageId !== undefined ? String(body.anchorMessageId) : undefined,
-        count: body.count !== undefined ? Number(body.count) : undefined,
-        reverseOrder: body.reverseOrder === undefined ? undefined : Boolean(body.reverseOrder),
+        afterUnixSec: body.afterUnixSec != null ? Number(body.afterUnixSec) : undefined,
+        anchorMessageId: body.anchorMessageId != null ? String(body.anchorMessageId) : undefined,
+        count: body.count != null ? Number(body.count) : undefined,
+        reverseOrder: body.reverseOrder == null ? undefined : Boolean(body.reverseOrder),
       });
       ctx.sendJson(res, 200, data);
       return true;
@@ -257,11 +257,11 @@ export async function handleQQRoutes(
       const confirm = actor === 'foreground' ? ctx.scheduler?.textReceipt?.(String(body.key ?? '')) : undefined;
       const data = await ctx.qqChannel.sendMessage({
         sendTurn: actor === 'foreground' ? ctx.scheduler?.getSendTurn?.() : undefined,
-        retryId: body.retryId === undefined ? undefined : String(body.retryId),
+        retryId: body.retryId == null ? undefined : String(body.retryId),
         onFirstReceipt: confirm,
         key: String(body.key ?? ''),
         messages: body.messages,
-        replyToMessageId: body.replyToMessageId as string | number | undefined,
+        replyToMessageId: body.replyToMessageId != null ? (body.replyToMessageId as string | number) : undefined,
         atUserIds: body.atUserIds,
         atUserId: body.atUserId as string | number | null | undefined,
         autoAtReply: typeof body.autoAtReply === 'boolean' ? body.autoAtReply : undefined,
@@ -462,7 +462,7 @@ export async function handleQQRoutes(
       const result = await ctx.decisionGate.testConnectivity({
         providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
         model: typeof body.model === 'string' ? body.model : undefined,
-        timeoutMs: body.timeoutMs !== undefined ? Number(body.timeoutMs) : undefined,
+        timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : undefined,
       });
       ctx.sendJson(res, 200, result);
       return true;

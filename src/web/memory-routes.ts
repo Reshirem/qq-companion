@@ -71,7 +71,7 @@ export async function handleMemoryRoutes(
         typeof value === 'string' && value.trim() ? value.trim() : undefined;
       const qqForeground = trust.actor === 'foreground' && QQ_SCOPE.test(trust.sourceScope);
       const readScope = (value: unknown, recall: unknown, target?: string) => {
-        if (recall === undefined) {
+        if (recall == null) {
           const explicit = effectiveScope(value);
           if (explicit || !qqForeground) return explicit;
           return target && QQ_SCOPE.test(target) ? target : trust.sourceScope;
@@ -123,7 +123,7 @@ export async function handleMemoryRoutes(
         const body = await ctx.readJsonBody(req);
         const target = String(body.target ?? '').trim();
         const scope = readScope(body.scope, body.recallScope, target);
-        if (external || body.recallScope !== undefined) {
+        if (external || body.recallScope != null) {
           const info = parseMemoryTarget(target);
           if (info.kind === 'self') throw new Error('场合查询不能访问私人自我记忆');
           if (info.kind === 'scope' && info.scopeKey !== scope) throw new Error('目标场合与查询范围不一致');
@@ -148,7 +148,7 @@ export async function handleMemoryRoutes(
           query: String(body.query ?? ''),
           scope,
           kind,
-          limit: body.limit !== undefined ? Number(body.limit) : undefined,
+          limit: body.limit != null ? Number(body.limit) : undefined,
           bypassEnabled: !external && body.admin === true,
         });
         ctx.sendJson(res, 200, { ok: true, result });
@@ -158,7 +158,7 @@ export async function handleMemoryRoutes(
       if (req.method === 'POST' && pathname === '/api/memory/note') {
         const body = await ctx.readJsonBody(req);
         const target = String(body.target ?? '').trim();
-        if (body.recallScope !== undefined) throw new Error('recallScope 只用于读取记忆');
+        if (body.recallScope != null) throw new Error('recallScope 只用于读取记忆');
         const scope = effectiveScope(body.scope);
         if (external) {
           const { kind } = parseMemoryTarget(target);

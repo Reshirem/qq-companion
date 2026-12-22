@@ -1810,3 +1810,124 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('handleSystemRoutes ignores null optional fields while preserving suggestion review and approval contracts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-evo-null-routes-'));
+  const cfg = loadConfig(tmpDir);
+  const evoStore = new EvolutionStore(':memory:', tmpDir);
+  const lifeStore = new LifeStore(':memory:');
+  const evalStore = new EvalStore(':memory:');
+  const extensionRegistry = new ExtensionRegistry(path.join(tmpDir, 'extensions'));
+  const brainManager = new BrainManager({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    evalStore,
+    gitCommit: 'abc1234',
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    initialPrompt: { systemPrompt: 'sys', roleName: '测', coreBytes: 3, roleBytes: 0, coreOverBudget: false },
+  });
+  const evoRunner = new EvolutionRunner({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    brainManager,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    evolutionStore: evoStore,
+    lifeStore,
+    evalStore,
+  });
+
+  const callRoute = async (pathname: string, body: Record<string, unknown>, headers: Record<string, string> = {}) => {
+    let status = 0;
+    let payload: Record<string, unknown> = {};
+    await handleSystemRoutes(
+      { method: 'POST', headers } as unknown as IncomingMessage,
+      {} as unknown as ServerResponse,
+      new URL(`http://127.0.0.1:3200${pathname}`),
+      {
+        rootDir: tmpDir,
+        getConfig: () => cfg,
+        setConfig: () => {},
+        brainManager,
+        evalStore,
+        extensionRegistry,
+        evolutionStore: evoStore,
+        evolutionRunner: evoRunner,
+        onHotReload: async () => {},
+        readJsonBody: async () => body,
+        sendJson: (_r, s, data) => {
+          status = s;
+          payload = data as Record<string, unknown>;
+        },
+      },
+    );
+    return { status, payload };
+  };
+
+  try {
+    // 1. Self proposal with explicit null optional fields succeeds cleanly without coercing candidateId/priority to 0
+    const rNull = await callRoute('/api/evolution/goals', {
+      title: '空参立项正常入队',
+      kind: 'bugfix',
+      ideaOrigin: 'self',
+      proposalId: null,
+      decision: null,
+      candidateId: null,
+      priority: null,
+      evidence: 'Turn 43325 实查连续失败 3 次',
+    });
+    assert.equal(rNull.status, 200);
+    assert.equal((rNull.payload.goal as { id: number }).id, 1);
+    assert.equal((rNull.payload.goal as { priority: number }).priority, 6);
+
+    // 2. Legacy forced-all-params self report (proposalId=1, decision="adopt") creates new goal instead of 404 loop
+    const rForcedExisting = await callRoute(
+      '/api/evolution/goals',
+      {
+        title: '严格中转被迫填出最小整数与枚举时正常立项',
+        kind: 'bugfix',
+        ideaOrigin: 'self',
+        proposalId: 1,
+        decision: 'adopt',
+        candidateId: null,
+        priority: null,
+        evidence: 'Turn 43333 连续 22 次被迫填 proposalId=1',
+      },
+      { 'x-qqc-actor': 'foreground', 'x-qqc-trust': 'external', 'x-qqc-scope': 'group:906759656' },
+    );
+    assert.equal(rForcedExisting.status, 200);
+    assert.equal((rForcedExisting.payload.goal as { id: number }).id, 2);
+
+    // 3. Genuine invalid review still returns 404
+    const rInvalidReview = await callRoute('/api/evolution/goals', {
+      proposalId: 9999,
+      decision: 'adopt',
+      assessment: '复核不存在编号',
+      evidence: '核查记录',
+    });
+    assert.equal(rInvalidReview.status, 404);
+
+    // 4. evo_checkpoint / evo_goal_update with null optional numbers do not coerce null to 0
+    const rUpdate = await callRoute('/api/evolution/goals/update', {
+      id: 1,
+      priority: null,
+      progressNote: '保持原优先级',
+    });
+    assert.equal(rUpdate.status, 200);
+    assert.equal((rUpdate.payload.goal as { priority: number }).priority, 6);
+
+    const rCp = await callRoute('/api/evolution/checkpoint', {
+      goalId: 1,
+      progressNote: '记录检查点',
+      pace: 'idle',
+      waitMinutes: null,
+    });
+    assert.equal(rCp.status, 200);
+  } finally {
+    evoRunner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -200,6 +200,204 @@ export function normalizeBaseUrlForWireApi(rawUrl: string, wireApi: ProviderWire
   return clean;
 }
 
+function isJsonSchemaRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function schemaAllowsNull(schema: unknown): boolean {
+  if (!isJsonSchemaRecord(schema)) return false;
+  if (schema.type === 'null' || (Array.isArray(schema.type) && schema.type.includes('null'))) {
+    return true;
+  }
+  if (schema.const === null || (Array.isArray(schema.enum) && schema.enum.includes(null))) {
+    return true;
+  }
+  for (const key of ['anyOf', 'oneOf'] as const) {
+    const variants = schema[key];
+    if (Array.isArray(variants) && variants.some((v) => schemaAllowsNull(v))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function wrapSchemaWithNull(schema: Record<string, unknown>): Record<string, unknown> {
+  if (schemaAllowsNull(schema)) return schema;
+  if (Array.isArray(schema.anyOf)) {
+    return { ...schema, anyOf: [...schema.anyOf, { type: 'null' }] };
+  }
+  if (Array.isArray(schema.oneOf)) {
+    return { ...schema, oneOf: [...schema.oneOf, { type: 'null' }] };
+  }
+  return { anyOf: [schema, { type: 'null' }] };
+}
+
+/**
+ * Recursively allows `null` on every non-required property in a JSON Schema without mutating
+ * the original schema or inflating `required`. Upstream relays that force all `properties` into
+ * OpenAI/Codex strict `required` arrays can then emit `null` for omitted optional parameters
+ * instead of fabricating minimum integers, enums, or sub-objects.
+ */
+export function makeOpenAiOptionalPropsNullable(schema: unknown): unknown {
+  if (!isJsonSchemaRecord(schema)) return schema;
+  const out: Record<string, unknown> = { ...schema };
+
+  if (isJsonSchemaRecord(out.items)) {
+    out.items = makeOpenAiOptionalPropsNullable(out.items);
+  } else if (Array.isArray(out.items)) {
+    out.items = out.items.map((item) => makeOpenAiOptionalPropsNullable(item));
+  }
+
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+    if (Array.isArray(out[key])) {
+      out[key] = (out[key] as unknown[]).map((variant) => makeOpenAiOptionalPropsNullable(variant));
+    }
+  }
+
+  if (isJsonSchemaRecord(out.properties)) {
+    const required = new Set(
+      Array.isArray(out.required) ? out.required.filter((k): k is string => typeof k === 'string') : [],
+    );
+    const nextProps: Record<string, unknown> = {};
+    for (const [propName, propSchema] of Object.entries(out.properties)) {
+      const transformed = makeOpenAiOptionalPropsNullable(propSchema);
+      if (!required.has(propName) && isJsonSchemaRecord(transformed) && !schemaAllowsNull(transformed)) {
+        nextProps[propName] = wrapSchemaWithNull(transformed);
+      } else {
+        nextProps[propName] = transformed;
+      }
+    }
+    out.properties = nextProps;
+  }
+
+  return out;
+}
+
+function patchOpenAiToolEntry(tool: unknown): unknown {
+  if (!isJsonSchemaRecord(tool)) return tool;
+  if (tool.type === 'function' && isJsonSchemaRecord(tool.function) && isJsonSchemaRecord(tool.function.parameters)) {
+    return {
+      ...tool,
+      function: {
+        ...tool.function,
+        parameters: makeOpenAiOptionalPropsNullable(tool.function.parameters),
+      },
+    };
+  }
+  if (tool.type === 'function' && isJsonSchemaRecord(tool.parameters)) {
+    return {
+      ...tool,
+      parameters: makeOpenAiOptionalPropsNullable(tool.parameters),
+    };
+  }
+  return tool;
+}
+
+export function patchOpenAiPayloadToolSchemas(payload: unknown): unknown {
+  if (!isJsonSchemaRecord(payload)) return payload;
+  let changed = false;
+  const next: Record<string, unknown> = { ...payload };
+
+  if (Array.isArray(payload.tools)) {
+    next.tools = payload.tools.map(patchOpenAiToolEntry);
+    changed = true;
+  }
+
+  if (Array.isArray(payload.input)) {
+    let inputChanged = false;
+    const nextInput = payload.input.map((item) => {
+      if (
+        isJsonSchemaRecord(item) &&
+        (item.type === 'additional_tools' || item.type === 'tool_search_output') &&
+        Array.isArray(item.tools)
+      ) {
+        inputChanged = true;
+        return { ...item, tools: item.tools.map(patchOpenAiToolEntry) };
+      }
+      return item;
+    });
+    if (inputChanged) {
+      next.input = nextInput;
+      changed = true;
+    }
+  }
+
+  return changed ? next : payload;
+}
+
+function schemaMatchesArray(schema: Record<string, unknown>): boolean {
+  if (schema.type === 'array' || (Array.isArray(schema.type) && schema.type.includes('array'))) return true;
+  return schema.items !== undefined;
+}
+
+function schemaMatchesObject(schema: Record<string, unknown>): boolean {
+  if (schema.type === 'object' || (Array.isArray(schema.type) && schema.type.includes('object'))) return true;
+  return isJsonSchemaRecord(schema.properties);
+}
+
+/**
+ * Recursively strips `null` values from non-required object properties whose original JSON Schema
+ * does not explicitly accept `null`. Preserves `null` on required properties and leaves free-form
+ * dictionary objects (without `properties`, e.g. `arkJson`) intact.
+ */
+export function stripNullOptionalArgs<T = unknown>(schema: unknown, value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (!isJsonSchemaRecord(schema)) {
+    return value;
+  }
+
+  const unionVariants: Record<string, unknown>[] = [];
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+    if (Array.isArray(schema[key])) {
+      for (const v of schema[key] as unknown[]) {
+        if (isJsonSchemaRecord(v)) unionVariants.push(v);
+      }
+    }
+  }
+
+  if (Array.isArray(value)) {
+    let itemSchema: unknown = isJsonSchemaRecord(schema.items) ? schema.items : undefined;
+    if (!itemSchema && unionVariants.length > 0) {
+      const arrVariant = unionVariants.find(schemaMatchesArray);
+      if (arrVariant && isJsonSchemaRecord(arrVariant.items)) {
+        itemSchema = arrVariant.items;
+      }
+    }
+    if (!itemSchema) return value;
+    return value.map((elem) => stripNullOptionalArgs(itemSchema, elem)) as unknown as T;
+  }
+
+  let objectSchema: Record<string, unknown> | undefined = isJsonSchemaRecord(schema.properties)
+    ? schema
+    : undefined;
+  if (!objectSchema && unionVariants.length > 0) {
+    objectSchema =
+      unionVariants.find((v) => isJsonSchemaRecord(v.properties)) ?? unionVariants.find(schemaMatchesObject);
+  }
+  if (!objectSchema || !isJsonSchemaRecord(objectSchema.properties)) {
+    return value;
+  }
+
+  const props = objectSchema.properties;
+  const required = new Set(
+    Array.isArray(objectSchema.required)
+      ? objectSchema.required.filter((k): k is string => typeof k === 'string')
+      : [],
+  );
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const propSchema = props[k];
+    if (v === null && !required.has(k) && !schemaAllowsNull(propSchema)) {
+      continue;
+    }
+    out[k] = propSchema !== undefined ? stripNullOptionalArgs(propSchema, v) : v;
+  }
+  return out as T;
+}
+
 export function resolvePiModelAndStream(
   provider: LlmProviderConfig,
   modelId: string,
@@ -208,9 +406,23 @@ export function resolvePiModelAndStream(
 ): { model: Model<Api>; streamFn: StreamFn } {
   const trimmedModel = String(modelId ?? '').trim();
   const wrapFetch = (baseStream: StreamFn): StreamFn => {
-    if (!fetchImpl) return baseStream;
-    return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
-      baseStream(model, context, { ...options, fetch: fetchImpl });
+    return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => {
+      const isOpenAiWire = model.api === 'openai-completions' || model.api === 'openai-responses';
+      const callerOnPayload = options?.onPayload;
+      const onPayload = isOpenAiWire
+        ? async (payload: unknown, m: Model<Api>) => {
+            const patched = patchOpenAiPayloadToolSchemas(payload);
+            if (!callerOnPayload) return patched;
+            const afterCaller = await callerOnPayload(patched, m);
+            return afterCaller !== undefined ? afterCaller : patched;
+          }
+        : callerOnPayload;
+      return baseStream(model, context, {
+        ...options,
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+        ...(onPayload ? { onPayload } : {}),
+      });
+    };
   };
 
   if (provider.preset === 'opencode-go' || provider.preset === 'opencode-console') {
@@ -623,8 +835,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           label: def.label,
           description: def.description,
           parameters: def.parameters,
+          prepareArguments: (raw) => stripNullOptionalArgs(def.parameters, raw),
           execute: async (_callId, params, signal) => {
-            const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+            const cleaned = stripNullOptionalArgs(def.parameters, params);
+            const args = cleaned && typeof cleaned === 'object' ? (cleaned as Record<string, unknown>) : {};
             return this.executeHostTool(def.name, args, trustTier, signal);
           },
         });
@@ -647,13 +861,16 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         if (!preCheck.allowed) continue;
       }
 
+      const rawSchema = mapped.spec.inputSchema || { type: 'object', properties: {} };
       out.push({
         name: toolName,
         label: toolName,
         description: mapped.spec.description,
-        parameters: mapped.spec.inputSchema || { type: 'object', properties: {} },
+        parameters: rawSchema,
+        prepareArguments: (raw) => stripNullOptionalArgs(rawSchema, raw),
         execute: async (_callId, params, signal) => {
-          const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+          const cleaned = stripNullOptionalArgs(rawSchema, params);
+          const args = cleaned && typeof cleaned === 'object' ? (cleaned as Record<string, unknown>) : {};
           const decision = evaluateToolTrust({
             rootDir: this.opts.rootDir,
             workspaceDir: scratchDir,

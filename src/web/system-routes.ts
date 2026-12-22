@@ -562,7 +562,8 @@ export async function handleSystemRoutes(
       }
       return true;
     }
-    const candidateId = body.candidateId === undefined ? undefined : Number(body.candidateId);
+    const hasCandidateId = body.candidateId !== undefined && body.candidateId !== null && String(body.candidateId).trim() !== '';
+    const candidateId = hasCandidateId ? Number(body.candidateId) : undefined;
     if (candidateId !== undefined && (!['webui', 'free_solo'].includes(trust.actor) || trust.trustTier !== 'trusted' || !Number.isSafeInteger(candidateId) || candidateId <= 0)) {
       ctx.sendJson(res, 403, { error: '只有受信任回合可以关联已采纳的生活候选' });
       return true;
@@ -613,7 +614,7 @@ export async function handleSystemRoutes(
         trustOrigin: candidate?.trustOrigin ?? trust.trustTier,
         sourceScope: candidate?.sourceScope ?? trust.sourceScope,
         candidateId,
-        priority: body.priority !== undefined ? Number(body.priority) : undefined,
+        priority: body.priority != null ? Number(body.priority) : undefined,
         hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
         nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
       });
@@ -645,7 +646,7 @@ export async function handleSystemRoutes(
     }
     const updated = ctx.evolutionStore.updateGoal(id, {
       status: body.status as EvolutionGoalStatus | undefined,
-      priority: body.priority !== undefined ? Number(body.priority) : undefined,
+      priority: body.priority != null ? Number(body.priority) : undefined,
       hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : undefined,
       progressNote: typeof body.progressNote === 'string' ? body.progressNote : undefined,
       nextStep: typeof body.nextStep === 'string' ? body.nextStep : undefined,
@@ -666,7 +667,7 @@ export async function handleSystemRoutes(
       goalId: Number(body.goalId),
       mode: (body.mode === 'hot_reload' ? 'hot_reload' : 'worktree') as EvolutionRunMode,
       acceptanceCriteria: String(body.acceptanceCriteria ?? ''),
-      observationMinTurns: body.observationMinTurns !== undefined ? Number(body.observationMinTurns) : undefined,
+      observationMinTurns: body.observationMinTurns != null ? Number(body.observationMinTurns) : undefined,
       observationProfile: ['life', 'relationship', 'runtime'].includes(String(body.observationProfile))
         ? String(body.observationProfile) as EvolutionObservationProfile : undefined,
     });
@@ -693,7 +694,7 @@ export async function handleSystemRoutes(
       }
     }
     const pace = body.pace === 'continue' || body.pace === 'wait' || body.pace === 'idle' ? body.pace : null;
-    const waitMinutes = body.waitMinutes !== undefined ? Number(body.waitMinutes) : undefined;
+    const waitMinutes = body.waitMinutes != null ? Number(body.waitMinutes) : undefined;
     const paceReason =
       typeof body.paceReason === 'string' && body.paceReason.trim()
         ? body.paceReason.trim()
@@ -728,7 +729,7 @@ export async function handleSystemRoutes(
       decision,
       evidence: String(body.evidence ?? ''),
       regression: String(body.regression || ''),
-      extendHours: body.extendHours !== undefined ? Number(body.extendHours) : undefined,
+      extendHours: body.extendHours != null ? Number(body.extendHours) : undefined,
     });
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, result);

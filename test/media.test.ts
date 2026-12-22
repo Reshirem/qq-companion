@@ -27,6 +27,7 @@ import { MarketStickerStore, parseMarketPackReference } from '../src/qq/market-s
 import { createMediaReferences } from '../src/qq/media-refs.ts';
 import type { QQSegment, RawQQMessage } from '../src/qq/model-view.ts';
 import { openNativeReminders } from '../src/qq/native-reminders.ts';
+import { handleMediaRoutes } from '../src/web/media-routes.ts';
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -688,4 +689,179 @@ test('MarketStickerStore installs, searches, edits, reads bytes, and removes pur
   assert.equal(store.removePack('249046'), true);
   assert.equal(store.listInstalledPacks().length, 0);
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('QQMediaService treats full-frame 0,0,1,1 crop as uncropped for preview and handleMediaRoutes does not coerce null optional numbers to 0', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-media-crop-'));
+  const baseCfg = loadConfig(tmpDir);
+  const cfg = {
+    ...baseCfg,
+    qq: { ...baseCfg.qq, enabled: true, allow: { private: ['20002'], groups: ['88888'] } },
+  };
+
+  class CropFakeTransport extends EventEmitter implements QQTransportLike {
+    account = '10001';
+    health = {
+      mode: 'native' as const,
+      connected: true,
+      readerReady: true,
+      accountOnline: true,
+      hint: '',
+      readerError: '',
+      eventError: '',
+      lastPacketAt: 0,
+    };
+    async connect(): Promise<void> {}
+    close(): void {}
+    async getGroupList() { return [{ group_id: '88888', group_name: '测试群' }]; }
+    async getFriendList() { return []; }
+    async getHistory(): Promise<RawQQMessage[]> {
+      return [
+        {
+          message_id: '9001',
+          time: 1_750_000_100,
+          message_type: 'group',
+          group_id: '88888',
+          user_id: '20002',
+          sender: { user_id: '20002', nickname: '群友' },
+          message: [
+            {
+              type: 'card',
+              data: {
+                data: JSON.stringify({
+                  app: 'com.tencent.structmsg',
+                  view: 'news',
+                  meta: {
+                    news: {
+                      tag: '测试卡片',
+                      title: '带封面的卡片',
+                      preview: 'https://img.example.com/test.png',
+                      jumpUrl: 'https://example.com/post',
+                    },
+                  },
+                }),
+              },
+            },
+          ],
+        },
+      ];
+    }
+    async catchup() { return { events: [], next: null }; }
+    async sendMessage() { return { message_id: '9002' }; }
+    async sendPoke() { return { ok: true }; }
+    async getGroupMemberList() { return []; }
+    async getForwardMsg() { return { messages: [] }; }
+    async sendGroupForwardMsg() { return { message_id: '9003' }; }
+    async sendPrivateForwardMsg() { return { message_id: '9004' }; }
+    async listFriendRequests() { return []; }
+    async handleFriendRequest() { return { ok: true }; }
+    async listGroupInvites() { return []; }
+    async handleGroupInvite() { return { ok: true }; }
+  }
+
+  const transport = new CropFakeTransport();
+  const channel = new QQChannel({
+    rootDir: tmpDir,
+    getConfig: () => cfg,
+    getSecrets: () => [],
+    transport,
+    openReminders: () => openNativeReminders(':memory:'),
+  });
+  await channel.start();
+  transport.emit('open');
+  const stickers = new MarketStickerStore({ rootDir: tmpDir });
+  const mediaSvc = new QQMediaService({
+    channel,
+    marketStickers: stickers,
+    fetchImpl: (async () =>
+      new Response(new Uint8Array(TINY_PNG), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      })) as typeof fetch,
+  });
+
+  try {
+    const listed = await mediaSvc.getMessageImages({ key: 'group:88888', messageId: 'id:9001' });
+    assert.equal(listed.images.length, 1);
+    const imageRef = listed.images[0]!.imageRef!;
+    assert.ok(imageRef.startsWith('qqimg:'));
+
+    const previewFull = await mediaSvc.getImageDetail({
+      key: 'group:88888',
+      imageRef,
+      quality: 'preview',
+      crop: { x: 0, y: 0, width: 1, height: 1 },
+    });
+    assert.equal(previewFull.images.length, 1);
+    assert.ok(previewFull.images[0]!.data);
+
+    await assert.rejects(
+      () =>
+        mediaSvc.getImageDetail({
+          key: 'group:88888',
+          imageRef,
+          quality: 'preview',
+          crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
+        }),
+      /crop 仅支持 quality=original/,
+    );
+
+    let capturedVideoParams: Record<string, unknown> | null = null;
+    let capturedScanParams: Record<string, unknown> | null = null;
+    const fakeMediaCtx = {
+      cardService: {
+        scanHistoryCards: async (p: Record<string, unknown>) => {
+          capturedScanParams = p;
+          return { scannedMessages: 0, templatesAdded: 0 };
+        },
+      },
+      mediaService: {
+        getMessageVideo: async (p: Record<string, unknown>) => {
+          capturedVideoParams = p;
+          return { ok: true };
+        },
+      },
+      marketStickers: stickers,
+      readJsonBody: async () => ({
+        key: 'group:88888',
+        messageId: null,
+        videoRef: 'qqvid:test',
+        startSec: null,
+        endSec: null,
+        frames: null,
+        days: null,
+        limit: null,
+      }),
+      sendJson: () => {},
+    };
+
+    await handleMediaRoutes(
+      { method: 'POST' } as never,
+      {} as never,
+      new URL('http://127.0.0.1:3200/api/qq/media/video'),
+      fakeMediaCtx as never,
+    );
+    assert.deepEqual(capturedVideoParams, {
+      key: 'group:88888',
+      messageId: undefined,
+      videoRef: 'qqvid:test',
+      startSec: undefined,
+      endSec: undefined,
+      frames: undefined,
+    });
+
+    await handleMediaRoutes(
+      { method: 'POST' } as never,
+      {} as never,
+      new URL('http://127.0.0.1:3200/api/qq/cards/scan'),
+      fakeMediaCtx as never,
+    );
+    assert.deepEqual(capturedScanParams, {
+      days: undefined,
+      limit: undefined,
+    });
+  } finally {
+    channel.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

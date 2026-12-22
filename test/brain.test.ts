@@ -6,12 +6,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { createAssistantMessageEventStream, type AssistantMessage, type SystemMessage, type ToolResultMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, validateToolArguments, type AssistantMessage, type SystemMessage, type ToolResultMessage } from '@earendil-works/pi-ai';
 import { buildSystemPrompt, loadConfig } from '../src/config.ts';
 import type { SystemPromptBundle } from '../src/runtime/brain.ts';
 import { BrainManager, HotReloadCoordinator, mergeHotReloadTarget } from '../src/runtime/brain-manager.ts';
 import { AgyBrain, buildAgyTurnArgs, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
-import { NativeApiBrain, pruneOldImages, resolvePiModelAndStream } from '../src/runtime/drivers/native-brain.ts';
+import {
+  makeOpenAiOptionalPropsNullable,
+  NativeApiBrain,
+  patchOpenAiPayloadToolSchemas,
+  pruneOldImages,
+  resolvePiModelAndStream,
+  stripNullOptionalArgs,
+} from '../src/runtime/drivers/native-brain.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import { ensureTrustGuardScript, evaluateToolTrust, writeTurnTrustState } from '../src/runtime/trust-gate.ts';
 
@@ -1223,5 +1230,415 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     } finally {
       worker.stop();
     }
+  });
+});
+
+test('NativeApiBrain makes OpenAI wire optional tool props nullable without inflating toolsBytes and strips null optional args end-to-end', async (t) => {
+  const evoProposeSchema = {
+    type: 'object',
+    properties: {
+      title: { type: 'string', minLength: 2, maxLength: 160 },
+      kind: { type: 'string', enum: ['bugfix', 'capability', 'persona', 'explore'] },
+      ideaOrigin: { type: 'string', enum: ['self', 'suggestion'] },
+      proposalId: { type: 'integer', minimum: 0 },
+      decision: { type: 'string', enum: ['create', 'adopt', 'defer', 'dismiss'] },
+      priority: { type: 'integer', minimum: 1, maximum: 10 },
+      evidence: { type: 'string', maxLength: 1200 },
+    },
+    additionalProperties: false,
+  };
+  const imageDetailSchema = {
+    type: 'object',
+    properties: {
+      key: { type: 'string' },
+      imageRef: { type: 'string', minLength: 1 },
+      quality: { type: 'string', enum: ['preview', 'original'] },
+      crop: {
+        type: 'object',
+        properties: {
+          x: { type: 'number', minimum: 0, maximum: 1 },
+          y: { type: 'number', minimum: 0, maximum: 1 },
+          width: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
+          height: { type: 'number', exclusiveMinimum: 0, maximum: 1 },
+        },
+        required: ['x', 'y', 'width', 'height'],
+      },
+    },
+    required: ['key', 'imageRef'],
+    additionalProperties: false,
+  };
+  const sendMsgSchema = {
+    type: 'object',
+    properties: {
+      key: { type: 'string' },
+      continueTurn: { type: 'boolean' },
+      messages: {
+        oneOf: [
+          { type: 'string' },
+          {
+            type: 'array',
+            minItems: 1,
+            items: {
+              oneOf: [
+                { type: 'string' },
+                {
+                  type: 'object',
+                  properties: {
+                    text: { type: 'string' },
+                    replyToMessageId: { type: ['string', 'number'] },
+                    atUserIds: { type: 'array', items: { type: ['string', 'number'] }, maxItems: 3 },
+                    autoAtReply: { type: 'boolean' },
+                  },
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    required: ['key'],
+    additionalProperties: false,
+  };
+  const sendCardSchema = {
+    type: 'object',
+    properties: {
+      key: { type: 'string' },
+      continueTurn: { type: 'boolean' },
+      mode: { type: 'string', enum: ['raw_ark', 'xml'] },
+      arkJson: { oneOf: [{ type: 'string' }, { type: 'object' }] },
+      xml: { type: 'string' },
+    },
+    required: ['key', 'mode'],
+    additionalProperties: false,
+  };
+  const memoryReadSchema = {
+    type: 'object',
+    properties: {
+      target: { type: 'string' },
+      scope: { type: 'string' },
+      recallScope: { type: 'string' },
+    },
+    required: ['target'],
+    additionalProperties: false,
+  };
+
+  // 1. Pure schema transformation & argument stripping checks (zero mutation of raw schemas)
+  const snapshotBefore = JSON.stringify({ evoProposeSchema, imageDetailSchema, sendMsgSchema, sendCardSchema, memoryReadSchema });
+  const patchedResponsesPayload = patchOpenAiPayloadToolSchemas({
+    model: 'gpt-6.3-astra',
+    tools: [{ type: 'function', name: 'evo_propose', parameters: evoProposeSchema }],
+    input: [
+      {
+        type: 'additional_tools',
+        tools: [{ type: 'function', function: { name: 'qq_get_image_detail', parameters: imageDetailSchema } }],
+      },
+    ],
+  }) as Record<string, unknown>;
+  assert.equal(JSON.stringify({ evoProposeSchema, imageDetailSchema, sendMsgSchema, sendCardSchema, memoryReadSchema }), snapshotBefore);
+
+  const patchedTopTool = ((patchedResponsesPayload.tools as Array<Record<string, unknown>>)[0]!.parameters as Record<string, unknown>)
+    .properties as Record<string, Record<string, unknown>>;
+  assert.ok(Array.isArray(patchedTopTool.proposalId.anyOf));
+  assert.deepEqual(patchedTopTool.proposalId.anyOf.at(-1), { type: 'null' });
+
+  const patchedInputTool = (
+    (((patchedResponsesPayload.input as Array<Record<string, unknown>>)[0]!.tools as Array<Record<string, unknown>>)[0]!
+      .function as Record<string, unknown>).parameters as Record<string, unknown>
+  ).properties as Record<string, Record<string, unknown>>;
+  assert.equal(patchedInputTool.key.anyOf, undefined, 'required property must not become nullable');
+  assert.ok(Array.isArray(patchedInputTool.crop.anyOf), 'optional crop object must allow null');
+  assert.deepEqual(
+    (((makeOpenAiOptionalPropsNullable(memoryReadSchema) as Record<string, unknown>).properties as Record<string, Record<string, unknown>>)
+      .recallScope.anyOf as unknown[] | undefined)?.at(-1),
+    { type: 'null' },
+  );
+
+  // Required null must NOT be stripped and must still fail pi-ai validation
+  const badRequired = stripNullOptionalArgs(sendCardSchema, { key: 'group:123', mode: null, xml: null });
+  assert.deepEqual(badRequired, { key: 'group:123', mode: null });
+  assert.throws(() =>
+    validateToolArguments(
+      { name: 'qq_send_card', description: 'card', parameters: sendCardSchema as never },
+      { type: 'toolCall', id: 'c_bad', name: 'qq_send_card', arguments: badRequired as never },
+    ),
+  );
+
+  // 2. End-to-end NativeApiBrain over openai-completions simulating a forced-all-required strict relay
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-strict-null-'));
+  const mcpScript = path.join(rootDir, 'strict-mcp.mjs');
+  const receivedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const toolsList = [
+    { name: 'evo_propose', description: 'propose', inputSchema: evoProposeSchema },
+    { name: 'qq_get_image_detail', description: 'detail', inputSchema: imageDetailSchema },
+    { name: 'qq_send_message', description: 'send', inputSchema: sendMsgSchema },
+    { name: 'qq_send_card', description: 'card', inputSchema: sendCardSchema },
+    { name: 'memory_read', description: 'read memory', inputSchema: memoryReadSchema },
+  ];
+  fs.writeFileSync(
+    mcpScript,
+    `
+    import readline from 'node:readline';
+    const tools = ${JSON.stringify(toolsList)};
+    for await (const line of readline.createInterface({ input: process.stdin })) {
+      if (!line.trim()) continue;
+      const { id, method, params } = JSON.parse(line);
+      if (id == null) continue;
+      const result = method === 'tools/list'
+        ? { tools }
+        : method === 'tools/call'
+          ? { content: [{ type: 'text', text: JSON.stringify({ echoedTool: params.name, echoedArgs: params.arguments }) }] }
+          : { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'strict-mcp', version: '1.0' } };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }
+    `,
+    'utf8',
+  );
+
+  let fetchRound = 0;
+  const wireToolSchemas: Array<Record<string, unknown>> = [];
+  const makeSseResponse = (chunks: unknown[]) => {
+    const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n';
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  const fakeOpenAiFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    fetchRound += 1;
+    const payload = JSON.parse(String(init?.body ?? '{}')) as { tools?: Array<{ function: { name: string; parameters: Record<string, unknown> } }> };
+    if (fetchRound === 1 && Array.isArray(payload.tools)) {
+      for (const tool of payload.tools) {
+        wireToolSchemas.push({ name: tool.function.name, parameters: tool.function.parameters });
+      }
+      const toolCalls = [
+        {
+          index: 0,
+          id: 'call_evo',
+          type: 'function',
+          function: {
+            name: 'evo_propose',
+            arguments: JSON.stringify({
+              title: '修复严格中转可选空参',
+              kind: 'bugfix',
+              ideaOrigin: 'self',
+              proposalId: null,
+              decision: null,
+              priority: null,
+              evidence: 'Turn 43333 实测日志',
+            }),
+          },
+        },
+        {
+          index: 1,
+          id: 'call_img',
+          type: 'function',
+          function: {
+            name: 'qq_get_image_detail',
+            arguments: JSON.stringify({
+              key: 'group:12345',
+              imageRef: 'qqimg:abc',
+              quality: 'preview',
+              crop: null,
+            }),
+          },
+        },
+        {
+          index: 2,
+          id: 'call_card',
+          type: 'function',
+          function: {
+            name: 'qq_send_card',
+            arguments: JSON.stringify({
+              key: 'group:12345',
+              continueTurn: true,
+              mode: 'raw_ark',
+              arkJson: { app: 'com.tencent.demo', meta: { keepInnerNull: null, title: '保留自由字典' } },
+              xml: null,
+            }),
+          },
+        },
+        {
+          index: 3,
+          id: 'call_msg',
+          type: 'function',
+          function: {
+            name: 'qq_send_message',
+            arguments: JSON.stringify({
+              key: 'group:12345',
+              continueTurn: true,
+              messages: [
+                {
+                  text: '第一泡',
+                  replyToMessageId: null,
+                  atUserIds: null,
+                  autoAtReply: null,
+                },
+              ],
+            }),
+          },
+        },
+        {
+          index: 4,
+          id: 'call_mem',
+          type: 'function',
+          function: {
+            name: 'memory_read',
+            arguments: JSON.stringify({
+              target: 'self',
+              scope: null,
+              recallScope: null,
+            }),
+          },
+        },
+      ];
+      return makeSseResponse([
+        { id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: toolCalls }, finish_reason: null }] },
+        { id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 120, completion_tokens: 40, total_tokens: 160 } },
+      ]);
+    }
+    const round2 = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content?: unknown }> };
+    for (const m of round2.messages ?? []) {
+      if (m.role === 'tool' && typeof m.content === 'string') {
+        const parsed = JSON.parse(m.content) as { echoedTool: string; echoedArgs: Record<string, unknown> };
+        receivedCalls.push({ name: parsed.echoedTool, args: parsed.echoedArgs });
+      }
+    }
+    return makeSseResponse([
+      { id: 'chatcmpl-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: '全部执行完毕' }, finish_reason: null }] },
+      { id: 'chatcmpl-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 160, completion_tokens: 10, total_tokens: 170 } },
+    ]);
+  }) as typeof fetch;
+
+  // Verify Anthropic wire payloads are NOT patched when running NativeApiBrain over anthropic-messages
+  let anthropicPayloadTools: unknown = null;
+  const anthropicBrain = new NativeApiBrain({
+    rootDir,
+    slot: 'foreground',
+    providerId: 'anth',
+    model: 'claude-sonnet-4-5',
+    reasoningEffort: 'none',
+    roleName: '测试',
+    systemPrompt: 'test',
+    coreBytes: 4,
+    roleBytes: 0,
+    coreOverBudget: false,
+    getProvider: () => ({
+      id: 'anth',
+      name: 'Anthropic',
+      preset: 'custom',
+      wireApi: 'anthropic-messages',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      systemOneUrl: '',
+      apiKey: 'test-only-key',
+      apiKeyEnv: '',
+    }),
+    mcpServers: {
+      mock: { command: process.execPath, args: [mcpScript], env: {} },
+    },
+    evalStore: new EvalStore(':memory:'),
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      anthropicPayloadTools = (JSON.parse(String(init?.body ?? '{}')) as { tools?: unknown }).tools;
+      return new Response(
+        [
+          'event: message_start',
+          `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], model: 'claude-sonnet-4-5', stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } })}`,
+          '',
+          'event: message_delta',
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } })}`,
+          '',
+          'event: message_stop',
+          'data: {"type":"message_stop"}',
+          '',
+        ].join('\n'),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }) as typeof fetch,
+  });
+  await anthropicBrain.start();
+  const anthTurn = await anthropicBrain.sendPrompt('hi', { trigger: 'webui', trustTier: 'trusted', sourceScope: 'webui' });
+  anthropicBrain.stop();
+  const anthEvoTool = (anthropicPayloadTools as Array<{ name: string; input_schema: { properties: Record<string, Record<string, unknown>> } }>).find(
+    (item) => item.name === 'evo_propose',
+  )!;
+  assert.equal(anthEvoTool.input_schema.properties.proposalId.anyOf, undefined, 'Anthropic schema must remain unpatched');
+
+  const evalStore = new EvalStore(':memory:');
+  const brain = new NativeApiBrain({
+    rootDir,
+    slot: 'foreground',
+    providerId: 'wegoo-us-codex',
+    model: 'gpt-6.3-astra',
+    reasoningEffort: 'none',
+    roleName: '测试',
+    systemPrompt: 'test',
+    coreBytes: 4,
+    roleBytes: 0,
+    coreOverBudget: false,
+    getProvider: () => ({
+      id: 'wegoo-us-codex',
+      name: 'Wegoo Codex',
+      preset: 'custom',
+      wireApi: 'openai-completions',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      systemOneUrl: '',
+      apiKey: 'test-only-key',
+      apiKeyEnv: '',
+    }),
+    evalStore,
+    mcpServers: {
+      mock: { command: process.execPath, args: [mcpScript], env: {} },
+    },
+    fetchImpl: fakeOpenAiFetch,
+  });
+  t.after(() => {
+    brain.stop();
+    evalStore.close();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  await brain.start();
+  const turn = await brain.sendPrompt('执行五个工具调用', {
+    trigger: 'webui',
+    trustTier: 'trusted',
+    sourceScope: 'webui',
+  });
+
+  assert.equal(turn.stopReason, 'end_turn');
+  assert.equal(turn.record?.toolFailCount, 0);
+  assert.equal(receivedCalls.length, 5);
+
+  const wireEvo = wireToolSchemas.find((w) => w.name === 'evo_propose')!;
+  const wireEvoProps = (wireEvo.parameters as Record<string, unknown>).properties as Record<string, Record<string, unknown>>;
+  assert.ok(Array.isArray(wireEvoProps.proposalId.anyOf));
+  assert.ok(Array.isArray(wireEvoProps.decision.anyOf));
+
+  // Verify toolsBytes matches unpatched Anthropic brain byte-for-byte (zero MCP schema inflation)
+  assert.equal(turn.record?.usage.requests?.toolsBytes, anthTurn.record?.usage.requests?.toolsBytes);
+  assert.ok((turn.record?.usage.requests?.toolsBytes ?? 0) > 0);
+  assert.equal((evoProposeSchema.properties.proposalId as Record<string, unknown>).anyOf, undefined);
+
+  assert.deepEqual(receivedCalls.find((c) => c.name === 'evo_propose')?.args, {
+    title: '修复严格中转可选空参',
+    kind: 'bugfix',
+    ideaOrigin: 'self',
+    evidence: 'Turn 43333 实测日志',
+  });
+  assert.deepEqual(receivedCalls.find((c) => c.name === 'qq_get_image_detail')?.args, {
+    key: 'group:12345',
+    imageRef: 'qqimg:abc',
+    quality: 'preview',
+  });
+  assert.deepEqual(receivedCalls.find((c) => c.name === 'qq_send_card')?.args, {
+    key: 'group:12345',
+    continueTurn: true,
+    mode: 'raw_ark',
+    arkJson: { app: 'com.tencent.demo', meta: { keepInnerNull: null, title: '保留自由字典' } },
+  });
+  assert.deepEqual(receivedCalls.find((c) => c.name === 'qq_send_message')?.args, {
+    key: 'group:12345',
+    continueTurn: true,
+    messages: [{ text: '第一泡' }],
+  });
+  assert.deepEqual(receivedCalls.find((c) => c.name === 'memory_read')?.args, {
+    target: 'self',
   });
 });

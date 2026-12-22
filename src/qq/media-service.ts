@@ -41,6 +41,11 @@ export interface ReturnedMediaImage {
 const MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_MESSAGE_IMAGES = 5;
 
+function isFullFrameCrop(crop: NormalizedCropRect | undefined): boolean {
+  if (!crop) return false;
+  return crop.x === 0 && crop.y === 0 && crop.width === 1 && crop.height === 1;
+}
+
 export class QQMediaService {
   private readonly channel: QQChannel;
   private readonly marketStickers: MarketStickerStore;
@@ -333,7 +338,8 @@ export class QQMediaService {
     const entry = this.imageRefs.resolve(params.imageRef, { account: host.getAccount(), key });
     if (!entry) throw new Error('imageRef 无效、已过期或不属于当前 QQ 会话');
     const quality = params.quality ?? 'original';
-    if (params.crop && quality !== 'original') throw new Error('crop 仅支持 quality=original');
+    const effectiveCrop = isFullFrameCrop(params.crop) ? undefined : params.crop;
+    if (effectiveCrop && quality !== 'original') throw new Error('crop 仅支持 quality=original');
 
     if (quality === 'preview') {
       const img = await this.resolveImagePreview(key, entry.media, entry.context, entry.index);
@@ -357,7 +363,7 @@ export class QQMediaService {
       rawBuf = fs.readFileSync(nativeRes.file);
     }
 
-    const detail = await prepareImageDetail(rawBuf, { crop: params.crop });
+    const detail = await prepareImageDetail(rawBuf, { crop: effectiveCrop });
     if (!detail.ok || !detail.buffer || !detail.mimeType) throw new Error(detail.error || '原图处理失败');
     return {
       key,

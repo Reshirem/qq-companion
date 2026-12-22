@@ -359,8 +359,8 @@ export async function handleLifeRoutes(
       return true;
     }
     const updated = ctx.lifeStore.updateState({
-      statusText: body.statusText !== undefined ? String(body.statusText ?? '') : undefined,
-      focus: body.focus !== undefined ? String(body.focus ?? '') : undefined,
+      statusText: body.statusText != null ? String(body.statusText) : undefined,
+      focus: body.focus != null ? String(body.focus) : undefined,
       updatedBy: actor === 'webui' || actor === 'foreground' ? actor : 'solo',
     });
     ctx.onLifeChange?.();
@@ -404,9 +404,9 @@ export async function handleLifeRoutes(
       try {
         const item = ctx.lifeStore.updateCandidate(id, {
           status,
-          rationale: body.rationale !== undefined ? String(body.rationale ?? '') : undefined,
-          nextStep: body.nextStep !== undefined ? String(body.nextStep ?? '') : undefined,
-          detail: body.detail !== undefined ? String(body.detail ?? '') : undefined,
+          rationale: body.rationale != null ? String(body.rationale) : undefined,
+          nextStep: body.nextStep != null ? String(body.nextStep) : undefined,
+          detail: body.detail != null ? String(body.detail) : undefined,
         }, { applyState: status === 'active', updatedBy: actor === 'free_solo' ? 'solo' : 'webui' });
         if (!item) {
           ctx.sendJson(res, 404, { error: `未找到候选 #${id}` });

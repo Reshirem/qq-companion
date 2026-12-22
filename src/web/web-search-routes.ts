@@ -117,7 +117,7 @@ export async function handleWebSearchRoutes(
     const body = await ctx.readJsonBody(req);
     const result = await ctx.webSearch.search({
       query: String(body.query ?? ''),
-      maxResults: body.maxResults !== undefined ? Number(body.maxResults) : undefined,
+      maxResults: body.maxResults != null ? Number(body.maxResults) : undefined,
       topic: body.topic === 'news' ? 'news' : 'general',
       timeRange: typeof body.timeRange === 'string' ? body.timeRange : undefined,
     });
@@ -129,7 +129,7 @@ export async function handleWebSearchRoutes(
     const body = await ctx.readJsonBody(req);
     const result = await ctx.webSearch.fetchPage({
       url: String(body.url ?? ''),
-      maxChars: body.maxChars !== undefined ? Number(body.maxChars) : undefined,
+      maxChars: body.maxChars != null ? Number(body.maxChars) : undefined,
     });
     ctx.sendJson(res, 200, { ok: true, result });
     return true;

@@ -140,8 +140,8 @@ export async function handleMediaRoutes(
     if (req.method === 'POST' && pathname === '/api/qq/cards/scan') {
       const body = await ctx.readJsonBody(req);
       const result = await ctx.cardService.scanHistoryCards({
-        days: body.days !== undefined ? Number(body.days) : undefined,
-        limit: body.limit !== undefined ? Number(body.limit) : undefined,
+        days: body.days != null ? Number(body.days) : undefined,
+        limit: body.limit != null ? Number(body.limit) : undefined,
       });
       ctx.sendJson(res, 200, { ok: true, ...result });
       return true;
@@ -174,7 +174,8 @@ export async function handleMediaRoutes(
       }
       ctx.sendJson(res, 200, await ctx.mediaService.sendImage({
         key: String(body.key ?? ''), path: String(body.path ?? ''), imageRef: String(body.imageRef ?? ''),
-        quality: String(body.quality ?? ''), replyToMessageId: body.replyToMessageId as string | number | undefined,
+        quality: String(body.quality ?? ''),
+        replyToMessageId: body.replyToMessageId != null ? (body.replyToMessageId as string | number) : undefined,
       }));
       return true;
     }
@@ -217,11 +218,11 @@ export async function handleMediaRoutes(
       const body = await ctx.readJsonBody(req);
       const data = await ctx.mediaService.getMessageVideo({
         key: String(body.key ?? ''),
-        messageId: body.messageId as string | number | undefined,
+        messageId: body.messageId != null ? (body.messageId as string | number) : undefined,
         videoRef: typeof body.videoRef === 'string' ? body.videoRef : undefined,
-        startSec: body.startSec !== undefined ? Number(body.startSec) : undefined,
-        endSec: body.endSec !== undefined ? Number(body.endSec) : undefined,
-        frames: body.frames !== undefined ? Number(body.frames) : undefined,
+        startSec: body.startSec != null ? Number(body.startSec) : undefined,
+        endSec: body.endSec != null ? Number(body.endSec) : undefined,
+        frames: body.frames != null ? Number(body.frames) : undefined,
       });
       ctx.sendJson(res, 200, data);
       return true;
@@ -261,7 +262,7 @@ export async function handleMediaRoutes(
       const data = await ctx.mediaService.sendMarketSticker({
         key: String(body.key ?? ''),
         stickerId: String(body.stickerId ?? ''),
-        replyToMessageId: body.replyToMessageId as string | number | undefined,
+        replyToMessageId: body.replyToMessageId != null ? (body.replyToMessageId as string | number) : undefined,
       });
       ctx.sendJson(res, 200, data);
       return true;
