@@ -254,7 +254,7 @@ export async function handleQQRoutes(
     }
     if (req.method === 'POST' && pathname === '/api/qq/send') {
       const body = await ctx.readJsonBody(req);
-      const allowedKeys = new Set(['key', 'messages', 'replyToMessageId', 'atUserIds', 'atUserId', 'autoAtReply']);
+      const allowedKeys = new Set(['key', 'messages', 'replyToMessageId', 'atUserIds', 'atUserId', 'autoAtReply', 'retryId']);
       const unknownKeys = Object.keys(body).filter((k) => !allowedKeys.has(k));
       if (unknownKeys.length) {
         ctx.sendJson(res, 400, { error: `不支持的发送参数：${unknownKeys.join(', ')}` });
@@ -262,6 +262,9 @@ export async function handleQQRoutes(
       }
       const confirm = actor === 'foreground' ? ctx.scheduler?.textReceipt?.(String(body.key ?? '')) : undefined;
       const data = await ctx.qqChannel.sendMessage({
+        sendTurn: actor === 'foreground' ? ctx.scheduler?.getSendTurn?.() : undefined,
+        retryId: body.retryId === undefined ? undefined : String(body.retryId),
+        onFirstReceipt: confirm,
         key: String(body.key ?? ''),
         messages: body.messages,
         replyToMessageId: body.replyToMessageId as string | number | undefined,
@@ -363,6 +366,10 @@ export async function handleQQRoutes(
     }
 
     const existing = cfg.llmProviders.providers.find((p) => p.id === id);
+    if (existing && body.createOnly === true) {
+      ctx.sendJson(res, 409, { error: '供应商 ID 已存在，请更换 ID 或选择已有供应商进行编辑' });
+      return true;
+    }
     const newApiKey = String(body.apiKey ?? '').trim();
     const clearApiKey = body.clearApiKey === true;
     const finalKey = clearApiKey ? '' : (newApiKey || existing?.apiKey || '');

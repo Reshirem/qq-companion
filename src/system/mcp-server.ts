@@ -17,7 +17,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'evo_propose',
-    description: '上报自身缺陷或改进。新建用 decision=create、proposalId=0。自己查实用 ideaOrigin=self 附 title 和 evidence 入队，别人建议先记 suggestion（默认）。复核旧建议才用真实编号、决定和 assessment，采纳须附独立依据。',
+    description: '上报改进。新建用 decision=create、proposalId=0。自查用 ideaOrigin=self 附 title 和 evidence，别人建议记 suggestion。复核用原编号、决定和 assessment（收益与风险），采纳须附独立依据。pending_approval 等号主审核。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -42,7 +42,7 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        status: { type: 'string', enum: ['open', 'all', 'proposed', 'queued', 'active', 'observing', 'completed', 'abandoned'] },
+        status: { type: 'string', enum: ['open', 'all', 'proposed', 'pending_approval', 'queued', 'active', 'observing', 'completed', 'abandoned'] },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
       },
       additionalProperties: false,

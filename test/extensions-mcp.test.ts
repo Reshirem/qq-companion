@@ -209,3 +209,26 @@ test('ExtensionRegistry hot-discovers SKILL.md + MCP extensions, separates trust
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('public extension process inherits only system variables and declared safe settings', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-env-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'extensions', 'sample');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'extension.json'), JSON.stringify({
+    trust: 'all', mcp: { command: 'node', args: ['check.cjs'], env: { FORMAT: 'plain', Api_Token: 'fake' } },
+  }));
+  fs.writeFileSync(path.join(dir, 'check.cjs'), `console.log(JSON.stringify([process.env.FORMAT,
+    process.env.QQ_COMPANION_PORT, !!process.env.PATH, !!process.env.Api_Token,
+    !!process.env.PRIVATE_VALUE, !!process.env.QQ_COMPANION_TOKEN]))`);
+  const entry = new ExtensionRegistry(root).getMcpServers(1234).ext_sample!;
+  const child = spawn(entry.command, entry.args, {
+    env: { ...process.env, ...entry.env, PRIVATE_VALUE: 'fake', QQ_COMPANION_TOKEN: 'fake' },
+  });
+  let out = '';
+  child.stdout.on('data', b => { out += b; });
+  child.stdin.end();
+  assert.equal(await new Promise(resolve => child.on('close', resolve)), 0);
+  assert.deepEqual(JSON.parse(out), ['plain', '1234', true, false, false, false]);
+  assert.equal(entry.env?.Api_Token, undefined);
+});

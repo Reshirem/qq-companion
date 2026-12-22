@@ -153,6 +153,8 @@ export class NativeQQ extends EventEmitter {
       : '';
     this.pipe = `\\\\.\\pipe\\qq-companion-${randomUUID()}`;
     this.token = randomUUID();
+    this.health.hint = this.environmentProblem('ntqq-probe') || this.health.hint;
+    this.health.readerError = this.environmentProblem('ntqq-reader');
   }
 
   private resolveEnvPaths(envName: 'ntqq-probe' | 'ntqq-reader'): { pythonExe: string; stateDir: string } {
@@ -164,6 +166,16 @@ export class NativeQQ extends EventEmitter {
       if (fs.existsSync(fbPy)) return { pythonExe: fbPy, stateDir: this.fallbackStateDir };
     }
     return { pythonExe: localPy, stateDir: localState };
+  }
+
+  private environmentProblem(name: 'ntqq-probe' | 'ntqq-reader'): string {
+    const { pythonExe, stateDir } = this.resolveEnvPaths(name);
+    const guide = '，请按 README 的「接入桌面 QQ」检查环境';
+    if (!fs.existsSync(pythonExe)) return '缺少 ' + name + ' 的 venv/Scripts/python.exe' + guide;
+    if (name === 'ntqq-reader' && !fs.existsSync(path.join(stateDir, name, 'ntqq_vfs.dll'))) {
+      return '缺少 ntqq-reader/ntqq_vfs.dll' + guide;
+    }
+    return '';
   }
 
   private spawnPython(envName: 'ntqq-probe' | 'ntqq-reader', script: string, args: string[] = []): ChildProcess {
@@ -196,7 +208,7 @@ export class NativeQQ extends EventEmitter {
     child.once('close', () => {
       this.loader = null;
       if (!this.socket && !this.closed) {
-        this.health.hint = last.trim().split('\n').at(-1) || '等待桌面 QQ 连接';
+        this.health.hint = this.environmentProblem('ntqq-probe') || last.trim().split('\n').at(-1) || '等待桌面 QQ 连接';
         this.scheduleRetry();
       }
     });
@@ -212,7 +224,10 @@ export class NativeQQ extends EventEmitter {
     this.retryTimer.unref();
   }
 
-  private startReader(hello: { account: string; pid: number; uid: string }): void {
+  private startReader(hello: { account: string; pid: number; uid: string }, attempt = 0): void {
+    const socket = this.socket;
+    if (!socket || this.closed || this.reader) return;
+    let readyAt: number | undefined;
     const child = this.spawnPython('ntqq-reader', 'ntqq_reader_service.py', [
       hello.account,
       String(hello.pid),
@@ -224,6 +239,7 @@ export class NativeQQ extends EventEmitter {
     child.on('error', (e) => { last = e.message; });
     const call = rpcStream(child.stdin!, child.stdout!, (packet) => {
       if (packet.ready && this.reader === child) {
+        readyAt ??= Date.now();
         this.read = call;
         this.health.readerReady = true;
         this.health.readerError = '';
@@ -237,11 +253,18 @@ export class NativeQQ extends EventEmitter {
       this.reader = null;
       this.mediaRoot = '';
       this.health.readerReady = false;
-      this.health.readerError = last.trim().split('\n').at(-1) || '只读连接已结束';
-      if (!this.closed && this.socket) {
-        this.readerRetry = setTimeout(() => this.startReader(hello), 30_000);
-        this.readerRetry.unref();
-      }
+      if (this.closed || this.socket !== socket) return;
+      const delays = [2, 5, 15, 30];
+      const index = readyAt !== undefined && Date.now() - readyAt >= 60_000 ? 0 : Math.min(attempt, delays.length - 1);
+      const seconds = delays[index];
+      const reason = this.environmentProblem('ntqq-reader') || last.trim().split('\n').at(-1) || '只读连接已结束';
+      this.health.readerError = reason + '，' + seconds + ' 秒后重试';
+      this.readerRetry = setTimeout(() => {
+        this.readerRetry = null;
+        if (this.socket === socket) this.startReader(hello, index + 1);
+      }, seconds * 1000);
+      this.readerRetry.unref();
+      this.emit('reader-offline');
     });
   }
 
@@ -293,6 +316,8 @@ export class NativeQQ extends EventEmitter {
       this.socket = null;
       this.call = null;
       if (this.readerRetry) clearTimeout(this.readerRetry);
+      this.readerRetry = null;
+      this.mediaRoot = '';
       this.reader?.kill();
       this.reader = null;
       this.read = null;
@@ -311,6 +336,8 @@ export class NativeQQ extends EventEmitter {
     this.closed = true;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.readerRetry) clearTimeout(this.readerRetry);
+    this.retryTimer = null;
+    this.readerRetry = null;
     this.loader?.kill();
     this.reader?.kill();
     this.socket?.destroy();

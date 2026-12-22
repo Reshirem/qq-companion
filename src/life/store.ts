@@ -52,6 +52,13 @@ export interface LifeRoutineStateRow {
   cursorId: number;
 }
 
+export interface MemoryPersonRetry {
+  afterUnixSec: number;
+  afterNativeId: string;
+  messageIds: string[];
+  speakerIds: string[];
+}
+
 export interface MemoryScopeCursorRow {
   sourceKey: string;
   lastUnixSec: number;
@@ -405,6 +412,15 @@ export class LifeStore {
         last_unix_sec INTEGER NOT NULL,
         last_native_id TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_person_retries (
+        source_key TEXT NOT NULL,
+        after_unix_sec INTEGER NOT NULL,
+        after_native_id TEXT NOT NULL,
+        message_ids TEXT NOT NULL,
+        speaker_ids TEXT NOT NULL,
+        PRIMARY KEY (source_key, after_unix_sec, after_native_id)
       );
 
       CREATE TABLE IF NOT EXISTS prompt_proposals (
@@ -1199,6 +1215,40 @@ export class LifeStore {
     const prev = this.getRoutineState(id);
     if (prev.cursorId > 0 || cursorId <= 0) return prev;
     return this.saveRoutineRun(id, { cursorId });
+  }
+
+  // Keep only references. A manual repair re-reads the original messages from QQ.
+  nextMemoryPersonRetry(sourceKey: string): MemoryPersonRetry | undefined {
+    // Rotate before accessing QQ so even missing evidence or a canceled attempt cannot starve the queue.
+    const row = this.db.prepare(`UPDATE memory_person_retries
+      SET rowid = (SELECT max(rowid) + 1 FROM memory_person_retries)
+      WHERE rowid = (SELECT rowid FROM memory_person_retries WHERE source_key = ? ORDER BY rowid LIMIT 1)
+      RETURNING *`).get(sourceKey);
+    if (!row) return undefined;
+    return {
+      afterUnixSec: Number(row.after_unix_sec), afterNativeId: String(row.after_native_id),
+      messageIds: JSON.parse(String(row.message_ids)), speakerIds: JSON.parse(String(row.speaker_ids)),
+    };
+  }
+
+  commitMemoryBatch(sourceKey: string, retry: MemoryPersonRetry, updateProgress: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const key = [sourceKey, retry.afterUnixSec, retry.afterNativeId];
+      if (retry.speakerIds.length) {
+        this.db.prepare(`INSERT OR REPLACE INTO memory_person_retries
+          (source_key, after_unix_sec, after_native_id, message_ids, speaker_ids) VALUES (?, ?, ?, ?, ?)`)
+          .run(...key, JSON.stringify(retry.messageIds), JSON.stringify(retry.speakerIds));
+      } else {
+        this.db.prepare(`DELETE FROM memory_person_retries
+          WHERE source_key = ? AND after_unix_sec = ? AND after_native_id = ?`).run(...key);
+      }
+      updateProgress();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   getMemoryScopeCursor(sourceKey: string): MemoryScopeCursorRow | null {

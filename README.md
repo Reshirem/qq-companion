@@ -17,8 +17,24 @@ npm start
 打开终端打印的本机控制台链接。默认地址为 `http://127.0.0.1:3200`，链接包含访问令牌，请勿转发。没有单独指定令牌时，运行时用 `state/console-token` 保存它。
 
 1. 在「设置 → 供应商」配置模型服务，再到「角色与主脑」选择角色和前台模型。`native` 直接使用 API。选用 `agy` 或 `grok` 时需在本机准备对应的 CLI。可以先在「对话」试聊。
-2. 接入 QQ 需要桌面 NTQQ、Python 3 和 `python -m pip install -r scripts/ntqq-requirements.txt`。在「设置 → QQ 通道」核对账号、号主和允许的会话范围，再启用通道。需要视频抽帧时将 `ffmpeg`、`ffprobe` 加入 PATH。
+2. 接入 QQ 前按下文准备两个 Python 环境。在「设置 → QQ 通道」核对账号、号主和允许的会话范围，再启用通道。需要视频抽帧时将 `ffmpeg`、`ffprobe` 加入 PATH。
 3. 在「生活 → 生活设置」选择委派模型和联系策略。日常委派默认沿用前台模型。「成长 → 演进设置」单独管理自身改进。
+
+### 接入桌面 QQ
+
+在专用 Windows x64 桌面上准备 Python 3 x64 和已登录本人授权账号的 NTQQ。首次接入前在项目目录运行以下命令。消息事件和历史读取使用各自的虚拟环境，安装到系统 Python 的包不会自动生效。
+
+```powershell
+python -m venv state/ntqq-probe/venv
+./state/ntqq-probe/venv/Scripts/python.exe -m pip install frida
+python -m venv state/ntqq-reader/venv
+./state/ntqq-reader/venv/Scripts/python.exe -m pip install -r scripts/ntqq-requirements.txt ziglang
+./state/ntqq-reader/venv/Scripts/python.exe scripts/build_ntqq_vfs.py
+```
+
+构建脚本需要联网下载并校验 SQLite 头文件，成功后生成 `state/ntqq-reader/ntqq_vfs.dll`。通道优先使用本项目 `state` 下各自的解释器，缺少时才到「QQ 通道」中配置的备用状态目录查找。使用备用读库环境时，DLL 也须在该目录的 `ntqq-reader` 下。
+
+启用后分别检查「QQ 通道」的连接及读库状态。已连接但读库未就绪时，查看页面上的读库错误，并确认已完成该账号的本机验证。读库进程退出会依次在 2、5、15、30 秒后重试，之后每 30 秒一次。连续就绪一分钟后重置等待时间。请勿分享账号验证材料、令牌或状态目录。
 
 ## 使用时看哪里
 

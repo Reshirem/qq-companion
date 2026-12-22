@@ -24,6 +24,25 @@ const EMPTY_PROVIDER = {
   isNew: true,
 };
 
+export function localGateProvider(providers) {
+  let id = 'local-gate';
+  for (let n = 2; providers.some(p => p.id === id); n++) id = 'local-gate-' + n;
+  return { ...EMPTY_PROVIDER, id, name: '本机纯文本门卫', baseUrl: 'http://127.0.0.1:11434/v1' };
+}
+
+export function isLocalGateProvider(p) {
+  if (p?.preset !== 'custom' || p.wireApi !== 'openai-completions' || p.systemOneUrl) return false;
+  try {
+    const url = new URL(p.baseUrl);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+      ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  } catch { return false; }
+}
+
+export function localGateDraft(gate, provider) {
+  return { ...gate, providerId: provider.id, model: '', fallbackModel: '', includeImages: false };
+}
+
 export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
   const [gateDraft, setGateDraft] = useState(null);
   const [webDraft, setWebDraft] = useState(null);
@@ -35,6 +54,8 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
   const [gateModels, setGateModels] = useState({ providerId: '', loading: false, models: [], error: '' });
 
   const providers = statusData?.config?.providers || [];
+  const localProviders = providers.filter(isLocalGateProvider);
+  const localSelected = localProviders.some(p => p.id === gateDraft?.providerId);
   const gs = statusData?.scheduler?.gateStats || {};
   const baseRole = statusData?.decisionBaseRole || null;
   const ws = statusData?.webSearch || null;
@@ -131,6 +152,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
         method: 'POST',
         body: {
           id: provForm.id,
+          createOnly: provForm.isNew,
           name: provForm.name,
           preset: provForm.preset,
           wireApi: provForm.wireApi,
@@ -296,6 +318,13 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
                 <span>故障放行 ${gs.failOpen ?? 0}</span>
               </div>
             </div>
+            <div class="topbar-group">
+              ${localProviders.map(p => html`<button class="btn sm" disabled=${busy}
+                onClick=${() => setGateDraft(localGateDraft(gateDraft, p))}>套用本机纯文本预设 · ${p.id}</button>`)}
+              <span class="msg-meta">${localProviders.length
+                ? '预设关闭附图并清空兜底，填写本机模型名后测试，保存才生效。'
+                : '如需本机纯文本门卫，请先在供应商页新增本机预设。'}</span>
+            </div>
 
             <div class="check-row">
               <label>
@@ -357,13 +386,14 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
 
             <div class="topbar-group">
               ${(() => {
-                const liveDecision = gateModels.models.filter((m) => m.type === 'decision');
+                const liveDecision = gateModels.providerId !== gateDraft.providerId ? [] :
+                  gateModels.models.filter((m) => localSelected ? m.type === 'chat' : m.type === 'decision');
                 const quickList = liveDecision.length
                   ? liveDecision.map((m) => ({ id: m.id, label: m.name && m.name !== m.id ? `${m.id}（${m.name}）` : m.id }))
-                  : MODEL_PRESETS;
+                  : localSelected ? [] : MODEL_PRESETS;
                 return html`
                   <span style="font-size:12px;color:var(--muted)">
-                    ${liveDecision.length ? '已拉取决策模型：' : '推荐模型快捷填：'}
+                    ${localSelected ? '本机聊天模型' : liveDecision.length ? '已拉取决策模型：' : '推荐模型快捷填：'}
                   </span>
                   ${quickList.map((m) => html`
                     <button class="btn sm" onClick=${() => setGateDraft({ ...gateDraft, model: m.id })}>${m.label}</button>
@@ -406,8 +436,8 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
             </label>
 
             <div class="topbar-group">
-              <button class="btn primary" disabled=${busy} onClick=${saveGate}>保存守门员配置</button>
-              <button class="btn" disabled=${busy} onClick=${runGateTest}>测试当前供应商与模型连通性</button>
+              <button class="btn primary" disabled=${busy || !gateDraft.model.trim()} onClick=${saveGate}>保存守门员配置</button>
+              <button class="btn" disabled=${busy || !gateDraft.model.trim()} onClick=${runGateTest}>测试当前供应商与模型连通性</button>
             </div>
 
             ${testResult ? html`
@@ -426,6 +456,10 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <h3>已配置供应商</h3>
+            <button class="btn sm" disabled=${busy} onClick=${() => {
+              setProvForm(localGateProvider(providers));
+              setNotice('核对本机 OpenAI 兼容地址和端口，无需认证可留空密钥。保存后去守门员页面套用预设。');
+            }}>+ 本机纯文本门卫</button>
             <button class="btn sm" onClick=${() => setProvForm(EMPTY_PROVIDER)}>+ 新建供应商</button>
           </div>
           <div class="role-grid">

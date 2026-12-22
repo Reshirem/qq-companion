@@ -440,6 +440,10 @@ export async function handleSystemRoutes(
     ctx.sendJson(res, 200, {
       status: ctx.evolutionRunner.getStatus(),
       activeTurn: ctx.evolutionRunner.getActiveTurn(),
+      ...(resolveRequestTrust(req, ctx.scheduler).actor === 'webui' && {
+        requireExternalApproval: ctx.evolutionStore.requireExternalApproval,
+        approvals: ctx.evolutionStore.listGoals({ status: 'pending_approval', limit: 100 }),
+      }),
       goals: ctx.evolutionStore.listGoals({ status: statusParam, limit }),
       runs: ctx.evolutionStore.listRuns({ verdict: 'all', limit }).map((run) => ({
         ...run,
@@ -453,6 +457,39 @@ export async function handleSystemRoutes(
       extensions: ctx.extensionRegistry.list(),
       identityAnchor: loadIdentityAnchor(ctx.rootDir),
     });
+    return true;
+  }
+
+  if (req.method === 'POST' && (pathname === '/api/evolution/approval-policy' || pathname === '/api/evolution/approvals')) {
+    if (resolveRequestTrust(req, ctx.scheduler).actor !== 'webui') {
+      ctx.sendJson(res, 403, { error: '外部建议审核仅供号主在控制台操作' });
+      return true;
+    }
+    const body = await ctx.readJsonBody(req);
+    if (pathname === '/api/evolution/approval-policy') {
+      if (typeof body.enabled !== 'boolean') {
+        ctx.sendJson(res, 400, { error: '请指定是否开启外部建议审核' });
+        return true;
+      }
+      ctx.evolutionStore.requireExternalApproval = body.enabled;
+      ctx.onEvolutionChange?.();
+      ctx.sendJson(res, 200, { ok: true, requireExternalApproval: body.enabled });
+      return true;
+    }
+    const { id, decision } = body;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 ||
+        (decision !== 'approve' && decision !== 'defer' && decision !== 'reject')) {
+      ctx.sendJson(res, 400, { error: '请指定待审建议编号和批准、暂缓或拒绝决定' });
+      return true;
+    }
+    const goal = ctx.evolutionStore.decideApproval(id, decision);
+    if (!goal) {
+      ctx.sendJson(res, 409, { error: '建议未提交审核或已处理，请刷新列表' });
+      return true;
+    }
+    if (goal.status === 'queued') ctx.evolutionRunner.wakeForNewGoal(goal);
+    ctx.onEvolutionChange?.();
+    ctx.sendJson(res, 200, { ok: true, goal });
     return true;
   }
 

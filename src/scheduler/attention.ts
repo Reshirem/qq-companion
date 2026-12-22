@@ -6,7 +6,7 @@ import {
   type SelfIntentRow,
   type SelfThoughtRow,
 } from '../life/store.ts';
-import type { IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
+import type { RecallEvent, IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
 import { summarizeFailures } from '../runtime/failure-review.ts';
 import { foregroundEvent, localTime } from '../runtime/foreground-event.ts';
 import { describeAge, serializeModelData } from '../qq/model-view.ts';
@@ -63,6 +63,7 @@ export interface AttentionChannelLike {
   off(event: string, listener: (...args: unknown[]) => void): unknown;
   getLastAiReplyAt(key: string): number;
   getUnreadCount?(key: string): number;
+  isRecalled?(key: string, id: string): boolean;
   isKeyAllowed?(key: string): boolean;
   getRecentContext(key: string, count?: number): ReturnType<QQChannel['getRecentContext']>;
   prepareHistory?: QQChannel['prepareHistory'];
@@ -189,7 +190,7 @@ export class AttentionScheduler extends EventEmitter {
   private hotDebounces = new Map<string, PendingDebounce>();
   private coldDebounces = new Map<string, PendingDebounce>();
   private deferredWhileBusy = new Map<string, { mode: 'hot' | 'cold'; entry: PendingDebounce }>();
-  private evaluatingPassive = new Set<string>();
+  private evaluatingPassive = new Map<string, { stale: boolean }>();
   private coldBuckets = new Map<string, { since: number; count: number }>();
   private hotRearmAt = new Map<string, number>();
   private gateSeenSeq = new Map<string, number>();
@@ -265,6 +266,7 @@ export class AttentionScheduler extends EventEmitter {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.channel.on('recall', this.onRecall as (...args: unknown[]) => void);
     this.channel.on('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.channel.on('social_request', this.onSocialRequestBound as (...args: unknown[]) => void);
     this.runtime.on('turn_end', this.onTurnEndBound as (...args: unknown[]) => void);
@@ -274,6 +276,7 @@ export class AttentionScheduler extends EventEmitter {
 
   stop(): void {
     this.started = false;
+    this.channel.off('recall', this.onRecall as (...args: unknown[]) => void);
     this.channel.off('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.channel.off('social_request', this.onSocialRequestBound as (...args: unknown[]) => void);
     this.runtime.off('turn_end', this.onTurnEndBound as (...args: unknown[]) => void);
@@ -325,6 +328,8 @@ export class AttentionScheduler extends EventEmitter {
   isCurrentTurnOwnerAuthorized(): boolean {
     return this.activeTurnTrustTier === 'trusted';
   }
+
+  getSendTurn(): object | undefined { return this.chatTurn; }
 
   /** Capture the turn before awaiting QQ so a late receipt can't acknowledge the next chat. */
   textReceipt(scope: string) {
@@ -538,6 +543,31 @@ export class AttentionScheduler extends EventEmitter {
     }
   }
 
+  private readonly onRecall = ({ key, messageId, unreadCount, replacement }: RecallEvent) => {
+    const active = this.evaluatingPassive.get(key);
+    if (active) active.stale = true;
+    this.groupSummaries.delete(key);
+    if (!unreadCount || this.hotDebounces.get(key)?.latestEvent.messageId === messageId ||
+        this.coldDebounces.get(key)?.latestEvent.messageId === messageId ||
+        this.deferredWhileBusy.get(key)?.entry.latestEvent.messageId === messageId) {
+      this.cancelDebounces(key);
+      this.coldBuckets.delete(key);
+    }
+    const wake = this.pending.get(key);
+    if (!wake) return;
+    if (wake.messageId !== messageId && unreadCount) {
+      wake.unreadCount = unreadCount;
+      delete wake.topicNote;
+    } else if (wake.priority === 1 && replacement) {
+      const { messageId, seq, reason, userId } = replacement;
+      this.pending.set(key, { key, priority: 1, messageId, seq, reason, userId, unreadCount,
+        at: wake.at, replyBaselineAt: wake.replyBaselineAt });
+    } else {
+      this.pending.delete(key);
+    }
+    this.emit('status', this.getStatus());
+  };
+
   private cancelColdTimer(key: string): void {
     const cold = this.coldDebounces.get(key);
     if (!cold) return;
@@ -659,7 +689,8 @@ export class AttentionScheduler extends EventEmitter {
     }
     if (this.channel.getUnreadCount?.(ev.key) === 0) return;
 
-    this.evaluatingPassive.add(ev.key);
+    const evaluation = { stale: false };
+    this.evaluatingPassive.set(ev.key, evaluation);
     try {
       const cfg = this.getConfig();
       let ctx: { messages: import('../qq/model-view.ts').ModelMessageView[]; lastAiReplyAgo: string; unreadCount: number };
@@ -668,7 +699,7 @@ export class AttentionScheduler extends EventEmitter {
       } catch {
         ctx = { messages: [], lastAiReplyAgo: '', unreadCount: ev.unreadCount };
       }
-      if (ctx.unreadCount <= 0 || this.pending.has(ev.key) || this.backoffUntil > this.nowFn()) return;
+      if (evaluation.stale || ctx.unreadCount <= 0 || this.pending.has(ev.key) || this.backoffUntil > this.nowFn()) return;
 
       const ordered = [...ctx.messages].sort((a, b) => (a.time || 0) - (b.time || 0));
       const prevGateSeq = this.gateSeenSeq.get(ev.key) ?? 0;
@@ -707,6 +738,7 @@ export class AttentionScheduler extends EventEmitter {
         priorSummary: activeSummary?.text ?? '',
         priorSummaryAge: activeSummary?.ageLabel ?? '',
       });
+      if (evaluation.stale) return;
       if (!decision.shouldDefer) {
         this.gateSeenSeq.set(ev.key, Math.max(prevGateSeq, ev.seq));
       }
@@ -861,7 +893,7 @@ export class AttentionScheduler extends EventEmitter {
         // - If history read already cleared unreadCount to 0 before interruption, mark needsConfirm so
         //   next flush re-checks latest context instead of silently dropping the strong wake.
         for (const item of batch) {
-          if (item.priority !== 1 || this.pending.has(item.key)) continue;
+          if (item.priority !== 1 || this.pending.has(item.key) || this.channel.isRecalled?.(item.key, item.messageId)) continue;
           const baseline = item.replyBaselineAt ?? item.at;
           if (this.channel.getLastAiReplyAt(item.key) > baseline) continue;
           const historyAlreadyCleared = this.channel.getUnreadCount?.(item.key) === 0;

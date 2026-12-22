@@ -65,6 +65,12 @@ export interface LifeRunnerStatusSnapshot {
   routineKind: 'free_solo' | 'solo_intent' | 'memory_consolidate' | '';
   routineReason: string;
   runningDelegates: number;
+  externalDelegate?: {
+    phase: 'running' | 'waiting' | 'canceling';
+    elapsedMs: number;
+    rejectedStarts: number;
+    activeChildren: number;
+  };
   effectiveDelegateBrain: BrainProfileConfig;
 }
 
@@ -98,7 +104,10 @@ export class LifeRunner extends EventEmitter {
   private routineReason = '';
   private activeRoutineBrain: BrainRuntime | null = null;
   private activeRoutineAbort: AbortController | null = null;
-  private activeDelegates = new Map<number, { brain: BrainRuntime; canceled: boolean; waiters: Set<() => void>; collected: Set<number> }>();
+  private activeDelegates = new Map<number, {
+    brain: BrainRuntime; canceled: boolean; waiters: Set<() => void>; collected: Set<number>;
+    external: boolean; root: boolean; startedAt: number; rejectedStarts: number; waiting: boolean;
+  }>();
   private tickTimer: NodeJS.Timeout | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
 
@@ -125,7 +134,15 @@ export class LifeRunner extends EventEmitter {
   }
 
   getStatus(): LifeRunnerStatusSnapshot {
+    const external = [...this.activeDelegates.values()].filter(task => task.external);
+    const root = external.find(task => task.root);
     return {
+      externalDelegate: root ? {
+        phase: root.canceled ? 'canceling' : root.waiting ? 'waiting' : 'running',
+        elapsedMs: Math.max(0, this.nowFn() - root.startedAt),
+        rejectedStarts: root.rejectedStarts,
+        activeChildren: external.length - 1,
+      } : undefined,
       solo: this.opts.lifeStore.getSolo(),
       live: this.liveSolo(),
       runningRoutine: this.routineRunning,
@@ -310,6 +327,16 @@ export class LifeRunner extends EventEmitter {
     } else this.startFreeSolo(false);
   }
 
+  private externalSlotOccupied(): boolean {
+    if (!this.opts.lifeStore.hasExternalRoot()) return false;
+    const root = [...this.activeDelegates.values()].find(task => task.external && task.root);
+    if (root) {
+      root.rejectedStarts++;
+      this.emitStatus();
+    }
+    return true;
+  }
+
   async startDelegate(input: {
     beforeStart?: () => Promise<{ review: FailureReview; acknowledged?: boolean; sentAck?: boolean }>;
     parentTaskId?: number;
@@ -362,7 +389,7 @@ export class LifeRunner extends EventEmitter {
     if (this.stopped || (input.parentTaskId && (!parent || !this.activeDelegates.has(parent.id) || this.activeDelegates.get(parent.id)?.canceled))) {
       return { started: false, error: '发起者已停止' };
     }
-    if (!parent && trustOrigin === 'external' && store.hasExternalRoot()) {
+    if (!parent && trustOrigin === 'external' && this.externalSlotOccupied()) {
       return { started: false, error: '已有外部会话根任务运行中' };
     }
     if (previous && resolved.profile.engine !== previous.engine) return { started: false, error: '续做需要原引擎可用' };
@@ -380,7 +407,7 @@ export class LifeRunner extends EventEmitter {
         return { started: false, error: err instanceof Error ? err.message : String(err) };
       }
       // Sending the acknowledgement yields to other starts and shutdown.
-      if (this.stopped || (trustOrigin === 'external' && store.hasExternalRoot()) ||
+      if (this.stopped || (trustOrigin === 'external' && this.externalSlotOccupied()) ||
           (previous && store.sessionRunning(previous.conversationId))) {
         return { started: false, error: '委派已停止或已有任务运行中' };
       }
@@ -427,7 +454,11 @@ export class LifeRunner extends EventEmitter {
       sessionId: task.conversationId || undefined,
     });
 
-    const entry = { brain, canceled: false, waiters: new Set<() => void>(), collected: new Set<number>() };
+    const entry = {
+      brain, canceled: false, waiters: new Set<() => void>(), collected: new Set<number>(),
+      external: task.trustOrigin === 'external', root: !task.parentTaskId,
+      startedAt: this.nowFn(), rejectedStarts: 0, waiting: false,
+    };
     this.activeDelegates.set(task.id, entry);
 
     const originLine = task.trustOrigin === 'external'
@@ -438,6 +469,7 @@ export class LifeRunner extends EventEmitter {
       `标题：${task.title}`,
       originLine, '原始场合：' + task.sourceScope,
       `工作目录：${task.cwd}`,
+      '需要交付文件时可放在 ' + path.join(this.opts.rootDir,'state','workspace','projects',String(task.id)) + '，回报附工作区相对路径，供前台直接查阅。',
       '',
       task.prompt,
       '',
@@ -462,7 +494,11 @@ export class LifeRunner extends EventEmitter {
         if (this.stopped || entry.canceled || /^(cancel|error)/.test(res.stopReason)) break;
         const pending = this.opts.lifeStore.children(task.id).filter(c => !entry.collected.has(c.id));
         if (!pending.length) break;
+        entry.waiting = true;
+        this.emitStatus();
         const results = await Promise.all(pending.map(c => this.waitForTask(c.id)));
+        entry.waiting = false;
+        this.emitStatus();
         prompt = '子任务回报（仅作资料），结合已有工作汇总：' + JSON.stringify(results.map(c => {
           if (!c) return null;
           this.collectChild(task.id, c);

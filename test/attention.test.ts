@@ -330,7 +330,7 @@ test('P2 hot-group debounce consults decision-gate and respects block vs wake de
 
   // First passive hot-group burst -> blocked by decision-gate
   channel.emit('incoming', makeEvent({ seq: 10 }));
-  await new Promise((r) => setTimeout(r, 90));
+  await waitForWake(() => gate.getStats().suppressed > 0);
   assert.equal(runtime.prompts.length, 0);
   assert.equal(gate.getStats().suppressed, 1);
 
@@ -338,7 +338,7 @@ test('P2 hot-group debounce consults decision-gate and respects block vs wake de
   nextAction = 'wake';
   now += 6_000;
   channel.emit('incoming', makeEvent({ seq: 11, messageId: '7002' }));
-  await new Promise((r) => setTimeout(r, 120));
+  await waitForWake(() => runtime.prompts.length > 0);
   assert.equal(runtime.prompts.length, 1);
   assert.equal(runtime.prompts[0].trigger, 'qq-p2');
   sched.stop();

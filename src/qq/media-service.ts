@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { readVoice, transcribeVoice, voiceCommand } from './voice.ts';
 import path from 'node:path';
 import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
 import { prepareImageDetail, type NormalizedCropRect } from '../media/detail.ts';
@@ -373,6 +374,33 @@ export class QQMediaService {
         text: detail.note,
       }],
     };
+  }
+
+  async getMessageAudio({key, messageId}: {key:string; messageId:string | number}) {
+    const command = voiceCommand();
+    const { kind, peerId } = parseQQKey(key);
+    const host = this.channel.getMediaHost();
+    if (!host.isAllowed(kind, peerId)) throw Error('会话不在允许名单内');
+    const id = host.resolveRef(key,messageId);
+    if (!id) throw Error('请指定语音消息 id: 或 seq:');
+    const qq = host.getNativeQQ();
+    const bridge = qq?.getMediaBridge();
+    if (!qq || !bridge?.call) throw Error('QQ 未连接');
+    const ensureSame = () => {
+      const current = qq.getMediaBridge();
+      if (host.getNativeQQ() !== qq || current.closed || current.call !== bridge.call || current.account !== bridge.account) {
+        throw Error('语音读取期间 QQ 连接已切换');
+      }
+    };
+    const peer = await bridge.resolvePeer(kind,peerId);
+    ensureSame();
+    const item = await bridge.call('local_voice',{peer,messageId:id}) as {file?:string; md5?:string};
+    ensureSame();
+    const bytes = await readVoice(qq.mediaRoot,item);
+    ensureSame();
+    const transcript = await transcribeVoice(command,bytes);
+    ensureSame();
+    return {key,messageId,transcript};
   }
 
   async getMessageVideo(params: {

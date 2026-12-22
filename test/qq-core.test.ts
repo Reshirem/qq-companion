@@ -334,6 +334,7 @@ test('qq stdio MCP server responds to initialize and exposes the 22 QQ, media, c
       'qq_get_group_members',
       'qq_get_message_images',
       'qq_get_image_detail',
+      'qq_get_message_audio',
       'qq_get_message_video',
       'qq_get_forward_msg',
       'qq_list_stickers',

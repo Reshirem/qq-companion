@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { ExtensionSkillLink, McpServerEntry } from '../runtime/plugin-bundle.ts';
 
@@ -183,15 +184,24 @@ export class ExtensionRegistry {
     const out: Record<string, McpServerEntry> = {};
     for (const ext of this.items) {
       if (!ext.enabled || !ext.mcpEntry) continue;
+      const { command, args, env: declared } = ext.mcpEntry;
+      const base = {
+        QQ_COMPANION_ROOT: this.rootDir,
+        QQ_COMPANION_PORT: String(port),
+        QQ_EXTENSION_DIR: ext.dir,
+      };
+      if (ext.trust === 'trusted') {
+        out[`ext_${ext.id}`] = { command, args: [...args], env: { ...base, ...declared } };
+        continue;
+      }
+      const env = { ...base, ...Object.fromEntries(Object.entries(declared ?? {}).filter(([key]) =>
+        /^[a-z_][a-z0-9_]*$/i.test(key) &&
+        !/token|secret|passw|credential|cookie|key|auth|^QQ_|^NODE_|^PYTHON/i.test(key)
+      )) };
       out[`ext_${ext.id}`] = {
-        command: ext.mcpEntry.command,
-        args: [...ext.mcpEntry.args],
-        env: {
-          QQ_COMPANION_ROOT: this.rootDir,
-          QQ_COMPANION_PORT: String(port),
-          QQ_EXTENSION_DIR: ext.dir,
-          ...(ext.mcpEntry.env ?? {}),
-        },
+        command: process.execPath,
+        args: [fileURLToPath(new URL('./public-launcher.cjs', import.meta.url)), JSON.stringify(Object.keys(env)), command, ...args],
+        env,
       };
     }
     return out;

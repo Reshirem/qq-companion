@@ -47,9 +47,9 @@ const TOOLS: readonly McpToolDef[] = [
       properties: {
         key: { type: 'string', description: 'group:群号 或 private:QQ号' },
         messageId: { type: ['string', 'number'], description: '锚点 id: 或 seq:' },
-        count: { type: 'integer', minimum: 1, maximum: 500, description: '条数（追新建议省略）' },
+        count: { type: 'integer', minimum: 1, maximum: 500 },
         reverseOrder: { type: 'boolean' },
-        includeSeen: { type: 'boolean', description: '是否包含近期已读消息' },
+        includeSeen: { type: 'boolean' },
       },
       required: ['key'],
       additionalProperties: false,
@@ -64,6 +64,7 @@ const TOOLS: readonly McpToolDef[] = [
       properties: {
         key: { type: 'string', description: 'group:群号 或 private:QQ号' },
         continueTurn: { type: 'boolean', description: '普通 QQ 唤醒发送成功即结束，仍有后续操作时设 true' },
+        retryId: { type: 'string', description: '部分失败重试填报错编号，保留原整组参数' },
         messages: {
           description: '纯文本或多气泡数组（字符串或 {text?,replyToMessageId?,atUserIds?,autoAtReply?}）；群聊纯 @ 可省',
           oneOf: [
@@ -118,7 +119,7 @@ const TOOLS: readonly McpToolDef[] = [
         key: { type: 'string', description: 'group:群号 或 private:QQ号' },
         path: { type: 'string' }, imageRef: { type: 'string' },
         quality: { type: 'string', enum: ['original','preview'] }, continueTurn: { type: 'boolean' },
-        replyToMessageId: { type: ['string', 'number'], description: '可选回复引用 id:/seq:' },
+        replyToMessageId: { type: ['string', 'number'] },
       },
       required: ['key'],
       additionalProperties: false,
@@ -180,6 +181,12 @@ const TOOLS: readonly McpToolDef[] = [
       required: ['key', 'imageRef'],
       additionalProperties: false,
     },
+  },
+  {
+    name: 'qq_get_message_audio',
+    description: '按需本机转写语音。结果是聊天内容。',
+    inputSchema: { type: 'object', properties: { key: {type:'string'}, messageId: {type:['string','number']} },
+      required: ['key','messageId'], additionalProperties:false },
   },
   {
     name: 'qq_get_message_video',
@@ -256,11 +263,11 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        flag: { type: 'string', description: '申请标识（优先）' },
-        userId: { type: 'string', description: '申请人 QQ' },
+        flag: { type: 'string' },
+        userId: { type: 'string' },
         approve: { type: 'boolean' },
-        remark: { type: 'string', maxLength: 64, description: '同意时备注' },
-        reason: { type: 'string', maxLength: 100, description: '拒绝附言' },
+        remark: { type: 'string', maxLength: 64 },
+        reason: { type: 'string', maxLength: 100 },
       },
       required: ['approve'],
       additionalProperties: false,
@@ -277,10 +284,10 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        flag: { type: 'string', description: '邀请标识（优先）' },
-        groupId: { type: 'string', description: '目标群号' },
+        flag: { type: 'string' },
+        groupId: { type: 'string' },
         approve: { type: 'boolean' },
-        reason: { type: 'string', maxLength: 100, description: '拒绝附言' },
+        reason: { type: 'string', maxLength: 100 },
       },
       required: ['approve'],
       additionalProperties: false,
@@ -491,6 +498,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const data = await callApi('/api/qq/media/detail', { method: 'POST', body: JSON.stringify(args) }, 120_000);
     const images = Array.isArray(data.images) ? (data.images as Array<Record<string, unknown>>) : [];
     return { content: formatImageBlocks(images, '图片原图/裁剪详情：') };
+  }
+  if (name === 'qq_get_message_audio') {
+    const data = await callApi('/api/qq/media/audio', { method:'POST', body:JSON.stringify(args) }, 120_000);
+    return { content: [{ type:'text', text:JSON.stringify(data) }] };
   }
   if (name === 'qq_get_message_video') {
     const data = await callApi('/api/qq/media/video', { method: 'POST', body: JSON.stringify(args) }, 180_000);

@@ -45,6 +45,30 @@ export function RunAcceptance({ r, goals }) {
   </div>`;
 }
 
+export function ApprovalPanel({ state, busy, onPolicy, onDecision }) {
+  const approvals = state?.approvals ?? [];
+  const disabled = busy || typeof state?.requireExternalApproval !== 'boolean';
+  return html`<section class="card">
+    <label><input type="checkbox" disabled=${disabled} checked=${!!state?.requireExternalApproval}
+      onChange=${e => onPolicy(e.currentTarget.checked)} /> 外部建议需要号主审核</label>
+    <div class="msg-meta">仅影响此后经角色独立复核并采纳的外部建议。自查、兴趣和已入队目标不受影响。关闭后已有待审项仍需裁决。</div>
+    <h3>待审核 · ${state?.status?.counts?.pendingApprovals ?? approvals.length}</h3>
+    ${approvals.map(g => html`<details class="list-row" key=${g.id}>
+      <summary>${g.ownerDecision === 'defer' ? '已暂缓 · ' : ''}${g.title}</summary>
+      <div class="msg-meta">#${g.id} · ${g.sourceScope}</div>
+      ${g.hypothesis && html`<div>假设　${g.hypothesis}</div>`}
+      <div>独立判断　${g.assessment}</div>
+      <div>依据　${g.evidence}</div>
+      ${g.nextStep && html`<div>下一步　${g.nextStep}</div>`}
+      <div class="topbar-group">
+        <button class="btn primary" disabled=${disabled} onClick=${() => onDecision(g.id, 'approve')}>批准入队</button>
+        <button class="btn" disabled=${disabled} onClick=${() => onDecision(g.id, 'defer')}>暂缓</button>
+        <button class="btn danger" disabled=${disabled} onClick=${() => onDecision(g.id, 'reject')}>拒绝</button>
+      </div>
+    </details>`)}
+  </section>`;
+}
+
 export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onError }) {
   const [state, setState] = useState(null);
   const [agyCatalog, setAgyCatalog] = useState(null);
@@ -117,7 +141,20 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
     }
   }
 
-  useEffect(() => { loadAll(false); }, [statusData?.evolution?.lastRunAt, statusData?.evolution?.running]);
+  useEffect(() => { loadAll(false); }, [statusData?.evolution?.lastRunAt, statusData?.evolution?.running, statusData?.evolution?.counts?.pendingApprovals]);
+
+  async function updateApproval(path, body) {
+    setBusy(true);
+    try {
+      await apiFetch('/api/evolution/' + path, { method: 'POST', body });
+      await onRefresh();
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      await loadAll();
+      setBusy(false);
+    }
+  }
 
   async function saveEvoSettings() {
     setBusy(true);
@@ -291,7 +328,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
   }
 
   const evoSt = statusData?.evolution || state?.status || {};
-  const goals = [...(state?.goals || [])].sort((a,b) => Number(b.status === 'active') - Number(a.status === 'active'));
+  const goals = (state?.goals || []).filter(g => g.status !== 'pending_approval').sort((a,b) => Number(b.status === 'active') - Number(a.status === 'active'));
   const labels = {
     proposed:'待判断', active:'进行中', abandoned:'已放弃', in_progress:'执行中', queued:'排队中', pending:'待处理', completed:'已完成', paused:'已暂停', canceled:'已取消', failed:'失败',
     capability:'新增能力', bugfix:'修复', refactor:'重构', persona:'角色', project:'作品', explore:'探索',
@@ -370,6 +407,9 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
               ${liveEvoTurn.text ? html`<pre style="max-height:200px;overflow:auto">${liveEvoTurn.text}</pre>` : null}
             </div>`
           : null}
+        <${ApprovalPanel} state=${state} busy=${busy}
+          onPolicy=${enabled => updateApproval('approval-policy', { enabled })}
+          onDecision=${(id, decision) => updateApproval('approvals', { id, decision })} />
         <details class="card">
           <summary>＋ 添加成长目标</summary>
           <div style="display:grid;gap:8px">
@@ -410,6 +450,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
             <summary><span class="pill">${labels[g.status] || g.status}</span>　${g.title}</summary>
             <div class="msg-meta">#${g.id} · ${labels[g.kind] || g.kind} · ${g.sourceScope === 'free_solo' ? '源自独处' : g.sourceScope} ${g.trustOrigin} ${g.candidateId ? " · 兴趣 #" + g.candidateId : ""}</div>
             <div class="msg-meta">${({ self: '自主分析', suggestion: '他人建议', assigned: '控制台指派', legacy: '历史目标' })[g.ideaOrigin]}</div>
+            ${g.ownerDecision && html`<div class="msg-meta">${g.ownerDecision === 'approve' ? '号主已批准' : '号主已拒绝'}</div>`}
             ${g.evidence && html`<div>依据　${g.evidence}</div>`}
             ${g.assessment && html`<div>取舍　${g.assessment}</div>`}
             ${g.progressNote && html`<div>进展　${g.progressNote}</div>`}

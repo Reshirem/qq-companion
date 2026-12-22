@@ -334,6 +334,11 @@ module.exports = function startChannel(receiver, endpoint) {
       }
       else if (q) { type = 'reply'; data = { id: number(q.sourceMsgIdInRecords) || number(q.replayMsgId), nativeSelf: q.senderUidStr === self.uid }; }
       else if (pic) { type = 'image'; data = { file: pic.md5HexStr, sub_type: pic.picSubType, summary: pic.summary }; }
+      else if (element.pttElement) {
+        type = 'record';
+        const duration = Number(element.pttElement.duration);
+        data = Number.isFinite(duration) && duration > 0 ? { duration } : {};
+      }
       else if (element.faceElement) { type = 'face'; data = { id: element.faceElement.faceIndex }; }
       else if (element.marketFaceElement) { const f = element.marketFaceElement; type = 'mface'; data = { emoji_id: f.emojiId, emoji_package_id: f.emojiPackageId, summary: f.faceName }; }
       else if (element.multiForwardMsgElement) {
@@ -476,6 +481,21 @@ module.exports = function startChannel(receiver, endpoint) {
     }
     return msg;
   }
+  // NTQQ updates the original row in place. A gray-tip's display text is user-controlled.
+  function emitRecall(row) {
+    const revoked = Number(row.recallTime) > 0 || row.elements?.some(e =>
+      e.grayTipElement?.subElementType === 1 && e.grayTipElement.revokeElement);
+    if (!revoked) return false;
+    const group = row.chatType === 2;
+    const peer = group ? number(row.peerUin) || number(row.peerUid) : number(row.peerUin) || number(row.senderUin);
+    const id = String(row.msgId);
+    if (isSupportedChat(row.chatType) && peer && messageId(id)) {
+      send({event: {post_type: 'notice', notice_type: group ? 'group_recall' : 'friend_recall',
+        message_type: group ? 'group' : 'private', self_id: account, message_id: id,
+        ...(group ? {group_id: peer} : {peer_id: peer})}});
+    }
+    return true;
+  }
   const listener = new Proxy({
     async onRecvMsg(rows) {
       if (String(globalThis.authData?.uin) !== account) return socket.destroy();
@@ -483,6 +503,7 @@ module.exports = function startChannel(receiver, endpoint) {
         if (!isSupportedChat(r.chatType)) continue;
         if (isPrivateChat(r.chatType) && r.peerUid) privateChatTypes.set(r.peerUid, Number(r.chatType));
         try {
+          if (emitRecall(r)) continue;
           const event = await message(r);
           if (event.message_type === 'group' && !event.group_id) continue;
           if (event.post_type === 'notice') {
@@ -494,7 +515,9 @@ module.exports = function startChannel(receiver, endpoint) {
       }
     },
     onMsgInfoListUpdate(rows) {
+      if (String(globalThis.authData?.uin) !== account) return socket.destroy();
       for (const row of rows || []) {
+        if (emitRecall(row)) continue;
         let receipt = slides.get(String(row.guildId)) || slides.get(String(row.msgId));
         if (!receipt && String(row.senderUin) === account) {
           const matches = [...slides.values()].filter(c => c.peer.peerUid === row.peerUid && sameChatKind(row.chatType, c.peer.chatType));
@@ -1359,6 +1382,14 @@ module.exports = function startChannel(receiver, endpoint) {
       }
     }
     if (action === 'fetch_message_image') return fetchMessageImage(p);
+    if (action === 'local_voice') {
+      if (!messageId(p.messageId)) throw Error('无效的语音消息编号');
+      const row = await original(p.peer, p.messageId);
+      sameAccount();
+      const voice = (row.elements || []).find(e => e.pttElement)?.pttElement;
+      if (!voice) throw Error('原消息中没有语音');
+      return { file: voice.filePath, md5: voice.fileMd5 };
+    }
     if (action === 'fetch_message_video') return fetchMessageVideo(p);
     if (action === 'resolveUid') {
       const map = await receiver.getUixConvertService?.().getUid([p.uin]);

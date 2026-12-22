@@ -722,3 +722,19 @@ test('gate and connectivity share the provider catalog and respect actual model 
   assert.equal((await gate.testConnectivity({ model: 'opaque' })).protocol, 'systemone');
   assert.equal(paths.at(-1), '/systemone/v1/systemone');
 });
+
+test('cold gate skips only live failures and preserves the last group summary', async () => {
+  for (const missing of [false,true]) for (const dryRun of [false,true]) for (const mode of ['hot','cold'] as const) {
+    const cfg = makeConfig({dryRun, ...(missing ? {providerId:'missing'} : {})});
+    let calls = 0;
+    const gate = new DecisionGate({getConfig:()=>cfg,fetchImpl:async()=>{ calls++; throw Error('offline'); }});
+    const r = await gate.evaluateGroupWake({scopeKey:'group:12345',mode,unreadCount:2,messages:[],
+      lastAiReplyAgo:'',roleName:'demo', priorSummary:'topic'});
+    assert.equal(calls, missing ? 0 : 2);
+    const skip = mode==='cold' && !dryRun;
+    assert.equal(r.shouldWake,!skip);
+    assert.equal(r.failOpen,!skip);
+    assert.equal(r.shouldSuppress,skip);
+    assert.equal(r.summaryUpdated,false);
+  }
+});

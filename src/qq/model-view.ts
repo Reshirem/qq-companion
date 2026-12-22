@@ -157,8 +157,10 @@ export function extractSegmentsSummary(segments: readonly QQSegment[] | undefine
     } else if (type === 'file') {
       const name = String(data.name ?? '').trim();
       parts.push(name ? `[文件:${name}]` : '[文件]');
-    } else if (type === 'voice') {
-      parts.push('[语音]');
+    } else if (type === 'voice' || type === 'record') {
+      mediaKinds.push('voice');
+      const seconds = Number(data.duration);
+      parts.push(Number.isFinite(seconds) && seconds > 0 ? `[语音 ${seconds}秒]` : '[语音]');
     }
   }
   return { text: parts.join('').trim(), mediaKinds, replyId, replyTargetIsSelf, replySource };

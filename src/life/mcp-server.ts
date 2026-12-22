@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { inspectWorkspace } from './workspace.ts';
 import { fileURLToPath } from 'node:url';
 import { createCompanionApiClient, startStdioMcpServer, type McpToolDef } from '../mcp/stdio-server.ts';
 
@@ -11,6 +12,13 @@ const callCompanionApi = createCompanionApiClient(ROOT);
 
 const origin = process.env.LIFE_ORIGIN || process.env.LIFE_MCP_ACTOR || ACTOR;
 const TOOLS: readonly McpToolDef[] = [
+  ...(origin === 'foreground' ? [{
+    name: 'self_workspace', description: '只读工作区和交付物。path 相对工作区。read 按行，search 递归搜文本，start 从 1 或 next 续查。',
+    inputSchema: { type: 'object' as const, properties: {
+      action: { type: 'string', enum: ['list','stat','read','search'] },
+      path: { type: 'string' }, query: { type: 'string' }, start: { type: 'integer' }, end: { type: 'integer' },
+    }, required: ['action'], additionalProperties: false },
+  }] : []),
   ...(origin === 'free_solo' ? [{
     name: 'self_next_solo', description: '安排下次独处，dueAt 为带时区的 ISO 时间，至少 15 分钟后。',
     inputSchema: { type: 'object' as const, properties: { dueAt: { type: 'string' }, reason: { type: 'string' } }, required: ['dueAt'] },
@@ -52,8 +60,8 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        statusText: { type: 'string', maxLength: 120, description: '当下状态短句' },
-        focus: { type: 'string', maxLength: 80, description: '近期关注焦点' },
+        statusText: { type: 'string', maxLength: 120 },
+        focus: { type: 'string', maxLength: 80 },
       },
       additionalProperties: false,
     },
@@ -65,8 +73,8 @@ const TOOLS: readonly McpToolDef[] = [
       type: 'object',
       properties: {
         kind: { type: 'string', enum: ['reminder', 'followup', 'activity', 'solo'] },
-        title: { type: 'string', minLength: 1, maxLength: 100, description: '简短标题' },
-        reason: { type: 'string', maxLength: 1200, description: '原因或上下文' },
+        title: { type: 'string', minLength: 1, maxLength: 100 },
+        reason: { type: 'string', maxLength: 1200 },
         targetKey: { type: 'string', description: '目标会话：private:QQ号 / group:群号 / webui' },
         dueAt: { type: 'string', description: 'ISO 8601 触发时间（带时区）' },
         inMinutes: { type: 'number', minimum: 0, maximum: 525600, description: '多少分钟后触发（0 立即）' },
@@ -107,7 +115,7 @@ const TOOLS: readonly McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        summary: { type: 'string', minLength: 1, maxLength: 400, description: '想法简述' },
+        summary: { type: 'string', minLength: 1, maxLength: 400 },
         targetKey: { type: 'string', description: '可选目标会话（留空默认号主私聊）' },
         mood: { type: 'string', maxLength: 40, description: '语气提示' },
         kind: { type: 'string', enum: ['share', 'activity', 'checkin'] },
@@ -181,6 +189,9 @@ async function callApi(
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (origin === 'free_solo' && name === 'self_next_solo') return callApi('/api/life/solo/next', { method: 'POST', body: args });
+  if (origin === 'foreground' && name === 'self_workspace') {
+    return inspectWorkspace(path.join(ROOT,'state','workspace'),args);
+  }
   if (origin === 'free_solo' && name === 'self_candidate_list') {
     const qs = new URLSearchParams();
     if (args.id) qs.set('id', String(args.id));

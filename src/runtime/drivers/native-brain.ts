@@ -1,6 +1,6 @@
 import { summarizeFailures, type FailureReview } from '../failure-review.ts';
 import { foregroundEvent } from '../foreground-event.ts';
-import { execFile } from 'node:child_process';
+import { runPowerShell } from './powershell.ts';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -565,20 +565,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       if (!cmd) throw new Error('command 不能为空');
       const cwd = args.cwd ? path.resolve(workspaceRoot, String(args.cwd)) : workspaceRoot;
       const timeoutMs = Math.min(300_000, Math.max(5_000, (Number(args.timeoutSec) || 60) * 1000));
-      return new Promise(resolve => {
-        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
-          cwd, encoding: 'utf8', timeout: timeoutMs, windowsHide: true, signal,
-        }, (error, stdout, stderr) => {
-          const code = error ? (typeof error.code === 'number' ? error.code : null) : 0;
-          const reason = signal?.aborted ? '已取消' : error?.killed ? '命令超时或被终止' : error?.code;
-          const output = [stdout, stderr, code === null && reason].filter(Boolean).join('\n').trim().slice(-12_000);
-          resolve({
-            isError: Boolean(error),
-            content: [{ type: 'text', text: JSON.stringify({ code, output }) }],
-            details: { tool: name },
-          });
-        });
-      });
+      const result = await runPowerShell(cmd, cwd, timeoutMs, signal);
+      return {
+        isError: result.code !== 0,
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+        details: { tool: name },
+      };
     }
     if (name === 'file_read') {
       const target = path.resolve(workspaceRoot, String(args.path ?? ''));

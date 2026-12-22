@@ -40,6 +40,8 @@ export function openNativeReminders(file: string): NativeRemindersStore {
   }
   const db = new DatabaseSync(file);
   db.exec(`
+    -- Bound the synchronous wait on the event loop. Persistent locks still surface to the caller.
+    PRAGMA busy_timeout = 250;
     PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS positions (source TEXT PRIMARY KEY, seq INTEGER NOT NULL);

@@ -424,30 +424,18 @@ function escapeFtsTrigramToken(term: string): string {
 }
 
 function extractMatchingSnippets(content: string, tokens: readonly string[], maxSnippets = 4): string[] {
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  const lowerTokens = tokens.map((t) => t.toLowerCase());
-  const out: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    const lower = line.toLowerCase();
-    if (lowerTokens.every((t) => lower.includes(t))) {
-      out.push(line.length > 260 ? `${line.slice(0, 260)}…` : line);
-      if (out.length >= maxSnippets) return out;
-    }
+  const exact: string[] = [];
+  const partial: string[] = [];
+  for (const line of content.split('\n')) {
+    const clean = line.trim();
+    const lower = clean.toLowerCase();
+    const matches = tokens.filter(t => lower.includes(t)).length;
+    if (!matches) continue;
+    const group = matches === tokens.length ? exact : partial;
+    if (group.length < maxSnippets) group.push(clean.length > 260 ? clean.slice(0, 260) + '…' : clean);
+    if (exact.length === maxSnippets) break;
   }
-  if (lowerTokens.length > 1) {
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      const lower = line.toLowerCase();
-      if (lowerTokens.some((t) => lower.includes(t))) {
-        out.push(line.length > 260 ? `${line.slice(0, 260)}…` : line);
-        if (out.length >= maxSnippets) break;
-      }
-    }
-  }
-  return out;
+  return [...exact, ...partial].slice(0, maxSnippets);
 }
 
 export class MemoryStore {
@@ -816,87 +804,54 @@ export class MemoryStore {
     if (!tokens.length) throw new Error('检索关键词 query 不能为空');
 
     this.syncIndex();
-    const longTokens = tokens.filter((t) => [...t].length >= 3);
-    let candidateRows: Array<Record<string, unknown>> = [];
-    if (longTokens.length > 0) {
-      const matchExpr = longTokens.map(escapeFtsTrigramToken).join(' ');
-      const kindSql = kind ? 'AND d.kind = ?' : '';
-      const args: Array<string | number> = [matchExpr, ...(kind ? [kind] : [])];
-      try {
-        candidateRows = this.db
-          .prepare(
-            `SELECT d.rel_path, d.kind, d.scope_key, d.mtime_ms, d.content
-             FROM memory_fts f
-             JOIN memory_docs d ON d.rel_path = f.rel_path
-             WHERE memory_fts MATCH ? ${kindSql}
-             ORDER BY bm25(memory_fts) ASC, d.mtime_ms DESC
-             LIMIT 80`,
-          )
-          .all(...args) as Array<Record<string, unknown>>;
-      } catch {
-        candidateRows = [];
-      }
-    }
-    if (!candidateRows.length) {
-      const clauses = tokens.map(() => "LOWER(content) LIKE ? ESCAPE '\\'");
-      const args: Array<string | number> = tokens.map((t) => `%${escapeLike(t.toLowerCase())}%`);
-      if (kind) {
-        clauses.push('kind = ?');
-        args.push(kind);
-      }
-      candidateRows = this.db
-        .prepare(
-          `SELECT rel_path, kind, scope_key, mtime_ms, content
-           FROM memory_docs
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY mtime_ms DESC
-           LIMIT 80`,
-        )
-        .all(...args) as Array<Record<string, unknown>>;
-    }
-    if (!candidateRows.length && tokens.length > 1) {
-      const clauses = tokens.map(() => "LOWER(content) LIKE ? ESCAPE '\\'");
-      const args: Array<string | number> = tokens.map((t) => `%${escapeLike(t.toLowerCase())}%`);
-      const kindSql = kind ? 'AND kind = ?' : '';
-      if (kind) args.push(kind);
-      candidateRows = this.db
-        .prepare(
-          `SELECT rel_path, kind, scope_key, mtime_ms, content
-           FROM memory_docs
-           WHERE (${clauses.join(' OR ')}) ${kindSql}
-           ORDER BY mtime_ms DESC
-           LIMIT 80`,
-        )
-        .all(...args) as Array<Record<string, unknown>>;
-    }
-
+    const lower = tokens.map(t => t.toLowerCase());
+    const longTokens = tokens.filter(t => [...t].length >= 3);
     const hits: MemorySearchHit[] = [];
-    for (const r of candidateRows) {
-      const info = parseMemoryRelPath(String(r.rel_path));
-      let visible = String(r.content ?? '');
-      if (scope) {
-        if (scope === 'self') {
-          if (info.kind === 'scope' || info.kind === 'person') continue;
-          if (info.kind === 'diary') visible = filterDiaryByScope(visible, 'self');
-        } else {
-          if (info.kind === 'self') continue;
-          if (info.kind === 'scope' && info.scopeKey !== scope) continue;
-          if (info.kind === 'person') visible = filterPersonMarkdownByScope(visible, scope);
-          if (info.kind === 'diary') visible = filterDiaryByScope(visible, scope);
-        }
+    const filter = kind ? ' AND d.kind = ?' : '';
+    const kindArgs = kind ? [kind] : [];
+
+    // A document may only match in a different conversation. Limit visible hits, not raw rows.
+    const collect = (sql: string, args: string[], requireAll: boolean) => {
+      for (const row of this.db.prepare(sql).iterate(...args, ...kindArgs)) {
+        const info = parseMemoryRelPath(String(row.rel_path));
+        let visible = String(row.content);
+        if (scope === 'self' && (info.kind === 'scope' || info.kind === 'person')) continue;
+        if (scope && scope !== 'self' && info.kind === 'self') continue;
+        if (scope && info.kind === 'scope' && info.scopeKey !== scope) continue;
+        if (scope && info.kind === 'person') visible = filterPersonMarkdownByScope(visible, scope);
+        if (scope && info.kind === 'diary') visible = filterDiaryByScope(visible, scope);
+        const body = visible.toLowerCase();
+        if (requireAll && !lower.every(t => body.includes(t))) continue;
+        const snippets = extractMatchingSnippets(visible, lower);
+        if (!snippets.length) continue;
+        hits.push({
+          relPath: info.relPath, target: info.target, kind: info.kind,
+          scopeKey: info.scopeKey, snippets, updatedAt: Number(row.mtime_ms),
+        });
+        if (hits.length === limit) break;
       }
-      if (!visible.trim()) continue;
-      const snippets = extractMatchingSnippets(visible, tokens, 4);
-      if (!snippets.length) continue;
-      hits.push({
-        relPath: info.relPath,
-        target: info.target,
-        kind: info.kind,
-        scopeKey: info.scopeKey,
-        snippets,
-        updatedAt: Number(r.mtime_ms ?? 0),
-      });
-      if (hits.length >= limit) break;
+    };
+
+    if (longTokens.length) {
+      const expr = longTokens.map(escapeFtsTrigramToken).join(' ');
+      try {
+        collect(`SELECT d.rel_path, d.mtime_ms, d.content
+          FROM memory_fts f JOIN memory_docs d ON d.rel_path = f.rel_path
+          WHERE memory_fts MATCH ? ${filter}
+          ORDER BY bm25(memory_fts), d.mtime_ms DESC`, [expr], true);
+      } catch {
+        // Preserve substring search for queries unsupported by the trigram tokenizer.
+        hits.length = 0;
+      }
+    }
+    if (!hits.length) {
+      const clauses = lower.map(() => "LOWER(d.content) LIKE ? ESCAPE '\\'");
+      const patterns = lower.map(t => '%' + escapeLike(t) + '%');
+      for (const op of [' AND ', ' OR ']) {
+        collect(`SELECT d.rel_path, d.mtime_ms, d.content FROM memory_docs d
+          WHERE (${clauses.join(op)}) ${filter} ORDER BY d.mtime_ms DESC`, patterns, op === ' AND ');
+        if (hits.length || tokens.length === 1) break;
+      }
     }
     return { query, scope, hits };
   }
@@ -913,7 +868,24 @@ export class MemoryStore {
     const normalized = String(content ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trimEnd() + '\n';
     const bytes = Buffer.byteLength(normalized, 'utf8');
     const ceiling = options.maxBytes ?? info.hardLimitBytes;
-    if (bytes > ceiling) {
+    if (info.kind === 'person') {
+      // The header and unscoped legacy prose share the original document budget.
+      // Each editable section has its own budget, independent of the number of chats.
+      const { preamble, sections } = splitLevel2Sections(normalized);
+      let headerBytes = Buffer.byteLength(preamble);
+      const byScope = new Map<string, number>();
+      for (const { heading, body } of sections) {
+        const key = HEADING_SCOPE_RE.exec(heading)?.[0].toLowerCase() || (isBasicImpressionHeading(heading) ? heading : '');
+        if (!key) {
+          headerBytes += Buffer.byteLength(heading + body) + 6;
+          continue;
+        }
+        const size = (byScope.get(key) ?? 0) + Buffer.byteLength(body) + 1;
+        if (size > ceiling) throw new Error(`人物小节 ${key} 超出体积上限（${size} B > ${ceiling} B）`);
+        byScope.set(key, size);
+      }
+      if (headerBytes > ceiling) throw new Error('人物文档头部超出体积上限');
+    } else if (bytes > ceiling) {
       throw new Error(`文档 ${info.relPath} 超出体积上限（${bytes} B > ${ceiling} B），请精简或归档旧事到月度记录`);
     }
     this.assertNoSecrets(normalized);

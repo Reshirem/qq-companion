@@ -26,3 +26,7 @@
 - `trust`：`"trusted"`（默认，仅控制台 / 号主纯私聊 / 后台 `EvolutionRunner` 与 `LifeRunner` 可用）或 `"all"`（公群聊 `external` 回合也可安全调用）。
 - `test`：可选契约测试脚本，`sys_verify` 验证时会自动扫描执行。
 - 新建或修改完成后调用 `sys_verify(runDryBoot=false)` 与 `sys_reload(target="extensions")` 即可 0ms 零重启热挂载生效。
+
+### 全场合扩展环境
+
+`trust: "all"` 的 MCP 进程通过统一启动器启动。只继承系统路径、临时目录、主目录、语言设置，以及 QQ_COMPANION_ROOT、QQ_COMPANION_PORT、QQ_EXTENSION_DIR 和清单中显式声明的普通设置。变量名含 token、secret、passw、credential、cookie、key、auth 或以 QQ_、NODE_、PYTHON 开头的清单项会被过滤，不区分大小写。请勿在清单中存放凭据。依赖完整宿主环境的扩展应使用 trusted。精简环境只减少意外继承，扩展依然以当前系统用户运行。

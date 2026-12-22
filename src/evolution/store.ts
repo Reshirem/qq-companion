@@ -6,7 +6,8 @@ import type { TrustTier } from '../runtime/brain.ts';
 
 export type EvolutionGoalKind = 'bugfix' | 'capability' | 'refactor' | 'persona' | 'project' | 'explore';
 export type IdeaOrigin = 'self' | 'suggestion' | 'assigned' | 'legacy';
-export type EvolutionGoalStatus = 'proposed' | 'queued' | 'active' | 'observing' | 'completed' | 'abandoned';
+export type OwnerDecision = 'approve' | 'defer' | 'reject';
+export type EvolutionGoalStatus = 'proposed' | 'pending_approval' | 'queued' | 'active' | 'observing' | 'completed' | 'abandoned';
 export type EvolutionRunMode = 'worktree' | 'hot_reload';
 export type EvolutionRunVerdict = 'in_progress' | 'observing' | 'kept' | 'reverted' | 'failed';
 export type EvolutionObservationProfile = 'life' | 'relationship' | 'runtime';
@@ -21,6 +22,7 @@ export interface EvolutionGoalRow {
   ideaOrigin: IdeaOrigin;
   evidence: string;
   assessment: string;
+  ownerDecision: OwnerDecision | null;
   priority: number;
   status: EvolutionGoalStatus;
   hypothesis: string;
@@ -53,7 +55,7 @@ export interface EvolutionRunRow {
 }
 
 const VALID_GOAL_KINDS = new Set<EvolutionGoalKind>(['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore']);
-const VALID_GOAL_STATUSES = new Set<EvolutionGoalStatus>(['proposed', 'queued', 'active', 'observing', 'completed', 'abandoned']);
+const VALID_GOAL_STATUSES = new Set<EvolutionGoalStatus>(['proposed', 'pending_approval', 'queued', 'active', 'observing', 'completed', 'abandoned']);
 const VALID_VERDICTS = new Set<EvolutionRunVerdict>(['in_progress', 'observing', 'kept', 'reverted', 'failed']);
 const VALID_OBSERVATION_PROFILES = new Set<EvolutionObservationProfile>(['life', 'relationship', 'runtime']);
 
@@ -67,6 +69,7 @@ function mapGoal(r: Record<string, unknown>): EvolutionGoalRow {
     ideaOrigin: (r.idea_origin || 'legacy') as IdeaOrigin,
     evidence: String(r.evidence ?? ''),
     assessment: String(r.assessment ?? ''),
+    ownerDecision: (r.owner_decision || null) as OwnerDecision | null,
     candidateId: Number(r.candidate_id ?? 0) > 0 ? Number(r.candidate_id) : null,
     priority: Number(r.priority ?? 5),
     status: (VALID_GOAL_STATUSES.has(r.status as EvolutionGoalStatus) ? r.status : 'queued') as EvolutionGoalStatus,
@@ -186,6 +189,7 @@ export class EvolutionStore {
     }
     if (!goalCols.has('evidence')) this.db.exec("ALTER TABLE evolution_goals ADD COLUMN evidence TEXT NOT NULL DEFAULT ''");
     if (!goalCols.has('assessment')) this.db.exec("ALTER TABLE evolution_goals ADD COLUMN assessment TEXT NOT NULL DEFAULT ''");
+    if (!goalCols.has('owner_decision')) this.db.exec('ALTER TABLE evolution_goals ADD COLUMN owner_decision TEXT');
     if (!goalCols.has('idea_origin')) {
       // Only unstarted external inbox items were ambiguously queued in older releases.
       this.db.exec(`BEGIN IMMEDIATE;
@@ -206,6 +210,14 @@ export class EvolutionStore {
     this.db
       .prepare('INSERT INTO evolution_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, String(value ?? ''));
+  }
+
+  get requireExternalApproval(): boolean {
+    return this.getMeta('require_external_approval') === '1';
+  }
+
+  set requireExternalApproval(enabled: boolean) {
+    this.setMeta('require_external_approval', enabled ? '1' : '0');
   }
 
   createGoal(input: {
@@ -240,6 +252,7 @@ export class EvolutionStore {
     const evidence = String(input.evidence ?? '').trim().slice(0, 1000);
     const ideaOrigin = input.ideaOrigin ?? (trustOrigin === 'external' && !input.candidateId ? 'suggestion' : 'self');
     if (input.ideaOrigin === 'self' && !evidence) throw new Error('自主分析需要说明依据');
+    if (input.status === 'pending_approval') throw new Error('外部建议需先完成独立复核');
     const status: EvolutionGoalStatus = ideaOrigin === 'suggestion' ? 'proposed' : VALID_GOAL_STATUSES.has(input.status as EvolutionGoalStatus)
       ? (input.status as EvolutionGoalStatus)
       : 'queued';
@@ -286,12 +299,25 @@ export class EvolutionStore {
     const basis = evidence.trim().slice(0, 1000);
     if (!reason || !['adopt', 'defer', 'dismiss'].includes(decision)) throw new Error('需要有效决定和判断理由');
     if (decision === 'adopt' && !basis) throw new Error('采纳建议需要独立核实的依据');
+    // Review may be performed by a different actor. Use the original suggestion's source.
     const status = decision === 'adopt' ? 'queued' : decision === 'dismiss' ? 'abandoned' : 'proposed';
     const { changes } = this.db.prepare(`UPDATE evolution_goals
-      SET status = ?, evidence = ?, assessment = ?, updated_at = ?
+      SET status = CASE WHEN ? = 'queued' AND trust_origin = 'external' AND candidate_id IS NULL
+        AND ? = 1 THEN 'pending_approval' ELSE ? END, evidence = ?, assessment = ?, updated_at = ?
       WHERE id = ? AND idea_origin = 'suggestion' AND status = 'proposed'`)
-      .run(status, basis, reason, Date.now(), id);
+      .run(status, Number(this.requireExternalApproval), status, basis, reason, Date.now(), id);
     if (!changes) throw new Error('建议不存在或已处理');
+    this.syncMarkdownChronicle();
+    return this.getGoal(id)!;
+  }
+
+  decideApproval(id: number, decision: OwnerDecision): EvolutionGoalRow | null {
+    const status = decision === 'approve' ? 'queued' : decision === 'reject' ? 'abandoned' : 'pending_approval';
+    const { changes } = this.db.prepare(`UPDATE evolution_goals
+      SET status = ?, owner_decision = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending_approval' AND idea_origin = 'suggestion' AND trust_origin = 'external'`)
+      .run(status, decision, Date.now(), id);
+    if (!changes) return null;
     this.syncMarkdownChronicle();
     return this.getGoal(id)!;
   }
@@ -299,6 +325,7 @@ export class EvolutionStore {
   requireRunnableGoal(id: number): EvolutionGoalRow {
     const goal = this.getGoal(id);
     if (!goal) throw new Error(`找不到演进目标 Goal #${id}`);
+    if (goal.status === 'pending_approval') throw new Error('等待号主审核，不能开始实验');
     if (goal.status === 'proposed' || goal.status === 'abandoned') throw new Error('尚未采纳或已放弃，不能开始实验');
     return goal;
   }
@@ -329,6 +356,9 @@ export class EvolutionStore {
   ): EvolutionGoalRow | null {
     const cur = this.getGoal(id);
     if (!cur) return null;
+    if (cur.status === 'pending_approval' || patch.status === 'pending_approval') {
+      throw new Error('待审建议仅可通过号主审核处理');
+    }
     const status = patch.status && VALID_GOAL_STATUSES.has(patch.status) ? patch.status : cur.status;
     if (status !== cur.status && (status === 'proposed' || cur.status === 'proposed' ||
         (cur.ideaOrigin === 'suggestion' && cur.status === 'abandoned'))) {
@@ -515,6 +545,7 @@ export class EvolutionStore {
 
   getCounts(): {
     proposedGoals: number;
+    pendingApprovals: number;
     queuedGoals: number;
     activeGoals: number;
     observingRuns: number;
@@ -525,6 +556,7 @@ export class EvolutionStore {
       .prepare(
         `SELECT
           SUM(CASE WHEN status = 'proposed' THEN 1 ELSE 0 END) AS p,
+          SUM(CASE WHEN status = 'pending_approval' THEN 1 ELSE 0 END) AS pending,
           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS q,
           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS a
          FROM evolution_goals`,
@@ -541,6 +573,7 @@ export class EvolutionStore {
       .get() as Record<string, number>;
     return {
       proposedGoals: Number(g?.p ?? 0),
+      pendingApprovals: Number(g?.pending ?? 0),
       queuedGoals: Number(g?.q ?? 0),
       activeGoals: Number(g?.a ?? 0),
       observingRuns: Number(r?.o ?? 0),

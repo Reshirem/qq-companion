@@ -6,7 +6,10 @@ import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQCardService, SendQQCardParams } from '../qq/card-service.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
 
+import { resolveRequestTrust } from './mcp-context.ts';
+
 export interface MediaRouteContext {
+  scheduler?: Parameters<typeof resolveRequestTrust>[1];
   getConfig: () => CompanionConfig;
   mediaService?: QQMediaService;
   cardService?: QQCardService;
@@ -197,6 +200,17 @@ export async function handleMediaRoutes(
         crop: body.crop && typeof body.crop === 'object' ? (body.crop as NormalizedCropRect) : undefined,
       });
       ctx.sendJson(res, 200, data);
+      return true;
+    }
+    if (req.method === 'POST' && pathname === '/api/qq/media/audio') {
+      const { actor, sourceScope, trustTier } = resolveRequestTrust(req,ctx.scheduler);
+      const body = await ctx.readJsonBody(req);
+      const key = String(body.key ?? '');
+      if (!['foreground','webui'].includes(actor) || (trustTier === 'external' && key !== sourceScope)) {
+        ctx.sendJson(res,403,{error:'仅可听取来源会话语音'});
+        return true;
+      }
+      ctx.sendJson(res,200,await ctx.mediaService.getMessageAudio({key,messageId:String(body.messageId ?? '')}));
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/media/video') {

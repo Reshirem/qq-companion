@@ -398,7 +398,7 @@ export class DecisionGate {
     const onlySystemOne = !urls.chatCompletionsUrl && !!urls.systemOneUrl;
     const meta = jev || onlySystemOne ? null : await this.resolveModel?.(provider, model);
     const systemOne = jev || onlySystemOne || meta?.type === 'decision' || meta?.type === 'systemone' ||
-      (meta?.type !== 'chat' && decisionName);
+      (!!urls.systemOneUrl && meta?.type !== 'chat' && decisionName);
     if (!systemOne) {
       const chat = await callChatGate({ provider, model, userPrompt: promptText, timeoutMs, fetchImpl: this.fetchImpl });
       return { ...chat, protocol: 'chat_completions', sentImages: 0 };
@@ -517,29 +517,30 @@ export class DecisionGate {
     const loadImages = gate.includeImages ? () => media ??= (input.loadImages?.() ?? Promise.resolve(input.images ?? []))
       .then(items => items.filter(img => img?.base64 && img?.mimeType).slice(0, 2)) : undefined;
 
+    const silent = input.mode === 'cold' && !gate.dryRun;
     const provider = cfg.llmProviders.providers.find((p) => p.id === gate.providerId);
     if (!provider) {
-      this.stats.failOpen += 1;
+      if (!silent) this.stats.failOpen += 1;
       this.recordEval({
         mode: input.mode,
         scopeKey: input.scopeKey,
         roleName: input.roleName,
         model: gate.model,
         promptPreview: chatUserPrompt,
-        summary: `[故障放行] model=${gate.model} fallback=false 未找到供应商 ${gate.providerId}`,
-        stopReason: 'gate_fail_open',
+        summary: `[${silent ? '冷群故障跳过' : '故障放行'}] model=${gate.model} fallback=false 未找到供应商 ${gate.providerId}`,
+        stopReason: silent ? 'gate_suppressed' : 'gate_fail_open',
         errorText: `未找到决策供应商：${gate.providerId}`,
         durationMs: 0,
       });
       return {
         ok: false,
         skipped: false,
-        failOpen: true,
+        failOpen: !silent,
         dryRun: gate.dryRun,
-        action: 'fail_open',
+        action: silent ? 'ignore' : 'fail_open',
         confidence: 0,
-        shouldWake: true,
-        shouldSuppress: false,
+        shouldWake: !silent,
+        shouldSuppress: silent,
         shouldDefer: false,
         usedModel: gate.model,
         usedFallback: false,
@@ -571,7 +572,7 @@ export class DecisionGate {
       : (primaryRes.kind || 'error');
 
     if (!finalAction) {
-      this.stats.failOpen += 1;
+      if (!silent) this.stats.failOpen += 1;
       const primaryTag = usedFallback ? ` primary=${gate.model}(${primaryDiag})` : '';
       this.recordEval({
         mode: input.mode,
@@ -579,9 +580,9 @@ export class DecisionGate {
         roleName: input.roleName,
         model: finalModel,
         promptPreview: chatUserPrompt,
-        summary: `[故障放行] model=${finalModel} fallback=${usedFallback ? 'true' : 'false'}${primaryTag} protocol=${protocol} kind=${failKind}`,
+        summary: `[${silent ? '冷群故障跳过' : '故障放行'}] model=${finalModel} fallback=${usedFallback ? 'true' : 'false'}${primaryTag} protocol=${protocol} kind=${failKind}`,
         thinkingText: result.thinkingText || primaryRes.thinkingText,
-        stopReason: 'gate_fail_open',
+        stopReason: silent ? 'gate_suppressed' : 'gate_fail_open',
         errorText: failErrorText,
         durationMs: finalLatencyMs,
         usage: finalUsage,
@@ -589,12 +590,12 @@ export class DecisionGate {
       return {
         ok: false,
         skipped: false,
-        failOpen: true,
+        failOpen: !silent,
         dryRun: gate.dryRun,
-        action: 'fail_open',
+        action: silent ? 'ignore' : 'fail_open',
         confidence: 0,
-        shouldWake: true,
-        shouldSuppress: false,
+        shouldWake: !silent,
+        shouldSuppress: silent,
         shouldDefer: false,
         usedModel: finalModel,
         usedFallback,

@@ -649,6 +649,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (
         await handleMediaRoutes(req, res, url, {
+          scheduler: deps.scheduler,
           getConfig: deps.getConfig,
           mediaService: deps.mediaService,
           cardService: deps.cardService,

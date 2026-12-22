@@ -216,6 +216,9 @@ export async function callChatGate(opts: {
     let text = '';
     for (let attempt = 0; attempt < 3; attempt++) {
       res = await doFetch(urls.chatCompletionsUrl, {
+        // Keep local gate prompts on the configured endpoint, even on 307/308.
+        redirect: ['localhost', '127.0.0.1', '[::1]'].includes(new URL(urls.chatCompletionsUrl).hostname)
+          ? 'error' : 'follow',
         method: 'POST',
         headers: {
           'content-type': 'application/json',

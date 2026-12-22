@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import type { CompanionConfig } from '../config.ts';
@@ -125,7 +125,15 @@ interface PendingOlderUnreadState {
   updatedAt: number;
 }
 
+export interface RecallEvent {
+  key: string;
+  messageId: string;
+  unreadCount: number;
+  replacement?: ReminderRecord;
+}
+
 interface ConvState {
+  recalled: Map<string, number>;
   key: string;
   kind: QQChatKind;
   peerId: string;
@@ -206,9 +214,35 @@ function computeSuggestedReadCount(conv: Pick<ConvState, 'unreadCount' | 'lastHi
   return Math.min(AUTO_HISTORY_MAX_COUNT, Math.max(12, conv.unreadCount + 5));
 }
 
+function unreadAfter(conv: ConvState, seq: number): number {
+  let count = conv.lastUnreadSeq - seq;
+  for (const removed of conv.recalled.values()) if (removed > seq) count--;
+  return Math.max(0, count);
+}
+
+function forgetMessage(conv: ConvState, id: string): void {
+  const reminder = conv.unread.find(r => r.messageId === id);
+  const seq = reminder?.seq ?? conv.readReferences.find(r => r.messageId === id)?.seq ??
+    (conv.lastIncomingMessageId === id ? conv.lastUnreadSeq : 0);
+  conv.recalled.set(id, seq);
+  if (conv.recalled.size > MAX_READ_REFERENCES) conv.recalled.delete(conv.recalled.keys().next().value!);
+  conv.unread = conv.unread.filter(r => r.messageId !== id);
+  conv.readReferences = conv.readReferences.filter(r => r.messageId !== id);
+  conv.recentMessages = conv.recentMessages.filter(r => r.messageId !== 'id:' + id);
+  conv.seenInContextIds = conv.seenInContextIds.filter(mid => mid !== id);
+  if (reminder || seq > conv.lastReadSeq) conv.unreadCount = Math.max(0, conv.unreadCount - 1);
+  if (conv.lastIncomingMessageId === id) {
+    conv.lastIncomingMessageId = conv.readReferences.findLast(r => r.seq)?.messageId ?? conv.unread.at(-1)?.messageId ?? '';
+  }
+  if (conv.pendingOlderUnread?.nextAnchorId === id) conv.pendingOlderUnread = null;
+}
+
 function convMeta(conv: ConvState): Record<string, unknown> {
   return {
     name: conv.name,
+    // Keep only bounded IDs/positions, never message bodies, across reader reconnects.
+    recalled: [...conv.recalled],
+    unreadPositions: conv.readReferences.filter(r => r.seq && r.seq > conv.lastReadSeq),
     unreadCount: conv.unreadCount,
     lastUnreadSeq: conv.lastUnreadSeq,
     lastIncomingMessageId: conv.lastIncomingMessageId,
@@ -217,6 +251,15 @@ function convMeta(conv: ConvState): Record<string, unknown> {
     lastAiReplyAt: conv.lastAiReplyAt,
     previousHandledAt: conv.previousHandledAt,
   };
+}
+
+interface DeliveryProgress {
+  retryId: string;
+  sentIds: string[];
+  mentioned: string[];
+  confirmed: number;
+  unknown: boolean;
+  inFlight: boolean;
 }
 
 export class QQChannel extends EventEmitter {
@@ -328,12 +371,15 @@ export class QQChannel extends EventEmitter {
     t.on('close', () => {
       this.emit('status', this.getStatus());
     });
+    t.on('reader-offline', () => this.emit('status', this.getStatus()));
     t.on('reader-ready', () => {
       void this.runCatchup();
       this.emit('status', this.getStatus());
     });
     t.on('private', (ev: RawQQMessage) => this.handleRawEvent('private', ev));
     t.on('group', (ev: RawQQMessage) => this.handleRawEvent('group', ev));
+    t.on('notice:group_recall', (ev: RawQQMessage) => this.handleRawEvent('group', ev));
+    t.on('notice:friend_recall', (ev: RawQQMessage) => this.handleRawEvent('private', ev));
     t.on('notice:notify', (ev: RawQQMessage) => {
       const kind: QQChatKind = ev.message_type === 'group' ? 'group' : 'private';
       this.handleRawEvent(kind, ev);
@@ -375,7 +421,8 @@ export class QQChannel extends EventEmitter {
           lastUnreadSeq: loadedLastUnreadSeq,
           lastReadSeq: loadedLastReadSeq,
           unread: data.unread,
-          readReferences: [],
+          recalled: new Map(Array.isArray(data.recalled) ? data.recalled : []),
+          readReferences: Array.isArray(data.unreadPositions) ? data.unreadPositions : [],
           recentMessages: [],
           lastIncomingMessageId: String(data.lastIncomingMessageId ?? ''),
           lastMessageAt: Number(data.lastMessageAt) || 0,
@@ -785,6 +832,7 @@ export class QQChannel extends EventEmitter {
         lastUnreadSeq: 0,
         lastReadSeq: 0,
         unread: [],
+        recalled: new Map(),
         readReferences: [],
         recentMessages: [],
         lastIncomingMessageId: '',
@@ -808,9 +856,20 @@ export class QQChannel extends EventEmitter {
     const userId = String(ev.sender_id ?? ev.user_id ?? '');
     const msgId = String(ev.message_id ?? '');
     if (!peerId || !msgId || !this.isAllowed(kind, peerId)) return;
+    const key = kind + ':' + peerId;
+    if (this.isRecalled(key, msgId)) return;
+    if (ev.post_type === 'notice' && ev.notice_type === (kind === 'group' ? 'group_recall' : 'friend_recall')) {
+      const conv = this.ensureConv(kind, peerId);
+      forgetMessage(conv, msgId);
+      const view = this.stagedReads.get(key)?.view;
+      if (view) forgetMessage(view, msgId);
+      const seq = conv.recalled.get(msgId)!;
+      this.reminders?.acknowledge(key, convMeta(conv), seq ? [seq] : []);
+      this.emit('recall', { key, messageId: msgId, unreadCount: conv.unreadCount,
+        replacement: conv.unread.findLast(r => r.stage === 0) } satisfies RecallEvent);
+      return;
+    }
     if (selfId && userId === selfId) return;
-
-    const key = `${kind}:${peerId}`;
     if (this.reminders?.seen(key, msgId)) return;
 
     const conv = this.ensureConv(kind, peerId);
@@ -894,6 +953,10 @@ export class QQChannel extends EventEmitter {
 
   getLastAiReplyAt(key: string): number {
     return this.conversations.get(key)?.lastAiReplyAt ?? 0;
+  }
+
+  isRecalled(key: string, id: string): boolean {
+    return this.conversations.get(key)?.recalled.has(id) ?? false;
   }
 
   getUnreadCount(key: string): number {
@@ -1076,7 +1139,7 @@ export class QQChannel extends EventEmitter {
     }
     for (const r of live.unread) knownSeqById.set(r.messageId, r.seq);
 
-    const formattedEntries = rawRows.filter(row => (knownSeqById.get(String(row.message_id)) ?? 0) <= ackedBefore).map((row, idx) => {
+    const formattedEntries = rawRows.filter(row => !live.recalled.has(String(row.message_id)) && (knownSeqById.get(String(row.message_id)) ?? 0) <= ackedBefore).map((row, idx) => {
       this.observeCardSegments?.(row.message);
       const mid = String(row.message_id ?? '');
       const knownSeq = mid ? knownSeqById.get(mid) : undefined;
@@ -1273,7 +1336,7 @@ export class QQChannel extends EventEmitter {
       const lastShownId = kept.length > 0 ? kept[kept.length - 1].rawId : '';
 
       const newerUnreadCount =
-        !coversLatest && maxCoveredSeq > prevReadSeq ? Math.max(0, conv.lastUnreadSeq - maxCoveredSeq) : 0;
+        !coversLatest && maxCoveredSeq > prevReadSeq ? unreadAfter(conv, maxCoveredSeq) : 0;
 
       // NTQQ pages are newest first. After restart some arrivals no longer have a local seq.
       let remaining = continuationPending?.remainingCount ?? (coversLatest ? unreadBeforeFetch : 0);
@@ -1370,7 +1433,7 @@ export class QQChannel extends EventEmitter {
         conv.lastHistoryReadAt = now;
       }
       if (advanced || acked.length) {
-        const remaining = Math.min(500, Math.max(0, conv.lastUnreadSeq - conv.lastReadSeq));
+        const remaining = Math.min(500, unreadAfter(conv, conv.lastReadSeq));
         const buried = conv.unread.filter(r => r.seq <= conv.lastReadSeq).length;
         conv.unreadCount = Math.min(500, remaining + buried);
         if (conv === live) this.reminders?.acknowledge(key, convMeta(conv), acked.map(r => r.seq));
@@ -1473,7 +1536,7 @@ export class QQChannel extends EventEmitter {
     const cfg = this.getConfig();
     const selfId = this.transport.account;
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
-    return rows.map((row) => {
+    return rows.filter(row => !this.isRecalled(key, String(row.message_id))).map((row) => {
       this.observeCardSegments?.(row.message);
       const nativeId = String(row.message_id ?? '');
       const rawTime = Number(row.time ?? 0);
@@ -1524,7 +1587,7 @@ export class QQChannel extends EventEmitter {
         reverseOrder: after > 0 && anchor ? false : params.reverseOrder !== false,
       });
     }
-    const candidates = rawRows.map(row => {
+    const candidates = rawRows.filter(row => !this.isRecalled(key, String(row.message_id))).map(row => {
       const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ });
       this.applySenderNames(kind, peerId, msg, peerNames);
       return msg;
@@ -1551,6 +1614,7 @@ export class QQChannel extends EventEmitter {
         const rows = await this.transport.getHistory({ kind, peerId, count, reverseOrder: true });
         const cfg = this.getConfig();
         const formatted = rows
+          .filter(row => !conv.recalled.has(String(row.message_id)))
           .map((r) => formatRawMessageForModel(r, { selfId: this.transport!.account, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 300 }))
           .sort((a, b) => (a.time || 0) - (b.time || 0));
         if (formatted.length) return { messages: formatted, lastAiReplyAgo, unreadCount: conv.unreadCount };
@@ -1559,7 +1623,12 @@ export class QQChannel extends EventEmitter {
     return { messages: conv.recentMessages.slice(-count), lastAiReplyAgo, unreadCount: conv.unreadCount };
   }
 
+  private readonly deliveries = new WeakMap<object, Map<string, DeliveryProgress>>();
+
   async sendMessage(params: {
+    sendTurn?: object;
+    retryId?: string;
+    onFirstReceipt?: () => void;
     key: string;
     messages?: unknown;
     replyToMessageId?: string | number;
@@ -1593,6 +1662,7 @@ export class QQChannel extends EventEmitter {
       const atIds = b.atUserIds?.length ? b.atUserIds : (i === 0 ? topAtIds : []);
       if (kind === 'private' && atIds.length > 0) throw new Error('私聊不支持 @，仅群聊可使用 atUserIds');
       const replyId = resolveReferenceMessageId(refState, b.replyTo ?? (i === 0 ? params.replyToMessageId : undefined), '引用目标');
+      if (replyId && conv.recalled.has(replyId)) throw Error('引用目标已撤回');
       const bubbleAutoAtReply = b.autoAtReply ?? (i === 0 ? topAutoAtReply : true);
       const autoAt = kind === 'group' && Boolean(replyId) && atIds.length === 0 && bubbleAutoAtReply;
       if (!b.text && atIds.length === 0 && !autoAt) {
@@ -1612,42 +1682,76 @@ export class QQChannel extends EventEmitter {
     }
 
     const delayPerChar = this.getConfig().qq.sendDelayPerCharMs;
-    const sentIds: string[] = [];
-    const mentioned: string[] = [];
-
-    for (let i = 0; i < prepared.length; i++) {
-      const item = prepared[i];
-      if (i > 0 && delayPerChar > 0) {
-        const waitMs = Math.min(1500, Math.max(150, item.text.length * delayPerChar));
-        await new Promise((r) => setTimeout(r, waitMs));
-      }
-      const segments: QQSegment[] = [];
-      if (item.replyId) {
-        segments.push({ type: 'reply', data: { id: item.replyId, ...(item.autoAt ? { autoAt: true } : {}) } });
-      }
-      if (kind === 'group' && item.atIds.length > 0) {
-        for (let j = 0; j < item.atIds.length; j++) {
-          const uid = item.atIds[j];
-          const name = recentNames.get(uid);
-          segments.push({ type: 'at', data: { qq: uid, ...(name ? { name } : {}) } });
-          if (j < item.atIds.length - 1) segments.push({ type: 'text', data: { text: ' ' } });
-          if (!mentioned.includes(uid)) mentioned.push(uid);
+    // Bind retries to a live turn and the exact resolved batch. No text is kept after failure.
+    const fingerprint = createHash('sha256').update(JSON.stringify([selfId, key, prepared])).digest('hex');
+    const deliveries = params.sendTurn && (this.deliveries.get(params.sendTurn) ?? new Map<string, DeliveryProgress>());
+    const prior = deliveries?.get(fingerprint);
+    if (params.retryId != null && (!prior || params.retryId !== prior.retryId)) {
+      throw Error('重试编号已失效或与本轮会话、整组参数不符，请先核对历史');
+    }
+    if (prior?.inFlight) throw Error('这组消息正在发送，请等待回执');
+    if (prior?.unknown) throw Error('上次投递结果未知，请先核对历史，只补发确认缺失的消息');
+    const progress: DeliveryProgress = prior ?? {
+      retryId: randomUUID(), sentIds: [], mentioned: [], confirmed: 0, unknown: false, inFlight: false,
+    };
+    if (params.sendTurn && deliveries) {
+      deliveries.set(fingerprint, progress);
+      this.deliveries.set(params.sendTurn, deliveries);
+    }
+    progress.inFlight = true;
+    const { sentIds, mentioned } = progress;
+    try {
+      for (let i = progress.confirmed; i < prepared.length; i++) {
+        const item = prepared[i];
+        if (i > 0 && delayPerChar > 0) {
+          const waitMs = Math.min(1500, Math.max(150, item.text.length * delayPerChar));
+          await new Promise((r) => setTimeout(r, waitMs));
         }
-        segments.push({ type: 'text', data: { text: item.text ? ` ${item.text}` : ' ' } });
-      } else if (item.text) {
-        segments.push({ type: 'text', data: { text: item.text } });
+        if (item.replyId && conv.recalled.has(item.replyId)) throw Error('引用目标已撤回');
+        const segments: QQSegment[] = [];
+        if (item.replyId) {
+          segments.push({ type: 'reply', data: { id: item.replyId, ...(item.autoAt ? { autoAt: true } : {}) } });
+        }
+        if (kind === 'group' && item.atIds.length > 0) {
+          for (let j = 0; j < item.atIds.length; j++) {
+            const uid = item.atIds[j];
+            const name = recentNames.get(uid);
+            segments.push({ type: 'at', data: { qq: uid, ...(name ? { name } : {}) } });
+            if (j < item.atIds.length - 1) segments.push({ type: 'text', data: { text: ' ' } });
+            if (!mentioned.includes(uid)) mentioned.push(uid);
+          }
+          segments.push({ type: 'text', data: { text: item.text ? ` ${item.text}` : ' ' } });
+        } else if (item.text) {
+          segments.push({ type: 'text', data: { text: item.text } });
+        }
+        const receipt = await this.transport.sendMessage({ kind, peerId, segments });
+        progress.confirmed++;
+        if (receipt?.message_id) sentIds.push(String(receipt.message_id));
+        if (i === 0) params.onFirstReceipt?.();
+        conv.lastAiReplyAt = this.nowFn();
+        this.reminders?.save(key, convMeta(conv));
+        if (i === 0) this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
+        for (const uid of receipt?.mentionedUserIds ?? []) {
+          if (uid && !mentioned.includes(uid)) mentioned.push(uid);
+        }
       }
-      const receipt = await this.transport.sendMessage({ kind, peerId, segments }).catch(err => {
-        if (!i) throw err;
-        throw new Error('已发出前 ' + i + ' 条，请勿重复发送。第 ' + (i + 1) + ' 条失败：' + String(err));
-      });
-      conv.lastAiReplyAt = this.nowFn();
-      this.reminders?.save(key, convMeta(conv));
-      if (i === 0) this.emit('ai_reply', { key, at: conv.lastAiReplyAt });
-      if (receipt?.message_id) sentIds.push(String(receipt.message_id));
-      for (const uid of receipt?.mentionedUserIds ?? []) {
-        if (uid && !mentioned.includes(uid)) mentioned.push(uid);
+      deliveries?.delete(fingerprint);
+    } catch (error) {
+      progress.unknown = /未知|超时|断开|连接已关闭|timeout|ECONNRESET|EPIPE/i.test(String(error));
+      const n = progress.confirmed;
+      if (n === prepared.length) {
+        deliveries?.delete(fingerprint);
+        throw Error('全部消息已送达，记录失败，请勿重复发送：' + String(error));
       }
+      if (!n && !progress.unknown) {
+        deliveries?.delete(fingerprint);
+        throw error;
+      }
+      const hint = progress.unknown ? '投递结果未知，请核对历史，勿直接重发。'
+        : deliveries ? '本轮重试请保留完整参数并传 retryId=' + progress.retryId + '。' : '请只补发未送达部分。';
+      throw Error('已发出前 ' + n + ' 条，' + hint + '第 ' + (n + 1) + ' 条失败：' + String(error));
+    } finally {
+      progress.inFlight = false;
     }
 
     return {
@@ -1688,7 +1792,9 @@ export class QQChannel extends EventEmitter {
       isAllowed: (kind: QQChatKind, peerId: string): boolean => this.isAllowed(kind, peerId),
       resolveRef: (key: string, ref: string | number | undefined): string | undefined => {
         const conv = this.conversations.get(key);
-        return resolveReferenceMessageId({ bufferId: this.bufferId, unread: conv?.unread, readReferences: conv?.readReferences }, ref);
+        const id = resolveReferenceMessageId({ bufferId: this.bufferId, unread: conv?.unread, readReferences: conv?.readReferences }, ref);
+        if (id && conv?.recalled.has(id)) throw Error('引用目标已撤回');
+        return id;
       },
       recordAiReply: (key: string): void => {
         const parsed = parseQQKey(key);
