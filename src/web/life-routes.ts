@@ -574,6 +574,7 @@ export async function handleLifeRoutes(
 
   if (req.method === 'GET' && pathname === '/api/life/delegates') {
     const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+    const withPhase = (task: DelegateTaskRow) => ({ ...task, phase: ctx.lifeRunner?.taskPhase?.(task.id) });
     if (url.searchParams.has('id')) {
       const id = Number(url.searchParams.get('id'));
       const task = ctx.lifeStore.getDelegateTask(id);
@@ -582,19 +583,28 @@ export async function handleLifeRoutes(
         return true;
       }
       const wait = clampInt(url.searchParams.get('waitSec'), 0, 0, 60);
-      const item = wait && ctx.lifeRunner ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
+      // A queued child needs its caller to finish this turn and yield the slot.
+      const queued = background && ctx.lifeRunner?.taskPhase?.(id) === 'queued';
+      const item = wait && !queued && ctx.lifeRunner ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
       let consumed = false;
       if (item && item.status !== 'running') {
         if (parentTaskId) ctx.lifeRunner?.collectChild(parentTaskId, item);
         if (actor === 'foreground') consumed = ctx.scheduler?.consumeDelegateReport(item.id, source) ?? false;
       }
-      ctx.sendJson(res, 200, { items: item ? [item] : [], consumed });
+      ctx.sendJson(res, 200, { items: item ? [withPhase(item)] : [], consumed });
       return true;
     }
-    ctx.sendJson(res, 200, {
-      items: ctx.lifeStore.listDelegateTasks(limit, scoped ? source : undefined, scoped ? replyTarget : undefined, scoped ? trustTier : undefined),
-      runner: external ? undefined : ctx.lifeRunner?.getStatus() ?? null,
-    });
+    const items = ctx.lifeStore.listDelegateTasks(limit, scoped ? source : undefined, scoped ? replyTarget : undefined, scoped ? trustTier : undefined);
+    const runner = scoped ? undefined : ctx.lifeRunner?.getStatus() ?? null;
+    if (actor === 'webui') {
+      const recent = new Set(items.map(task => task.id));
+      for (const { id } of runner?.delegateTasks ?? []) {
+        if (recent.has(id)) continue;
+        const task = ctx.lifeStore.getDelegateTask(id);
+        if (task) items.push(task);
+      }
+    }
+    ctx.sendJson(res, 200, { items: items.map(withPhase), runner });
     return true;
   }
 
@@ -621,7 +631,7 @@ export async function handleLifeRoutes(
       ignoreQuota: !external && body.ignoreQuota === true,
     });
     ctx.onLifeChange?.();
-    ctx.sendJson(res, 200, resDel);
+    ctx.sendJson(res, 200, resDel.started ? { ...resDel, phase: ctx.lifeRunner.taskPhase?.(resDel.task.id) } : resDel);
     return true;
   }
 

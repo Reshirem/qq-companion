@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { readVoice, transcribeVoice, voiceCommand } from './voice.ts';
+import { cachedVoice, readVoice, transcribeVoice, voiceCommand } from './voice.ts';
 import path from 'node:path';
 import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
 import { prepareImageDetail, type NormalizedCropRect } from '../media/detail.ts';
@@ -49,7 +49,10 @@ export class QQMediaService {
   private readonly videoRefs: MediaReferenceStore;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(opts: { channel: QQChannel; marketStickers: MarketStickerStore; fetchImpl?: typeof fetch }) {
+  private readonly rootDir?: string;
+
+  constructor(opts: { channel: QQChannel; marketStickers: MarketStickerStore; fetchImpl?: typeof fetch; rootDir?: string }) {
+    this.rootDir = opts.rootDir;
     this.channel = opts.channel;
     this.marketStickers = opts.marketStickers;
     this.nativeMedia = new NativeMediaBridge(() => this.channel.getMediaHost().getNativeQQ());
@@ -376,8 +379,19 @@ export class QQMediaService {
     };
   }
 
+  voiceStatus() {
+    const model = process.env.QQ_VOICE_COMMAND ? '自定义转写器' : 'Paraformer 中文 · SILK';
+    try {
+      const [program] = voiceCommand(this.rootDir);
+      if (!fs.existsSync(program)) throw Error('找不到本机转写程序');
+      return { model, ready:true, hint:'按需转写，识别时才加载模型' };
+    } catch (error) {
+      return { model, ready:false, hint:(error as Error).message };
+    }
+  }
+
   async getMessageAudio({key, messageId}: {key:string; messageId:string | number}) {
-    const command = voiceCommand();
+    const command = voiceCommand(this.rootDir);
     const { kind, peerId } = parseQQKey(key);
     const host = this.channel.getMediaHost();
     if (!host.isAllowed(kind, peerId)) throw Error('会话不在允许名单内');
@@ -392,11 +406,22 @@ export class QQMediaService {
         throw Error('语音读取期间 QQ 连接已切换');
       }
     };
-    const peer = await bridge.resolvePeer(kind,peerId);
-    ensureSame();
-    const item = await bridge.call('local_voice',{peer,messageId:id}) as {file?:string; md5?:string};
-    ensureSame();
-    const bytes = await readVoice(qq.mediaRoot,item);
+    let bytes: Buffer | null = null;
+    if (bridge.read) {
+      const rows = await bridge.read('history', {kind, peer:peerId, anchor:id, count:1, older:true}).catch(() => []) as RawQQMessage[];
+      ensureSame();
+      const row = rows.find(m => String(m.message_id) === id);
+      const data = row?.message?.find(s => s.type === 'voice')?.data;
+      if (data) bytes = await cachedVoice(qq.mediaRoot, data);
+    }
+    if (!bytes) {
+      ensureSame();
+      const peer = await bridge.resolvePeer(kind,peerId);
+      ensureSame();
+      const item = await bridge.call('local_voice',{peer,messageId:id}) as {file?:string; md5?:string};
+      ensureSame();
+      bytes = await readVoice(qq.mediaRoot,item);
+    }
     ensureSame();
     const transcript = await transcribeVoice(command,bytes);
     ensureSame();

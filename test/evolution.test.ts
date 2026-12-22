@@ -1363,7 +1363,7 @@ test('LifeRunner.runMemoryConsolidateNow persists routine error/ok/skipped/cance
   }
 });
 
-test('External self_delegate routes through LifeRunner (locks notifyTargetKey, enforces concurrency cap, scrubs secrets) while evo_propose stays pure in EvolutionRunner', async () => {
+test('External self_delegate routes through LifeRunner (locks notifyTargetKey, reuses identical work, scrubs secrets) while evo_propose stays pure in EvolutionRunner', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-ext-del-'));
   const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
   let now = Date.parse('2026-12-17T01:15:00Z');
@@ -1532,7 +1532,8 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, e
       return { status: outStatus, body: outBody as Record<string, unknown> };
     };
 
-    // External proposals stay in the inbox without advancing the scheduled wake.
+    // Enabled external proposals stay in the inbox without advancing the scheduled wake.
+    evoStore.requireExternalApproval = true;
     evoStore.setMeta('next_wake_at', String(now + 2 * 60 * 60_000));
     const goalRes = await callSystemRoute(
       'POST',
@@ -1583,16 +1584,17 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, e
     assert.equal(evoStateRes.status, 200);
     assert.equal('delegates' in evoStateRes.body, false);
 
-    // 3. Second concurrent external delegate is rejected while first is still running
+    // 3. The same work is reused while the first delegate is still running
     const delRes2 = await callLifeRoute(
       'POST',
       '/api/life/delegates',
-      { title: '并发第二条', prompt: '再来一个' },
+      { title: '核实本地工具能力', prompt: '请检查本地工具版本' },
       { 'x-mcp-actor': 'foreground' },
     );
     assert.equal(delRes2.status, 200);
-    assert.equal(delRes2.body.started, false);
-    assert.ok(String(delRes2.body.error).includes('外部会话'));
+    assert.equal(delRes2.body.started, true);
+    assert.equal(delRes2.body.reused, true);
+    assert.equal((delRes2.body.task as { id: number }).id, task1.id);
 
     // 4. Release first delegate -> secret in summary is scrubbed before callback!
     await new Promise((r) => setTimeout(r, 20));

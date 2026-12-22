@@ -7,6 +7,7 @@ import { apiFetch } from '../api.js';
 const html = htm.bind(h);
 
 const labels = {
+  queued:'排队中', waiting:'等待子任务', canceling:'中止中',
   ok:'完成', error:'出错', skipped:'跳过', running:'进行中', completed:'已完成', failed:'失败', canceled:'已取消',
   ready:'待分享', handed_off:'已交接', sent:'已发送', dismissed:'已略过', expired:'已过期',
   pending:'待执行', triggered:'已触发', done:'已完成', reminder:'提醒', followup:'跟进', activity:'活动', solo:'独处预约',
@@ -15,6 +16,42 @@ const labels = {
 function fmtTime(ms) {
   if (!ms) return '-';
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false }); } catch { return String(ms); }
+}
+
+export function DelegateTree({ delegates, runner, busy, cancelDelegate }) {
+  const resources = runner?.resources;
+  const active = new Map((runner?.delegateTasks || []).map(item => [item.id, item]));
+  const children = new Map();
+  const ids = new Set(delegates.map(d => d.id));
+  for (const d of delegates) {
+    const parent = ids.has(d.parentTaskId) ? d.parentTaskId : 0;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(d);
+  }
+  const rows = [];
+  function visit(parent, depth) {
+    for (const d of children.get(parent) || []) {
+      const info = active.get(d.id);
+      const state = info?.phase || d.status;
+      rows.push(html`
+        <article key=${d.id} class="list-row" style=${{marginLeft: Math.min(depth, 6) * 16}}>
+          <div class="spread">
+            <strong>${depth ? '↳ ' : ''}${d.title}</strong>
+            ${d.status === 'running' && html`<button class="btn sm danger" disabled=${busy || state === 'canceling'} onClick=${() => cancelDelegate(d.id)}>中止</button>`}
+          </div>
+          <div class="msg-meta">#${d.id} · ${labels[state] || state} · ${d.parentTaskId ? '交还任务 #' + d.parentTaskId : d.replyTarget || d.notifyTargetKey || 'webui'} · ${d.trustOrigin} · ${d.engine}/${d.model}</div>
+          ${info && html`<div class="msg-meta">${info.queueReason} 已用 ${Math.floor(info.elapsedMs / 1000)} 秒 · 最近进展 ${fmtTime(info.lastProgressAt)}</div>`}
+          ${d.errorText && html`<div class="error-banner">${d.errorText}</div>`}
+          ${d.summary && html`<details><summary>查看结果</summary><div class="body-text">${d.summary}</div></details>`}
+        </article>`);
+      visit(d.id, depth + 1);
+    }
+  }
+  visit(0, 0);
+  return html`<div style="margin-top:8px;display:grid;gap:6px">
+    ${resources && html`<div class="msg-meta">共享后台名额 ${resources.active}/${resources.limit} · 排队 ${resources.queued}${resources.foreground ? ' · 前台优先' : ''}</div>`}
+    ${rows.length ? rows : html`<div class="msg-meta">暂无委派记录</div>`}
+  </div>`;
 }
 
 export function MemoryModelField({ value, onChange, models, placeholder, loading, error, refresh }) {
@@ -394,20 +431,7 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
             <h3 style="margin:0">后台委派（${delegates.length} 条）</h3>
             <button class="btn sm" disabled=${busy} onClick=${loadLists}>刷新</button>
           </div>
-          <div style="margin-top:8px;display:grid;gap:6px">
-            ${delegates.length === 0
-              ? html`<div class="msg-meta">暂无委派记录</div>`
-              : delegates.map((d) => html`
-                <article class="list-row">
-                  <div class="spread">
-                    <strong>${d.title}</strong>
-                    ${d.status === 'running' && html`<button class="btn sm danger" disabled=${busy} onClick=${() => cancelDelegate(d.id)}>中止</button>`}
-                  </div>
-                  <div class="msg-meta">#${d.id} · ${labels[d.status] || d.status} · ${d.parentTaskId ? '交还任务 #' + d.parentTaskId : d.replyTarget || d.notifyTargetKey || 'webui'} · ${d.trustOrigin} · ${d.engine}/${d.model}</div>
-                  ${d.errorText && html`<div class="error-banner">${d.errorText}</div>`}
-                  ${d.summary && html`<details><summary>查看结果</summary><div class="body-text">${d.summary}</div></details>`}
-                </article>`)}
-          </div>
+          <${DelegateTree} delegates=${delegates} runner=${life.runner} busy=${busy} cancelDelegate=${cancelDelegate} />
         </div>`}
         ${view === 'thoughts' && html`
         <div class="card">

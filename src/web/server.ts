@@ -276,6 +276,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           runtime: deps.runtime.getStatus(),
           activeTurn: deps.runtime.getActiveTurn?.() ?? null,
           qq: deps.qqChannel?.getStatus() ?? null,
+          voice: deps.mediaService?.voiceStatus?.() ?? null,
           scheduler: deps.scheduler?.getStatus() ?? null,
           decisionBaseRole: deps.decisionGate?.getBaseRoleSnapshot() ?? null,
           memory: deps.memoryStore?.getStatus() ?? null,

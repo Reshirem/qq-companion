@@ -14,6 +14,7 @@ export type EvalTrigger =
   | 'free-solo'
   | 'evolution'
   | 'delegate'
+  | 'reflection'
   | 'crash-recovery'
   | 'memory-consolidate'
   | 'self-intent'
@@ -209,7 +210,7 @@ export function detectTurnFlags(input: Pick<
   const reportedOnQQ = input.trigger === 'delegate' && input.toolCalls.some(t =>
     t.name.startsWith('qq_send_') && !t.error && ['done', 'completed', 'success'].includes(t.status));
   const quietQQ = (input.trigger.startsWith('qq-') || reportedOnQQ) && stop === 'end_turn' && !input.errorText;
-  if (!quietQQ && input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && !text && !flags.includes('canceled')) {
+  if (!quietQQ && input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && input.trigger !== 'reflection' && !text && !flags.includes('canceled')) {
     flags.push('empty_reply');
   }
   if (input.toolCalls.some((t) => Boolean(t.error) || t.status === 'failed' || t.status === 'error')) {
@@ -606,7 +607,7 @@ export class EvalStore {
   countRecentErrorsSince(afterId: number, options?: { excludeBackgroundToolOnly?: boolean }): number {
     const excludeBgToolOnly = options?.excludeBackgroundToolOnly === true;
     const condition = excludeBgToolOnly
-      ? `(flags_json LIKE '%"error_stop"%' OR (flags_json LIKE '%"tool_failed"%' AND trigger NOT IN ('evolution', 'delegate', 'solo-life', 'free-solo')))`
+      ? `trigger != 'reflection' AND (flags_json LIKE '%"error_stop"%' OR (flags_json LIKE '%"tool_failed"%' AND trigger NOT IN ('evolution', 'delegate', 'solo-life', 'free-solo')))`
       : `(flags_json LIKE '%"error_stop"%' OR flags_json LIKE '%"tool_failed"%')`;
     const row = this.db
       .prepare(

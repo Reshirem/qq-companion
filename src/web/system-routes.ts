@@ -1,3 +1,4 @@
+import { ExternalSuggestionsClosed } from '../evolution/store.ts';
 import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -468,7 +469,7 @@ export async function handleSystemRoutes(
     const body = await ctx.readJsonBody(req);
     if (pathname === '/api/evolution/approval-policy') {
       if (typeof body.enabled !== 'boolean') {
-        ctx.sendJson(res, 400, { error: '请指定是否开启外部建议审核' });
+        ctx.sendJson(res, 400, { error: '请指定是否接收外部成长建议' });
         return true;
       }
       ctx.evolutionStore.requireExternalApproval = body.enabled;
@@ -530,6 +531,14 @@ export async function handleSystemRoutes(
     const proposalId = Number(body.proposalId ?? 0);
     // The former schema had no neutral ID or decision. Some clients filled both on new self reports.
     const legacyReport = body.ideaOrigin === 'self' && title && body.decision === 'adopt';
+    if (legacyReport && Number.isSafeInteger(proposalId) && proposalId > 0) {
+      const referenced = ctx.evolutionStore.getGoal(proposalId);
+      if (referenced?.ideaOrigin === 'suggestion' && referenced.title === title &&
+          (trust.trustTier === 'trusted' || referenced.sourceScope === trust.sourceScope && !referenced.candidateId)) {
+        ctx.sendJson(res, 400, { error: '已有建议请用 suggestion 和原编号复核，独立发现请用 decision=create、proposalId=0。' });
+        return true;
+      }
+    }
     const decision = legacyReport ? 'create' : body.decision ?? (proposalId === 0 ? 'create' : undefined);
     if (decision !== 'create') {
       if (body.ideaOrigin === 'self' || !Number.isSafeInteger(proposalId) || proposalId < 1 ||
@@ -574,19 +583,45 @@ export async function handleSystemRoutes(
       ctx.sendJson(res, 400, { error: '请说明自主分析的依据，尚未核实可记为 suggestion' });
       return true;
     }
-    const goal = ctx.evolutionStore.createGoal({
-      ideaOrigin,
-      evidence: evidence || (candidate ? candidate.rationale || '自主采纳的兴趣 #' + candidate.id : ''),
-      title,
-      text: typeof body.text === 'string' ? body.text : '',
-      kind: (body.kind as EvolutionGoalKind) || 'explore',
-      trustOrigin: candidate?.trustOrigin ?? trust.trustTier,
-      sourceScope: candidate?.sourceScope ?? trust.sourceScope,
-      candidateId,
-      priority: body.priority !== undefined ? Number(body.priority) : undefined,
-      hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
-      nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
-    });
+    const reflectionId = Number(req.headers['x-reflection-eval'] || 0);
+    const reflected = reflectionId ? ctx.evalStore.getTurn(reflectionId) : null;
+    if (reflectionId && (!reflected || reflected.sourceScope !== trust.sourceScope || reflected.trustTier !== trust.trustTier)) {
+      ctx.sendJson(res, 403, { error: '复盘来源不匹配' });
+      return true;
+    }
+    const sourceTurnId = candidate?.sourceEvalId ? ctx.evalStore.getTurn(candidate.sourceEvalId)?.turnId
+      : reflected?.turnId ?? (trust.actor === 'foreground' ? ctx.brainManager.getActiveTurn?.()?.turnId : undefined);
+    let sourceTaskId = trust.parentTaskId;
+    if (reflected?.trigger === 'delegate') {
+      try {
+        const event = JSON.parse(reflected.promptPreview);
+        if (event.event === 'delegate.result' && Number.isSafeInteger(event.id)) sourceTaskId = event.id;
+      } catch { /* preview may be truncated */ }
+    }
+    let goal;
+    try {
+      goal = ctx.evolutionStore.createGoal({
+        ideaOrigin,
+        originalMotive: candidate?.detail || candidate?.title,
+        sourceActor: reflected ? 'reflection' : trust.actor,
+        sourceTurnId,
+        sourceTaskId,
+        evidence: evidence || (candidate ? candidate.rationale || '自主采纳的兴趣 #' + candidate.id : ''),
+        title,
+        text: typeof body.text === 'string' ? body.text : '',
+        kind: (body.kind as EvolutionGoalKind) || 'explore',
+        trustOrigin: candidate?.trustOrigin ?? trust.trustTier,
+        sourceScope: candidate?.sourceScope ?? trust.sourceScope,
+        candidateId,
+        priority: body.priority !== undefined ? Number(body.priority) : undefined,
+        hypothesis: typeof body.hypothesis === 'string' ? body.hypothesis : '',
+        nextStep: typeof body.nextStep === 'string' ? body.nextStep : '',
+      });
+    } catch (err) {
+      if (!(err instanceof ExternalSuggestionsClosed)) throw err;
+      ctx.sendJson(res, 403, { error: err.message });
+      return true;
+    }
     let startedNow = false;
     if (goal.status === 'queued' && !candidate && body.runNow === true && trust.actor === 'webui'
         && !ctx.evolutionRunner.getStatus().paused && !ctx.evolutionRunner.getStatus().running) {

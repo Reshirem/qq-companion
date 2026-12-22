@@ -1,3 +1,4 @@
+import { backgroundResources, type BackgroundResources } from './resources.ts';
 import { SOLO_CORE, soloContext } from './solo.ts';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -53,9 +54,26 @@ export interface LifeRunnerOptions {
   onDelegateFinished?: (task: DelegateTaskRow) => void;
   now?: () => number;
   foregroundBusy?: () => boolean;
+  resources?: BackgroundResources;
   getGrowthFeedback?: () => string;
   random?: () => number;
   tickMs?: number;
+}
+
+type DelegatePhase = 'queued' | 'running' | 'waiting' | 'canceling';
+
+interface ActiveDelegate {
+  task: DelegateTaskRow;
+  signature: string;
+  brain?: BrainRuntime;
+  abort: AbortController;
+  phase: DelegatePhase;
+  waiters: Set<() => void>;
+  collected: Set<number>;
+  startedAt: number;
+  lastProgressAt: number;
+  rootId: number;
+  rejectedStarts: number;
 }
 
 export interface LifeRunnerStatusSnapshot {
@@ -66,11 +84,16 @@ export interface LifeRunnerStatusSnapshot {
   routineReason: string;
   runningDelegates: number;
   externalDelegate?: {
-    phase: 'running' | 'waiting' | 'canceling';
+    phase: DelegatePhase;
     elapsedMs: number;
     rejectedStarts: number;
     activeChildren: number;
   };
+  resources: ReturnType<BackgroundResources['getStatus']>;
+  delegateTasks: Array<{
+    id: number; parentTaskId: number; phase: DelegatePhase; elapsedMs: number;
+    lastProgressAt: number; queueReason?: string;
+  }>;
   effectiveDelegateBrain: BrainProfileConfig;
 }
 
@@ -104,16 +127,15 @@ export class LifeRunner extends EventEmitter {
   private routineReason = '';
   private activeRoutineBrain: BrainRuntime | null = null;
   private activeRoutineAbort: AbortController | null = null;
-  private activeDelegates = new Map<number, {
-    brain: BrainRuntime; canceled: boolean; waiters: Set<() => void>; collected: Set<number>;
-    external: boolean; root: boolean; startedAt: number; rejectedStarts: number; waiting: boolean;
-  }>();
+  private activeDelegates = new Map<number, ActiveDelegate>();
+  private readonly resources: BackgroundResources;
   private tickTimer: NodeJS.Timeout | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
 
   constructor(options: LifeRunnerOptions) {
     super();
     this.opts = options;
+    this.resources = options.resources ?? backgroundResources;
     this.nowFn = options.now ?? (() => Date.now());
     this.tickMs = Math.max(200, options.tickMs ?? 30_000);
     this.fetchUsageFn = options.fetchUsageImpl ?? fetchAgyUsage;
@@ -134,14 +156,22 @@ export class LifeRunner extends EventEmitter {
   }
 
   getStatus(): LifeRunnerStatusSnapshot {
-    const external = [...this.activeDelegates.values()].filter(task => task.external);
-    const root = external.find(task => task.root);
+    const tasks = [...this.activeDelegates.values()];
+    const root = tasks.find(({task}) => task.trustOrigin === 'external' && !task.parentTaskId);
+    const resources = this.resources.getStatus();
+    const now = this.nowFn();
     return {
+      resources,
+      delegateTasks: tasks.map(({task, phase, startedAt, lastProgressAt}) => ({
+        id: task.id, parentTaskId: task.parentTaskId || 0, phase, lastProgressAt,
+        elapsedMs: Math.max(0, now - startedAt),
+        queueReason: phase === 'queued' ? resources.foreground ? '前台优先，等待后台名额' : '等待后台名额' : undefined,
+      })),
       externalDelegate: root ? {
-        phase: root.canceled ? 'canceling' : root.waiting ? 'waiting' : 'running',
+        phase: root.phase,
         elapsedMs: Math.max(0, this.nowFn() - root.startedAt),
         rejectedStarts: root.rejectedStarts,
-        activeChildren: external.length - 1,
+        activeChildren: tasks.filter(t => t.rootId === root.task.id).length - 1,
       } : undefined,
       solo: this.opts.lifeStore.getSolo(),
       live: this.liveSolo(),
@@ -174,6 +204,7 @@ export class LifeRunner extends EventEmitter {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.resources.foregroundBusy = this.opts.foregroundBusy;
     this.stopped = false;
     ensureWorkspaceScaffold(path.join(this.opts.rootDir, 'state', 'workspace'));
     const solo = this.opts.lifeStore.getSolo();
@@ -192,6 +223,7 @@ export class LifeRunner extends EventEmitter {
 
   stop(): void {
     this.started = false;
+    if (this.resources.foregroundBusy === this.opts.foregroundBusy) this.resources.foregroundBusy = undefined;
     this.stopped = true;
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
@@ -215,9 +247,10 @@ export class LifeRunner extends EventEmitter {
     this.routineKind = '';
     this.routineReason = '';
     for (const entry of this.activeDelegates.values()) {
-      entry.canceled = true;
+      entry.phase = 'canceling';
+      entry.abort.abort();
       for (const resolve of entry.waiters) resolve();
-      try { entry.brain.stop(); } catch {}
+      try { entry.brain?.stop(); } catch {}
     }
     this.activeDelegates.clear();
     try { this.emitStatus(); } catch {}
@@ -261,11 +294,14 @@ export class LifeRunner extends EventEmitter {
   async cancelDelegate(taskId: number): Promise<boolean> {
     const entry = this.activeDelegates.get(taskId);
     if (!entry) return false;
-    entry.canceled = true;
-    await Promise.all(this.opts.lifeStore.children(taskId).map(child => this.cancelDelegate(child.id)));
-    try { await entry.brain.cancelTurn(); } catch {}
-    try { entry.brain.stop(); } catch {}
-    this.emitStatus();
+    if (entry.phase === 'canceling') return true;
+    entry.phase = 'canceling';
+    entry.abort.abort();
+    const children = this.opts.lifeStore.children(taskId);
+    await Promise.all(children.map(child => this.cancelDelegate(child.id)));
+    try { await entry.brain?.cancelTurn(); } catch {}
+    try { entry.brain?.stop(); } catch {}
+    if (!this.stopped) this.emitStatus();
     return true;
   }
 
@@ -327,14 +363,8 @@ export class LifeRunner extends EventEmitter {
     } else this.startFreeSolo(false);
   }
 
-  private externalSlotOccupied(): boolean {
-    if (!this.opts.lifeStore.hasExternalRoot()) return false;
-    const root = [...this.activeDelegates.values()].find(task => task.external && task.root);
-    if (root) {
-      root.rejectedStarts++;
-      this.emitStatus();
-    }
-    return true;
+  taskPhase(id: number) {
+    return this.activeDelegates.get(id)?.phase;
   }
 
   async startDelegate(input: {
@@ -351,7 +381,7 @@ export class LifeRunner extends EventEmitter {
     cwd?: string;
     notifyTargetKey?: string;
     ignoreQuota?: boolean;
-  }): Promise<{ started: true; task: DelegateTaskRow; acknowledged?: boolean; sentAck?: boolean } | { started: false; error: string }> {
+  }): Promise<{ started: true; task: DelegateTaskRow; acknowledged?: boolean; sentAck?: boolean; reused?: boolean } | { started: false; error: string }> {
     const title = String(input.title ?? '').replace(/\s+/g, ' ').trim();
     const prompt = String(input.prompt ?? '').trim();
     if (!title || !prompt) return { started: false, error: 'title 与 prompt 均不能为空' };
@@ -386,11 +416,8 @@ export class LifeRunner extends EventEmitter {
       return { started: false, error: resolved.reason };
     }
 
-    if (this.stopped || (input.parentTaskId && (!parent || !this.activeDelegates.has(parent.id) || this.activeDelegates.get(parent.id)?.canceled))) {
+    if (this.stopped || (input.parentTaskId && (!parent || this.taskPhase(parent.id) !== 'running'))) {
       return { started: false, error: '发起者已停止' };
-    }
-    if (!parent && trustOrigin === 'external' && this.externalSlotOccupied()) {
-      return { started: false, error: '已有外部会话根任务运行中' };
     }
     if (previous && resolved.profile.engine !== previous.engine) return { started: false, error: '续做需要原引擎可用' };
     if (previous && store.sessionRunning(previous.conversationId)) return { started: false, error: '会话正在续做' };
@@ -407,9 +434,26 @@ export class LifeRunner extends EventEmitter {
         return { started: false, error: err instanceof Error ? err.message : String(err) };
       }
       // Sending the acknowledgement yields to other starts and shutdown.
-      if (this.stopped || (trustOrigin === 'external' && this.externalSlotOccupied()) ||
+      if (this.stopped || (parent && this.taskPhase(parent.id) !== 'running') ||
           (previous && store.sessionRunning(previous.conversationId))) {
         return { started: false, error: '委派已停止或已有任务运行中' };
+      }
+    }
+    // Never share work across recipients, parent tasks, trust tiers or resumed sessions.
+    const signature = JSON.stringify([trustOrigin, sourceScope, replyTarget, parent?.id, cwd, resolved.profile, title, prompt, requestedResumeId || 0]);
+    for (let ancestor = parent; ancestor; ancestor = ancestor.parentTaskId ? this.activeDelegates.get(ancestor.parentTaskId)?.task ?? null : null) {
+      if (ancestor.prompt === prompt && ancestor.cwd === cwd && ancestor.engine === resolved.profile.engine &&
+          ancestor.model === resolved.profile.model) {
+        const rootId = this.activeDelegates.get(ancestor.id)?.rootId;
+        const root = rootId && this.activeDelegates.get(rootId);
+        if (root) root.rejectedStarts++;
+        return { started: false, error: '该调查已在上级任务中进行，请拆分不同的子问题' };
+      }
+    }
+    for (const entry of this.activeDelegates.values()) {
+      if (entry.signature === signature && entry.phase !== 'canceling') {
+        return { started: true, task: entry.task, reused: true,
+          acknowledged: receipt?.acknowledged, sentAck: receipt?.sentAck };
       }
     }
     const task = this.opts.lifeStore.createDelegateTask({
@@ -424,7 +468,14 @@ export class LifeRunner extends EventEmitter {
       conversationId: previous?.conversationId,
     });
 
-    void this.executeDelegateTask(task, resolved.profile).catch(err => {
+    const now = this.nowFn();
+    const entry: ActiveDelegate = {
+      task, signature, waiters: new Set(), collected: new Set(), abort: new AbortController(),
+      phase: 'queued', startedAt: now, lastProgressAt: now, rejectedStarts: 0,
+      rootId: parent ? this.activeDelegates.get(parent.id)!.rootId : task.id,
+    };
+    this.activeDelegates.set(task.id, entry);
+    void this.executeDelegateTask(entry, resolved.profile).catch(err => {
       if (this.stopped || store.getDelegateTask(task.id)?.status !== 'running') return;
       this.activeDelegates.delete(task.id);
       const failed = store.finishDelegateTask(task.id, { status: 'failed', errorText: String(err) });
@@ -435,14 +486,14 @@ export class LifeRunner extends EventEmitter {
     return { started: true, task, acknowledged: receipt?.acknowledged, sentAck: receipt?.sentAck };
   }
 
-  private async executeDelegateTask(task: DelegateTaskRow, profile: BrainProfileConfig): Promise<void> {
+  private createDelegateBrain(task: DelegateTaskRow, profile: BrainProfileConfig): BrainRuntime {
     const cfg = this.opts.getConfig();
     const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
       includeExtended: false, coreOverride: DELEGATE_CORE,
       extraAppendix: this.resolveSkillIndexAppendix(),
     });
     const mcp = this.backgroundTools(task.trustOrigin === 'external' ? 'external' : 'delegate', task.sourceScope, task.id);
-    const brain = this.opts.brainManager.createEphemeralBrain({
+    return this.opts.brainManager.createEphemeralBrain({
       profile,
       slot: `delegate-${task.id}`,
       cwd: task.cwd,
@@ -454,12 +505,14 @@ export class LifeRunner extends EventEmitter {
       sessionId: task.conversationId || undefined,
     });
 
-    const entry = {
-      brain, canceled: false, waiters: new Set<() => void>(), collected: new Set<number>(),
-      external: task.trustOrigin === 'external', root: !task.parentTaskId,
-      startedAt: this.nowFn(), rejectedStarts: 0, waiting: false,
-    };
-    this.activeDelegates.set(task.id, entry);
+  }
+
+  private async executeDelegateTask(entry: ActiveDelegate, profile: BrainProfileConfig): Promise<void> {
+    const { task, abort: { signal } } = entry;
+    const cfg = this.opts.getConfig();
+    let release: (() => void) | undefined;
+    const progress = () => { entry.lastProgressAt = this.nowFn(); };
+    const events = ['text_delta', 'thought_delta', 'tool_call', 'tool_update'];
 
     const originLine = task.trustOrigin === 'external'
       ? '来源：外部会话委派（trustOrigin=external）。你可以自行核查本机，回报只含适合原场合的结论和依据。'
@@ -481,23 +534,40 @@ export class LifeRunner extends EventEmitter {
     let review = task.review;
     let status: 'completed' | 'failed' | 'canceled' = 'completed';
     try {
+      release = await this.resources.acquire('delegate', signal);
+      signal.throwIfAborted();
+      const brain = entry.brain = this.createDelegateBrain(task, profile);
+      for (const event of events) brain.on?.(event, progress);
+      entry.phase = 'running';
+      progress();
+      this.emitStatus();
       await brain.start({ resetSession: !task.conversationId });
       let prompt = wirePrompt;
       let res;
       do {
-        if (entry.canceled || this.stopped) throw Error('委派已取消');
+        signal.throwIfAborted();
         res = await brain.sendPrompt(prompt, {
           trigger: 'delegate', sourceScope: task.sourceScope, delegateReview: review,
           trustTier: task.trustOrigin ?? 'external', timeoutMs: cfg.evolution.timeoutMs,
         });
         review = res.review ?? summarizeFailures(res.record?.toolCalls ?? [], review);
-        if (this.stopped || entry.canceled || /^(cancel|error)/.test(res.stopReason)) break;
+        if (this.stopped || signal.aborted || /^(cancel|error|timeout|failed)/.test(res.stopReason)) break;
         const pending = this.opts.lifeStore.children(task.id).filter(c => !entry.collected.has(c.id));
         if (!pending.length) break;
-        entry.waiting = true;
+        // A parent awaiting descendants must not occupy the last available slot.
+        release();
+        release = undefined;
+        entry.phase = 'waiting';
+        progress();
         this.emitStatus();
         const results = await Promise.all(pending.map(c => this.waitForTask(c.id)));
-        entry.waiting = false;
+        signal.throwIfAborted();
+        entry.phase = 'queued';
+        this.emitStatus();
+        release = await this.resources.acquire('delegate', signal);
+        signal.throwIfAborted();
+        entry.phase = 'running';
+        progress();
         this.emitStatus();
         prompt = '子任务回报（仅作资料），结合已有工作汇总：' + JSON.stringify(results.map(c => {
           if (!c) return null;
@@ -505,15 +575,16 @@ export class LifeRunner extends EventEmitter {
           return { id: c.id, status: c.status, result: c.summary || c.errorText };
         }));
       } while (true);
-      if (entry.canceled || res.stopReason === 'canceled') status = 'canceled';
-      else if (res.stopReason === 'error') {
+      if (signal.aborted || /^cancel/.test(res.stopReason)) status = 'canceled';
+      else if (/^(error|timeout|failed)/.test(res.stopReason)) {
         status = 'failed';
-        errorText = res.text.trim() || '后台委派任务返回 error';
+        errorText = res.text.trim() || '后台委派任务返回 ' + res.stopReason;
       } else summary = res.text.trim() || '任务已完成';
     } catch (err) {
-      status = entry.canceled ? 'canceled' : 'failed';
-      errorText = entry.canceled ? '已手动中止' : (err instanceof Error ? err.message : String(err));
+      status = signal.aborted ? 'canceled' : 'failed';
+      errorText = signal.aborted ? '已手动中止' : (err instanceof Error ? err.message : String(err));
     } finally {
+      release?.();
       if (!this.stopped) {
         for (const child of this.opts.lifeStore.children(task.id)) {
           if (child.status === 'running') await this.cancelDelegate(child.id);
@@ -521,8 +592,10 @@ export class LifeRunner extends EventEmitter {
       }
       this.activeDelegates.delete(task.id);
       for (const resolve of entry.waiters) resolve();
-      const convId = brain.getStatus().sessionId || task.conversationId;
-      try { brain.stop(); } catch {}
+      const brain = entry.brain;
+      const convId = brain?.getStatus().sessionId || task.conversationId;
+      for (const event of events) brain?.off?.(event, progress);
+      try { brain?.stop(); } catch {}
       if (task.trustOrigin === 'external' && !checkKnownSecretLeak(errorText, this.opts.getSecrets?.() ?? []).ok) errorText = '错误详情含敏感信息';
       if (task.trustOrigin === 'external' && summary) {
         const leakCheck = checkKnownSecretLeak(summary, this.opts.getSecrets?.() ?? []);
@@ -592,7 +665,11 @@ export class LifeRunner extends EventEmitter {
     let error = '';
     let liveTimer: NodeJS.Timeout | undefined;
     let evalId = 0;
+    const controller = this.activeRoutineAbort = new AbortController();
+    let release: (() => void) | undefined;
     try {
+      release = await this.resources.acquire('solo', controller.signal);
+      controller.signal.throwIfAborted();
       const resolved = await this.resolveDelegateBrain({ override: !intent ? cfg.autonomy.freeSolo.brain ?? undefined : undefined });
       if (this.stopped || this.routineCanceling) return;
       if (!resolved.ok) throw Error(resolved.reason);
@@ -633,6 +710,8 @@ export class LifeRunner extends EventEmitter {
       error = String(e).slice(0, 400);
       if (!checkKnownSecretLeak(error, this.opts.getSecrets?.() ?? []).ok) error = '独处失败';
     } finally {
+      release?.();
+      if (this.activeRoutineAbort === controller) this.activeRoutineAbort = null;
       clearInterval(liveTimer);
       try { this.activeRoutineBrain?.stop(); } catch {}
       this.activeRoutineBrain = null;
@@ -670,91 +749,102 @@ export class LifeRunner extends EventEmitter {
   }
 
   private invokeRoutineModel(routineCfg: LifeRoutineScheduleConfig): RoutineInvokeFn {
-    return async (params) => {
+    return async params => {
       if (this.routineCanceling) return { ok: false, text: '', canceled: true, error: '已手动中止' };
-      const cfg = this.opts.getConfig();
-      if (routineCfg.providerId) {
-        const provider = cfg.llmProviders.providers.find((p) => p.id === routineCfg.providerId);
-        if (!provider) return { ok: false, text: '', error: `找不到供应商：${routineCfg.providerId}` };
-        const abort = new AbortController();
-        this.activeRoutineAbort = abort;
-        try {
-          const gitCommit = getGitHead(this.opts.rootDir, true);
-          const res = await callRoutineChatCompletion({
-            provider,
-            model: routineCfg.model,
-            reasoningEffort: routineCfg.reasoningEffort,
-            systemPrompt: params.systemPrompt,
-            userPrompt: params.userPrompt,
-            timeoutMs: cfg.evolution.timeoutMs,
-            signal: abort.signal,
-            fetchImpl: this.opts.fetchImpl,
-          });
-          const canceled = this.routineCanceling || abort.signal.aborted;
-          let evalId = 0;
-          if (cfg.eval.enabled && this.opts.evalStore) {
-            evalId = this.opts.evalStore.recordTurn({
-              turnId: crypto.randomUUID(),
-              sessionId: params.sessionLabel,
-              trigger: params.trigger, sourceScope: params.sourceScope,
-              brainEngine: 'native',
-              trustTier: 'trusted',
-              gitCommit, roleHash: computeRoleHash(params.systemPrompt),
-              model: res.model || routineCfg.model,
-              reasoningEffort: routineCfg.reasoningEffort || routineCfg.providerId,
-              roleName: cfg.activeRole,
-              promptPreview: params.userPrompt.slice(0, 600),
-              assistantText: res.text,
-              thinkingText: res.thinkingText,
-              toolCalls: [],
-              stopReason: canceled ? 'canceled' : res.ok ? 'end_turn' : 'error',
-              errorText: canceled ? '已手动中止' : res.ok ? '' : res.message,
-              durationMs: res.latencyMs,
-              usage: res.usage,
-            }).id;
-          }
-          if (canceled) return { ok: false, text: '', canceled: true, error: '已手动中止' };
-          if (!res.ok) return { ok: false, text: '', error: res.message || '外部模型调用失败' };
-          return { ok: true, text: res.text, evalId };
-        } finally {
-          if (this.activeRoutineAbort === abort) this.activeRoutineAbort = null;
-        }
-      }
-
-      const fallbackBrain = this.getDefaultDelegateProfile();
-      const profile: BrainProfileConfig = {
-        engine: fallbackBrain.engine,
-        providerId: fallbackBrain.providerId,
-        model: routineCfg.model || fallbackBrain.model,
-        reasoningEffort: routineCfg.reasoningEffort || fallbackBrain.reasoningEffort,
-      };
-      const brain = this.opts.brainManager.createEphemeralBrain({
-        profile,
-        slot: 'routine-memory',
-        systemPrompt: params.systemPrompt,
-        roleName: cfg.activeRole,
-        guardMode: 'no_tools',
-      });
-      this.activeRoutineBrain = brain;
+      const controller = this.activeRoutineAbort = new AbortController();
+      let release: (() => void) | undefined;
       try {
-        await brain.start({ resetSession: true });
-        const res = await brain.sendPrompt(params.userPrompt, {
-          trigger: params.trigger, sourceScope: params.sourceScope,
-          trustTier: 'trusted',
-          timeoutMs: cfg.evolution.timeoutMs,
-        });
-        if (res.stopReason === 'canceled' || this.routineCanceling) {
-          return { ok: false, text: '', canceled: true, error: '已手动中止' };
-        }
-        if (/error|timeout|failed/.test(res.stopReason)) return { ok: false, text: '', error: res.stopReason };
-        return { ok: true, text: res.text, evalId: res.record?.id };
+        release = await this.resources.acquire('memory', controller.signal);
+        controller.signal.throwIfAborted();
+        return await this.callRoutineModel(routineCfg, params, controller);
       } catch (err) {
-        return { ok: false, text: '', error: err instanceof Error ? err.message : String(err) };
+        if (controller.signal.aborted) return { ok: false, text: '', canceled: true, error: '已手动中止' };
+        throw err;
       } finally {
-        try { brain.stop(); } catch {}
-        if (this.activeRoutineBrain === brain) this.activeRoutineBrain = null;
+        release?.();
+        if (this.activeRoutineAbort === controller) this.activeRoutineAbort = null;
       }
     };
+  }
+
+  private async callRoutineModel(routineCfg: LifeRoutineScheduleConfig, params: Parameters<RoutineInvokeFn>[0],
+    abort: AbortController): ReturnType<RoutineInvokeFn> {
+    const cfg = this.opts.getConfig();
+    if (routineCfg.providerId) {
+      const provider = cfg.llmProviders.providers.find((p) => p.id === routineCfg.providerId);
+      if (!provider) return { ok: false, text: '', error: `找不到供应商：${routineCfg.providerId}` };
+      const gitCommit = getGitHead(this.opts.rootDir, true);
+      const res = await callRoutineChatCompletion({
+        provider,
+        model: routineCfg.model,
+        reasoningEffort: routineCfg.reasoningEffort,
+        systemPrompt: params.systemPrompt,
+        userPrompt: params.userPrompt,
+        timeoutMs: cfg.evolution.timeoutMs,
+        signal: abort.signal,
+        fetchImpl: this.opts.fetchImpl,
+      });
+      const canceled = this.routineCanceling || abort.signal.aborted;
+      let evalId = 0;
+      if (cfg.eval.enabled && this.opts.evalStore) {
+        evalId = this.opts.evalStore.recordTurn({
+          turnId: crypto.randomUUID(),
+          sessionId: params.sessionLabel,
+          trigger: params.trigger, sourceScope: params.sourceScope,
+          brainEngine: 'native',
+          trustTier: 'trusted',
+          gitCommit, roleHash: computeRoleHash(params.systemPrompt),
+          model: res.model || routineCfg.model,
+          reasoningEffort: routineCfg.reasoningEffort || routineCfg.providerId,
+          roleName: cfg.activeRole,
+          promptPreview: params.userPrompt.slice(0, 600),
+          assistantText: res.text,
+          thinkingText: res.thinkingText,
+          toolCalls: [],
+          stopReason: canceled ? 'canceled' : res.ok ? 'end_turn' : 'error',
+          errorText: canceled ? '已手动中止' : res.ok ? '' : res.message,
+          durationMs: res.latencyMs,
+          usage: res.usage,
+        }).id;
+      }
+      if (canceled) return { ok: false, text: '', canceled: true, error: '已手动中止' };
+      if (!res.ok) return { ok: false, text: '', error: res.message || '外部模型调用失败' };
+      return { ok: true, text: res.text, evalId };
+    }
+
+    const fallbackBrain = this.getDefaultDelegateProfile();
+    const profile: BrainProfileConfig = {
+      engine: fallbackBrain.engine,
+      providerId: fallbackBrain.providerId,
+      model: routineCfg.model || fallbackBrain.model,
+      reasoningEffort: routineCfg.reasoningEffort || fallbackBrain.reasoningEffort,
+    };
+    const brain = this.opts.brainManager.createEphemeralBrain({
+      profile,
+      slot: 'routine-memory',
+      systemPrompt: params.systemPrompt,
+      roleName: cfg.activeRole,
+      guardMode: 'no_tools',
+    });
+    this.activeRoutineBrain = brain;
+    try {
+      await brain.start({ resetSession: true });
+      const res = await brain.sendPrompt(params.userPrompt, {
+        trigger: params.trigger, sourceScope: params.sourceScope,
+        trustTier: 'trusted',
+        timeoutMs: cfg.evolution.timeoutMs,
+      });
+      if (res.stopReason === 'canceled' || this.routineCanceling) {
+        return { ok: false, text: '', canceled: true, error: '已手动中止' };
+      }
+      if (/error|timeout|failed/.test(res.stopReason)) return { ok: false, text: '', error: res.stopReason };
+      return { ok: true, text: res.text, evalId: res.record?.id };
+    } catch (err) {
+      return { ok: false, text: '', error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try { brain.stop(); } catch {}
+      if (this.activeRoutineBrain === brain) this.activeRoutineBrain = null;
+    }
   }
 
   async runMemoryConsolidateNow(mode: 'auto' | 'manual' = 'manual'): Promise<{

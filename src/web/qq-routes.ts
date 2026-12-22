@@ -242,14 +242,8 @@ export async function handleQQRoutes(
         reverseOrder: reverseParam === null ? true : reverseParam !== 'false',
         includeSeen: includeSeenParam === 'true',
       };
-      if (actor === 'foreground' && key !== sourceScope) {
-        // Keep foreground paging and seq: anchors without consuming another chat's pending wake.
-        const page = await ctx.qqChannel.prepareHistory({ ...query, staged: true });
-        page.close();
-        ctx.sendJson(res, 200, { ...page.payload, readOnly: true });
-      } else {
-        ctx.sendJson(res, 200, await ctx.qqChannel.getHistory(query));
-      }
+      const recall = actor === 'foreground' && key !== sourceScope;
+      ctx.sendJson(res, 200, await ctx.qqChannel.getHistory({ ...query, recall }));
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/send') {

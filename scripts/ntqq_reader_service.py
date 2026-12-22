@@ -59,6 +59,8 @@ def format_row(db, table, peer, row, account, self_uid, resolve_reply=True, repl
                 data["source"] = format_row(db, table, peer, matched, account, self_uid, resolve_reply=False)
         elif kind in ("image", "sticker"):
             kind, data = "image", {"file": item.get("md5"), "sub_type": item.get("subType")}
+        elif kind == "voice":
+            data = {"md5": part.md5.hex(), "name": part.file_name.decode(errors="replace")}
         elif kind == "video":
             data = {
                 **({"file": item["md5"]} if item.get("md5") else {}),

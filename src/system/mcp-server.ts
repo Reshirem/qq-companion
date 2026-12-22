@@ -195,7 +195,7 @@ const TOOLS: readonly McpToolDef[] = ACTOR === 'evolution'
     : FOREGROUND_TOOLS;
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const actorHeaders = { 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-mcp-actor': process.env.LIFE_ORIGIN || ACTOR, 'x-life-target': process.env.LIFE_TARGET || '' };
+  const actorHeaders = { 'x-reflection-eval': process.env.REFLECTION_EVAL_ID || '', 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-mcp-actor': process.env.LIFE_ORIGIN || ACTOR, 'x-life-target': process.env.LIFE_TARGET || '' };
   if (name === 'sys_introspect') {
     return await callApi('/api/system/introspect', { headers: actorHeaders });
   }

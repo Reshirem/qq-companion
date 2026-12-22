@@ -67,6 +67,7 @@ export interface AttentionChannelLike {
   isKeyAllowed?(key: string): boolean;
   getRecentContext(key: string, count?: number): ReturnType<QQChannel['getRecentContext']>;
   prepareHistory?: QQChannel['prepareHistory'];
+  clearRecallViews?: QQChannel['clearRecallViews'];
   sendMessage?: QQChannel['sendMessage'];
   markDelivered(key: string, seq: number): void;
 }
@@ -233,6 +234,7 @@ export class AttentionScheduler extends EventEmitter {
     this.onTurnEndBound = (ev) => {
       // Turns started by flush() or rollover compact() finalize in their own try/catch/finally.
       if (this.flushing || ev?.trigger === 'compact') return;
+      this.channel.clearRecallViews?.();
       const stopReason = typeof ev?.stopReason === 'string' ? ev.stopReason.toLowerCase() : '';
       const isError = stopReason === 'error' || Boolean(ev?.errorText);
       const isCanceled = stopReason === 'canceled' || stopReason === 'cancelled';
@@ -275,6 +277,7 @@ export class AttentionScheduler extends EventEmitter {
   }
 
   stop(): void {
+    this.channel.clearRecallViews?.();
     this.started = false;
     this.channel.off('recall', this.onRecall as (...args: unknown[]) => void);
     this.channel.off('incoming', this.onIncomingBound as (...args: unknown[]) => void);
@@ -922,6 +925,7 @@ export class AttentionScheduler extends EventEmitter {
       return false;
     } finally {
       this.activeTurnTrustTier = 'trusted';
+      this.channel.clearRecallViews?.();
       this.activeTurnSourceScope = 'webui';
       this.chatTurn = undefined;
       this.flushing = false;
@@ -1118,6 +1122,7 @@ export class AttentionScheduler extends EventEmitter {
       return false;
     } finally {
       this.activeTurnTrustTier = 'trusted';
+      this.channel.clearRecallViews?.();
       this.activeTurnSourceScope = 'webui';
       this.handingOffThought = false;
       this.chatTurn = undefined;

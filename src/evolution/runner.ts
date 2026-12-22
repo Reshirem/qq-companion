@@ -1,3 +1,4 @@
+import { backgroundResources } from '../life/resources.ts';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -677,8 +678,14 @@ export class EvolutionRunner extends EventEmitter {
     let summary = '';
     let errText = '';
 
+    const controller = this.activeAbort = new AbortController();
+    let release: (() => void) | undefined;
     try {
+      release = await backgroundResources.acquire('evolution', controller.signal);
+      controller.signal.throwIfAborted();
+      if (this.canceling || this.stopped || this.deployRestartPending) throw Error('成长已停止');
       await brain.start({ resetSession: true });
+      controller.signal.throwIfAborted();
       const wakePrompt = this.buildEvolutionPrompt({
         nowMs: t0,
         reason: params.reason,
@@ -700,6 +707,8 @@ export class EvolutionRunner extends EventEmitter {
     } catch (err) {
       errText = err instanceof Error ? err.message : String(err);
     } finally {
+      release?.();
+      if (this.activeAbort === controller) this.activeAbort = null;
       for (const [ev, fn] of listeners) {
         try { brain.off(ev, fn); } catch {}
       }

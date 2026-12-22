@@ -147,6 +147,7 @@ export const TRIGGER_LABELS = {
   'decision-gate': '守门员判定',
   evolution: '自主成长',
   delegate: '后台委派',
+  reflection: '失败复盘',
   'crash-recovery': '崩溃自修',
   'solo-life': '预约活动',
   'free-solo': '自由独处',

@@ -151,7 +151,7 @@ const qqChannel = new QQChannel({
 });
 runtime.on('context_reset', () => qqChannel.resetReadContextCache());
 const marketStickers = new MarketStickerStore({ rootDir: ROOT });
-const mediaService = new QQMediaService({ channel: qqChannel, marketStickers });
+const mediaService = new QQMediaService({ channel: qqChannel, marketStickers, rootDir: ROOT });
 const cardService = new QQCardService({
   channel: qqChannel,
   templates: cardTemplateStore,

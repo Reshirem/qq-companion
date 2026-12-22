@@ -939,6 +939,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const store = new EvalStore(':memory:');
   const inputs: string[] = [];
   let action = 'private';
+  let holdReview: Promise<void> | undefined;
   let steps: string[] = [];
   const toolSets: string[][] = [];
   const scope = 'group:12345';
@@ -980,11 +981,12 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
       const message: AssistantMessage = {
         role:'assistant', content, api:model.api, model:model.id, provider:model.provider,
         timestamp:Date.now(), stopReason: send ? 'toolUse' : 'stop',
-        usage:{input:80,cacheRead:20,cacheWrite:0,output:4,totalTokens:104,
+        usage:{input:available.has('qq_send_message') ? 80 : 30,cacheRead:20,cacheWrite:0,output:4,totalTokens:104,
           cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
       };
       action = steps.shift() ?? (({bad:'send', fail1:'fail2', fail2:'report', report:'propose'} as Record<string,string>)[action] || 'done');
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
+        if (holdReview && !available.has('qq_send_message')) await holdReview;
         stream.push({type:'start',partial:message});
         stream.push({type:'done',reason:send?'toolUse':'stop',message});
       });
@@ -1044,12 +1046,36 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   action = 'image';
   assert.equal((await wake()).usage.requests?.calls, 1);
   action = 'fail1';
-  const recovered = await wake();
+  let resume!: () => void;
+  holdReview = new Promise<void>(resolve => { resume = resolve; });
+  const recovered = await Promise.race([wake(), new Promise<never>((_, reject) => {
+    setTimeout(() => { resume(); reject(Error('foreground waited for private review')); }, 3000).unref();
+  })]);
   assert.equal(recovered.stopReason, 'end_turn');
   assert.deepEqual(recovered.record?.toolCalls.slice(1).map(t => [t.name,t.status]), [
-    ['qq_send_image','failed'],['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','done'],
+    ['qq_send_image','failed'],['qq_send_image','failed'],['qq_send_message','done'],
   ]);
+  assert.equal(recovered.usage.requests?.calls,3);
+  assert.equal(brain.getStatus().state,'ready');
+  for (let i=0; i<300 && !inputs.at(-1)?.includes('内部复盘'); i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.match(inputs.at(-1)!, /内部复盘/);
+  assert.doesNotMatch(inputs.at(-1)!,/untrusted-marker|private-marker/);
+  assert.match(inputs.at(-1)!,/qq_send_image/);
+  action = 'done';
+  const concurrent = await wake();
+  assert.equal(concurrent.usage.requests?.calls,1);
+  const context = brain.getStatus().context;
+  resume();
+  holdReview = undefined;
+  await brain.waitForReflections();
+  assert.deepEqual(brain.getStatus().context,context);
+  const [reflection] = store.listTurns({trigger:'reflection'}).items;
+  assert.equal(reflection.sourceScope,scope);
+  assert.equal(reflection.trustTier,'external');
+  assert.equal(reflection.usage.inputTokens,50);
+  assert.ok(!reflection.flags.includes('empty_reply'));
+  assert.deepEqual(reflection.toolCalls.map(t=>t.name),['evo_propose']);
+  assert.match(reflection.promptPreview,new RegExp(recovered.turnId));
   assert.ok(recovered.record?.flags.includes('tool_failed'));
   action = 'done';
   await wake();
@@ -1061,7 +1087,12 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
       trigger:'delegate', trustTier:'external', sourceScope:scope, delegateReview:report,
     }) : await wake();
     if (report && actions[0] === 'send') assert.ok(!res.record!.flags.includes('empty_reply'));
-    return res.record!.toolCalls.filter(c => c.name !== 'qq_get_conversation_history').map(c => [c.name,c.status]);
+    await brain.waitForReflections();
+    const reviews = store.listTurns({trigger:'reflection',afterId:res.record!.id}).items;
+    assert.ok(reviews.length <= 1);
+    for (const review of reviews) assert.match(review.promptPreview,new RegExp(res.turnId));
+    return [...res.record!.toolCalls,...reviews.flatMap(r => r.toolCalls)]
+      .filter(c => c.name !== 'qq_get_conversation_history').map(c => [c.name,c.status]);
   };
   await t.test('one unresolved failure allows a private decision and a failed proposal can be corrected', async () => {
     assert.deepEqual(await invoke(['fail1','send','badProposal','propose']), [

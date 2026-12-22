@@ -50,18 +50,19 @@ export function ApprovalPanel({ state, busy, onPolicy, onDecision }) {
   const disabled = busy || typeof state?.requireExternalApproval !== 'boolean';
   return html`<section class="card">
     <label><input type="checkbox" disabled=${disabled} checked=${!!state?.requireExternalApproval}
-      onChange=${e => onPolicy(e.currentTarget.checked)} /> 外部建议需要号主审核</label>
-    <div class="msg-meta">仅影响此后经角色独立复核并采纳的外部建议。自查、兴趣和已入队目标不受影响。关闭后已有待审项仍需裁决。</div>
+      onChange=${e => onPolicy(e.currentTarget.checked)} /> 接收外部成长建议</label>
+    <div class="msg-meta">关闭时拒收群聊和非号主私聊建议，已有建议暂停采纳。开启后由角色独立复核，号主批准才能入队。</div>
     <h3>待审核 · ${state?.status?.counts?.pendingApprovals ?? approvals.length}</h3>
     ${approvals.map(g => html`<details class="list-row" key=${g.id}>
       <summary>${g.ownerDecision === 'defer' ? '已暂缓 · ' : ''}${g.title}</summary>
       <div class="msg-meta">#${g.id} · ${g.sourceScope}</div>
+      <${GoalOrigin} goal=${g} />
       ${g.hypothesis && html`<div>假设　${g.hypothesis}</div>`}
       <div>独立判断　${g.assessment}</div>
       <div>依据　${g.evidence}</div>
       ${g.nextStep && html`<div>下一步　${g.nextStep}</div>`}
       <div class="topbar-group">
-        <button class="btn primary" disabled=${disabled} onClick=${() => onDecision(g.id, 'approve')}>批准入队</button>
+        <button class="btn primary" disabled=${disabled || !state?.requireExternalApproval} onClick=${() => onDecision(g.id, 'approve')}>批准入队</button>
         <button class="btn" disabled=${disabled} onClick=${() => onDecision(g.id, 'defer')}>暂缓</button>
         <button class="btn danger" disabled=${disabled} onClick=${() => onDecision(g.id, 'reject')}>拒绝</button>
       </div>
@@ -455,6 +456,7 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
             ${g.assessment && html`<div>取舍　${g.assessment}</div>`}
             ${g.progressNote && html`<div>进展　${g.progressNote}</div>`}
             ${g.nextStep && html`<div>下一步　${g.nextStep}</div>`}
+            <${GoalOrigin} goal=${g} />
             ${g.hypothesis && html`<div class="msg-meta">假设　${g.hypothesis}</div>`}
           </details>`)}
         </section>`}
@@ -607,4 +609,12 @@ export function EvolutionPanel({ view, statusData, liveEvoTurn, onRefresh, onErr
       </div>
     </div>
   `;
+}
+
+function GoalOrigin({ goal: g }) {
+  return html`<div class="msg-meta">
+    <div>原始动机　${g.originalMotive}</div>
+    ${g.originalEvidence && g.originalEvidence !== g.evidence && html`<div>最初依据　${g.originalEvidence}</div>`}
+    <div>${[g.sourceActor, g.sourceTurnId, g.sourceTaskId && '委派 #' + g.sourceTaskId, g.candidateId && '兴趣 #' + g.candidateId].filter(Boolean).join(' · ')}</div>
+  </div>`;
 }

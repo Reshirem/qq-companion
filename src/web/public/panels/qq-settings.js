@@ -192,6 +192,10 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
           </div>
           <div class="msg-meta mono">登录账号：${qq?.account || '—'} · 已载入会话：${qq?.conversations ?? 0}</div>
           ${qq?.hint ? html`<div class="msg-meta">${qq.hint}</div>` : null}
+          ${statusData?.voice && html`<div class="msg-meta">
+            <span class="pill ${statusData.voice.ready ? 'ok' : ''}">语音 · ${statusData.voice.model}</span>
+            ${statusData.voice.hint}
+          </div>`}
           ${qq?.readerError ? html`<div class="msg-meta" style="color:var(--warn)">${qq.readerError}</div>` : null}
           <div class="topbar-group">
             <button class="btn" disabled=${busy || !qq?.enabled} onClick=${reconnectQQ}>重新连接 QQ</button>

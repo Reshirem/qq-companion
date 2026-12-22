@@ -1059,10 +1059,6 @@ export class LifeStore {
       .map(t => '#' + t.id + ' ' + t.status + ' ' + t.title.slice(0, 60)).join('、');
   }
 
-  hasExternalRoot(): boolean {
-    return !!this.db.prepare("SELECT 1 FROM delegate_tasks WHERE trust_origin = 'external' AND parent_task_id = 0 AND status = 'running' LIMIT 1").get();
-  }
-
   children(parentTaskId: number): DelegateTaskRow[] {
     return this.db.prepare('SELECT * FROM delegate_tasks WHERE parent_task_id = ? ORDER BY id').all(parentTaskId).map(mapDelegate);
   }

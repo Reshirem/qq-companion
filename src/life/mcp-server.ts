@@ -245,7 +245,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const result = await callApi('/api/life/delegates', { method: 'POST', body: args, timeoutMs: 30_000 });
     if (!result.started) throw Error(String(result.error));
     const { id, status, replyTarget } = result.task as Record<string, unknown>;
-    return { id, status, replyTarget, acknowledged: result.acknowledged, sentAck: result.sentAck };
+    return { id, status, phase: result.phase, reused: result.reused, replyTarget, acknowledged: result.acknowledged, sentAck: result.sentAck };
   }
   if (name === 'self_delegate_list') {
     if (args.cancel) return callApi('/api/life/delegates/cancel', { method: 'POST', body: { id: args.id } });
@@ -254,8 +254,8 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     if (args.waitSec) qs.set('waitSec', String(args.waitSec));
     const data = await callApi('/api/life/delegates?' + qs, { timeoutMs: 65_000 });
     const items = data.items as Array<Record<string, unknown>>;
-    return { items: items.map(({ id, title, status, parentTaskId, summary, errorText, review }) =>
-      ({ id, title, status, parentTaskId: parentTaskId || undefined,
+    return { items: items.map(({ id, title, status, phase, parentTaskId, summary, errorText, review }) =>
+      ({ id, title, status, phase, parentTaskId: parentTaskId || undefined,
         consumed: data.consumed || undefined,
         review: data.consumed ? review : undefined,
         result: String(summary || errorText || '').slice(0, args.id ? 8000 : 160) })) };

@@ -1,9 +1,18 @@
 import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 
-export function voiceCommand(): string[] {
+export function voiceCommand(root?: string): string[] {
+  if (!process.env.QQ_VOICE_COMMAND && root) {
+    const dir = path.resolve(root, 'state/voice');
+    for (const name of ['model.int8.onnx','tokens.txt','node_modules/silk-wasm','node_modules/sherpa-onnx-node']) {
+      if (!existsSync(path.join(dir,name))) throw Error('缺少 ' + name + '，请运行 scripts/setup-voice.ps1 或配置 QQ_VOICE_COMMAND');
+    }
+    return [process.execPath, fileURLToPath(new URL('../../scripts/voice-worker.mjs',import.meta.url)), dir];
+  }
   let args: unknown;
   try { args = JSON.parse(process.env.QQ_VOICE_COMMAND || 'null'); } catch {}
   if (!Array.isArray(args) || !args.every(a => typeof a === 'string') || !args[0] ||
@@ -46,4 +55,24 @@ export function transcribeVoice([command,...args]: string[], bytes: Buffer) {
     child.stdin?.on('error',()=>reject(Error('转写程序未接收语音')));
     child.stdin?.end(bytes);
   });
+}
+
+export async function cachedVoice(root:string, data:Record<string,unknown>) {
+  const md5 = String(data.md5 ?? '').toLowerCase();
+  if (!root || !/^[a-f0-9]{32}$/.test(md5)) return null;
+  const name = String(data.name ?? '');
+  const names = new Set([md5+'.amr', md5+'.silk']);
+  if (/^[a-f0-9]{32}\.(amr|silk)$/i.test(name)) names.add(name);
+  const base = path.join(root,'Ptt');
+  const months = await fs.readdir(base,{withFileTypes:true}).catch(() => []);
+  for (const month of months.reverse()) {
+    if (!month.isDirectory() || !/^\d{4}-\d{2}$/.test(month.name)) continue;
+    for (const sub of ['Ori','']) {
+      for (const file of names) {
+        try { return await readVoice(root,{file:path.join(base,month.name,sub,file),md5}); }
+        catch { /* QQ may keep multiple copies or evict files during lookup. */ }
+      }
+    }
+  }
+  return null;
 }

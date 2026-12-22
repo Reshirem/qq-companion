@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../src/config.ts';
 import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
@@ -31,7 +32,7 @@ test('owner can inspect evidence, toggle policy and decide deferred suggestions'
     onPolicy: (value: boolean) => actions.push(value),
     onDecision: (id: number, decision: string) => actions.push([id, decision]),
   }));
-  for (const value of ['图像质量', 'private:60002', '已暂缓', '保留画质但增加流量', '压缩痕迹']) assert.ok(text.includes(value));
+  for (const value of ['接收外部成长建议', '图像质量', 'private:60002', '已暂缓', '保留画质但增加流量', '压缩痕迹']) assert.ok(text.includes(value));
   assert.equal(controls[0].checked, true);
   controls[0].onChange({ currentTarget: { checked: false } });
   for (const button of controls.slice(1)) button.onClick();
@@ -95,8 +96,24 @@ test('external suggestion review follows original source, survives restart and g
     proposalId, decision: 'adopt', assessment, evidence, runNow: true,
   }, 'evolution')).goal;
   assert.equal((await api('state')).requireExternalApproval, false);
+  for (scope of ['private:60002', 'group:60001']) {
+    await api('goals', { title:'拒收', trustOrigin:'trusted', sourceScope:'webui' }, 'foreground', 403);
+    await api('goals', { title:'改变人格', kind:'persona', ideaOrigin:'self', evidence }, 'foreground', 403);
+  }
+  assert.equal(evolutionStore.listGoals().length, 0);
+  assert.equal(wake.length, 0);
+  await api('approval-policy', { enabled: true });
+  const groupSuggestion = await suggest();
+  const adopted = await adopt(groupSuggestion.id);
+  assert.equal(adopted.status, 'pending_approval');
+  assert.equal(adopted.originalMotive, '外部建议');
+  assert.equal(wake.length,0);
+  await api('approvals', { id: groupSuggestion.id, decision: 'reject' });
+  scope = 'private:60002';
   const first = await suggest();
-  assert.equal((await adopt(first.id)).status, 'queued');
+  assert.equal((await adopt(first.id)).status, 'pending_approval');
+  await api('approvals', { id:first.id, decision:'approve' });
+  scope = 'group:60001';
   const run = evolutionStore.createRun({ goalId: first.id, mode: 'worktree', acceptanceCriteria: '原图大小正确' });
   const proposal = await suggest();
   for (const actor of ['foreground', 'evolution', 'free_solo', 'delegate', 'external']) {
@@ -114,6 +131,8 @@ test('external suggestion review follows original source, survives restart and g
   assert.equal(pending.sourceScope, scope);
   assert.equal(pending.trustOrigin, 'external');
   assert.equal(pending.assessment, assessment);
+  assert.equal(pending.originalMotive, '外部建议');
+  assert.equal(pending.sourceActor,'foreground');
   assert.equal(pending.evidence, evidence);
   assert.deepEqual(wake, [first.id]);
   assert.equal(evolutionStore.listGoals({ status: 'open' }).some(g => g.id === proposal.id), false);
@@ -162,10 +181,18 @@ test('external suggestion review follows original source, survives restart and g
   assert.equal((await adopt(trusted.id)).status, 'queued');
   const interest = evolutionStore.createGoal({ title: '兴趣', candidateId: 4, trustOrigin: 'external' });
   assert.equal(interest.status, 'queued');
+  const held = await suggest();
   await api('approval-policy', { enabled: false });
   assert.equal(evolutionStore.getGoal(proposal.id)?.status, 'pending_approval');
-  assert.equal((await adopt((await suggest()).id)).status, 'queued');
+  await api('goals', {proposalId:held.id, decision:'adopt', assessment, evidence}, 'evolution', 400);
+  assert.equal(evolutionStore.getGoal(held.id)?.status,'proposed');
+  await review(proposal.id,'approve',409);
+  assert.equal((await api('goals',{ideaOrigin:'self',title:'技术自查',evidence},'foreground')).goal.status,'queued');
+  await api('approval-policy',{enabled:true});
+  await api('goals',{proposalId:held.id,decision:'dismiss',assessment},'evolution');
   const approved = (await review(proposal.id, 'approve')).goal;
+  const changed = evolutionStore.updateGoal(approved.id, {hypothesis:'重述后的目标'});
+  assert.equal(changed?.originalMotive, '外部建议');
   assert.equal(approved.status, 'queued');
   assert.equal(approved.ownerDecision, 'approve');
   assert.equal(approved.assessment, assessment);
@@ -176,4 +203,24 @@ test('external suggestion review follows original source, survives restart and g
   assert.equal((await api('state')).approvals.length, 0);
   assert.equal(evolutionStore.getMeta('paused'), '1');
   assert.deepEqual(evolutionStore.listRuns(), [run]);
+});
+
+test('unapproved external suggestions queued by older versions return to review before first run', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'qqc-old-approval-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const file = path.join(root,'fixture.sqlite');
+  const store = new EvolutionStore(file,root);
+  store.requireExternalApproval = true;
+  const goal = store.createGoal({title:'旧建议', trustOrigin:'external',sourceScope:'private:60002'});
+  store.requireExternalApproval = false;
+  store.close();
+  const db = new DatabaseSync(file);
+  db.prepare("UPDATE evolution_goals SET status='queued' WHERE id=?").run(goal.id);
+  db.close();
+  const reopened = new EvolutionStore(file,root);
+  try {
+    assert.equal(reopened.getGoal(goal.id)?.status,'pending_approval');
+    assert.equal(reopened.decideApproval(goal.id,'approve'),null);
+    assert.throws(()=>reopened.requireRunnableGoal(goal.id),/号主/);
+  } finally { reopened.close(); }
 });

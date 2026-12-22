@@ -421,6 +421,72 @@ test('foreground QQ recall preserves the other conversation’s unread reminder 
   }
 });
 
+test('cross-scope recall keeps a private three-page cursor and media refs only for this turn', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-recall-pages-'));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.enabled = true;
+  cfg.qq.allow = { private: ['20002'], groups: ['88888'] };
+  const getConfig = () => cfg;
+  const key = 'group:88888';
+  const transport = new FakeTransport();
+  const channel = new QQChannel({ rootDir, getConfig, getSecrets: () => [], transport,
+    openReminders: () => openNativeReminders(':memory:') });
+  type Page = { readOnly: boolean; nextAnchorMessageId?: string; olderUnreadCount?: number;
+    messages: Array<{ messageId: string; seq?: number; new: boolean }> };
+  const pages: Page[] = [];
+  let mediaId: string | undefined;
+  transport.getHistory = async params => {
+    const start = params?.anchorId ? transport.historyRows.findIndex(row => row.message_id === params.anchorId) : 0;
+    return transport.historyRows.slice(start, start + (params?.count ?? 0));
+  };
+  const runtime: RuntimeLike = Object.assign(new EventEmitter(), {
+    getStatus: () => ({ state: 'ready' as const, roleName: 'test' }),
+    async sendPrompt() {
+      for (let i = 0; i < 3; i++) {
+        const anchor = pages.at(-1)?.nextAnchorMessageId;
+        const req: Partial<IncomingMessage> = {method:'GET', headers:{'x-mcp-actor':'foreground'}};
+        await handleQQRoutes(req as IncomingMessage,
+          {} as ServerResponse, new URL('http://localhost/api/qq/history?key=' + key + (anchor ? '&messageId=' + anchor : '')), {
+            rootDir, getConfig, setConfig() {}, scheduler, qqChannel: channel, readJsonBody: async () => ({}),
+            sendJson: (_, code, data) => { assert.equal(code, 200); pages.push(data as Page); },
+          });
+      }
+      assert.equal(channel.getUnreadCount(key),94);
+      const next = await channel.getHistory({key});
+      assert.equal(next.olderUnreadCount,54);
+      // Evict the second page from the live buffer while the recall cursor still holds it.
+      for (let i = 1; i <= 500; i++) {
+        transport.emit('group',{group_id:'88888',self_id:'10001',user_id:'30003',message_id:String(90000+i),
+          time:1750000100+i,message:[{type:'text',data:{text:'new-'+i}}]});
+      }
+      mediaId = channel.getMediaHost().resolveRef(key, 'seq:' + pages[1].messages[1].seq);
+      return {stopReason:'canceled'};
+    },
+  });
+  const scheduler = new AttentionScheduler({ getConfig, channel, runtime, decisionGate: new DecisionGate({ getConfig }) });
+  t.after(() => { scheduler.stop(); channel.stop(); fs.rmSync(rootDir,{recursive:true,force:true}); });
+  await channel.start();
+  transport.emit('open');
+  for (let i = 1; i <= 94; i++) {
+    const msg = {group_id:'88888',self_id:'10001',user_id:'30003',message_id:String(70000+i),time:1750000000+i,
+      message:[{type:'text',data:{text:'msg-'+i}}]};
+    transport.historyRows.unshift(msg);
+    transport.emit('group',msg);
+  }
+  scheduler.start();
+  transport.emit('private',{self_id:'10001',user_id:'20002',message_id:'80001',time:1750000100,
+    message:[{type:'text',data:{text:'hello'}}]});
+  assert.equal(await scheduler.flush(),true);
+  assert.ok(pages.every(p => p.readOnly));
+  assert.deepEqual(pages.map(p => p.olderUnreadCount ?? 0), [54,15,0]);
+  const fresh = pages.flatMap(p => p.messages.filter(m => m.new));
+  assert.equal(fresh.length,94);
+  assert.equal(new Set(fresh.map(m=>m.messageId)).size,94);
+  const media = pages[1].messages[1];
+  assert.equal(mediaId,media.messageId.slice(3));
+  assert.throws(() => channel.getMediaHost().resolveRef(key,'seq:' + media.seq), /找不到/);
+});
+
 test('WebUI QQ config & provider routes persist settings, hot-toggle QQChannel, and never echo API keys', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-routes-'));
   let cfg: CompanionConfig = loadConfig(tmpDir);

@@ -36,17 +36,30 @@ function exercise(target: string, commit?: string, failModel = false): Record<st
   } finally { fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}); }
 }
 
-export function runAnonymousReplay(target: string, baseCommit: string, failModel = false): AnonymousReplayCase[] {
+type ReplayRun = { results: Record<string,string>; error?: string };
+
+function attempt(target: string, commit?: string, failModel = false): ReplayRun {
   try {
-    if (!baseCommit) throw Error('缺少基线提交');
-    const baseline = exercise(target,baseCommit);
-    const candidate = exercise(target,undefined,failModel);
-    return scenarios.map(scenarioId => {
-      const result = candidate[scenarioId] || '缺少结果';
-      return {scenarioId,baseline:baseline[scenarioId] || '缺少结果',candidate:result,
-        passed:result==='ok',details:result==='ok'?'':result};
-    });
+    if (commit === '') throw Error('缺少基线提交');
+    return {results:exercise(target,commit,failModel)};
   } catch (err) {
-    return [{scenarioId:'offline_runner',baseline:'未完成',candidate:'未完成',passed:false,details:String(err)}];
+    return {results:{}, error:String(err).slice(0,600)};
   }
+}
+
+export function runAnonymousReplay(target: string, baseCommit: string, failModel = false): AnonymousReplayCase[] {
+  const previous = attempt(target,baseCommit || '');
+  const current = attempt(target,undefined,failModel);
+  return scenarios.map(scenarioId => {
+    const baseline = previous.results[scenarioId] || '执行异常：' + (previous.error || '缺少结果');
+    const candidate = current.results[scenarioId] || '执行异常：' + (current.error || '缺少结果');
+    const diagnostics: string[] = [];
+    if (baseline !== 'ok') diagnostics.push('基线：' + baseline);
+    if (candidate !== 'ok') diagnostics.push('候选：' + candidate);
+    return {
+      scenarioId, baseline, candidate,
+      passed: candidate === 'ok' && !baseline.startsWith('执行异常：'),
+      details: diagnostics.join('；'),
+    };
+  });
 }

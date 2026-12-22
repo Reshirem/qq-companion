@@ -338,6 +338,7 @@ export class QQChannel extends EventEmitter {
   }
 
   stop(): void {
+    this.clearRecallViews();
     this.started = false;
     this.transport?.close();
     if (!this.injectedTransport) {
@@ -390,6 +391,7 @@ export class QQChannel extends EventEmitter {
 
   private openAccountReminders(account: string): void {
     this.reminders?.close();
+    this.clearRecallViews();
     this.conversations.clear();
     this.friendNames.clear();
     this.groupMemberNames.clear();
@@ -863,6 +865,8 @@ export class QQChannel extends EventEmitter {
       forgetMessage(conv, msgId);
       const view = this.stagedReads.get(key)?.view;
       if (view) forgetMessage(view, msgId);
+      const recalled = this.recallViews.get(key);
+      if (recalled) forgetMessage(recalled, msgId);
       const seq = conv.recalled.get(msgId)!;
       this.reminders?.acknowledge(key, convMeta(conv), seq ? [seq] : []);
       this.emit('recall', { key, messageId: msgId, unreadCount: conv.unreadCount,
@@ -1010,6 +1014,13 @@ export class QQChannel extends EventEmitter {
     }
   }
 
+  // Only the foreground holds a recall cursor. It can never be confirmed into live state.
+  private recallViews = new Map<string, ConvState>();
+
+  clearRecallViews(): void {
+    this.recallViews.clear();
+  }
+
   private stagedReads = new Map<string, { view: ConvState; commits: Array<() => void> }>();
 
   async getHistory(params: Parameters<QQChannel['prepareHistory']>[0]): Promise<Record<string, unknown>> {
@@ -1025,15 +1036,18 @@ export class QQChannel extends EventEmitter {
     reverseOrder?: boolean;
     includeSeen?: boolean;
     staged?: boolean;
+    recall?: boolean;
   }): Promise<{ payload: Record<string, unknown>; confirm: () => void; close: () => void }> {
     if (!this.transport) throw new Error('QQ 通道未启动');
     const { key, kind, peerId } = parseQQKey(params.key);
     if (!this.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
 
     const live = this.ensureConv(kind, peerId);
-    const existing = this.stagedReads.get(key);
+    const existing = params.recall ? undefined : this.stagedReads.get(key);
     const stage = params.staged ? { view: structuredClone(live), commits: [] as Array<() => void> } : existing;
-    const conv = stage?.view ?? live;
+    // An unanchored read starts at the latest messages, including arrivals since the previous page.
+    const recall = params.recall ? (params.messageId && this.recallViews.get(key)) || structuredClone(live) : undefined;
+    const conv = recall ?? stage?.view ?? live;
     const anchorId = resolveReferenceMessageId(
       { bufferId: this.bufferId, unread: conv.unread, readReferences: conv.readReferences },
       params.messageId,
@@ -1122,6 +1136,7 @@ export class QQChannel extends EventEmitter {
       continuationPending || jumpInsidePending
         ? (continuationPending ?? jumpInsidePending)!.priorHandledAt
         : conv.previousHandledAt;
+    if (recall) this.recallViews.set(key, recall);
     const rawRows = await this.transport.getHistory({
       kind,
       peerId,
@@ -1133,6 +1148,7 @@ export class QQChannel extends EventEmitter {
     const cfg = this.getConfig();
     const selfId = this.transport.account;
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
+    if (recall && this.recallViews.get(key) !== recall) throw Error('本轮回忆已结束');
     const knownSeqById = new Map<string, number>(preFetchSeqById);
     for (const r of live.readReferences) {
       if (r.messageId && r.seq != null && r.seq > 0) knownSeqById.set(r.messageId, r.seq);
@@ -1396,7 +1412,7 @@ export class QQChannel extends EventEmitter {
           JSON.stringify(compactModelMessage({ ...e.msg, new: true }, now)).length);
     let selected = evaluateSelection(keptEntries);
     while (keptEntries.length > 1) {
-      const payload = params.staged && !isAutoCount ? { ...selected.payload, readOnly: true } : selected.payload;
+      const payload = (params.staged || recall) && !isAutoCount ? { ...selected.payload, readOnly: true } : selected.payload;
       const wire = serializeModelData(payload, now);
       if (isAutoCount ? Buffer.byteLength(wire) <= AUTO_HISTORY_MAX_BYTES : wire.length <= MAX_TOOL_TEXT_CHARS) break;
       keptEntries = keptEntries.slice(0, keptEntries.length - 1);
@@ -1491,6 +1507,10 @@ export class QQChannel extends EventEmitter {
         }
       }
     };
+    if (recall) {
+      apply(recall);
+      return { payload: { ...selected.payload, readOnly: true }, confirm() {}, close() {} };
+    }
     let confirmed = false;
     const close = () => {
       if (params.staged && this.stagedReads.get(key) === stage) this.stagedReads.delete(key);
@@ -1792,7 +1812,9 @@ export class QQChannel extends EventEmitter {
       isAllowed: (kind: QQChatKind, peerId: string): boolean => this.isAllowed(kind, peerId),
       resolveRef: (key: string, ref: string | number | undefined): string | undefined => {
         const conv = this.conversations.get(key);
-        const id = resolveReferenceMessageId({ bufferId: this.bufferId, unread: conv?.unread, readReferences: conv?.readReferences }, ref);
+        const saved = this.recallViews.get(key);
+        const readReferences = saved ? [...(conv?.readReferences ?? []), ...saved.readReferences] : conv?.readReferences;
+        const id = resolveReferenceMessageId({ bufferId: this.bufferId, unread: conv?.unread, readReferences }, ref);
         if (id && conv?.recalled.has(id)) throw Error('引用目标已撤回');
         return id;
       },

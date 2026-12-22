@@ -90,3 +90,68 @@ test('voice stays a placeholder until exact message is requested with local tran
   fs.writeFileSync(file,'#!AMR\nchanged');
   await assert.rejects(service.getMessageAudio(request),/校验/);
 });
+
+test('voice segments favor pauses and preserve continuous speech across boundaries', async () => {
+  const { speechRanges, joinTranscript } = await import('../src/qq/speech.ts');
+  const samples = new Float32Array(16000*25).fill(.25);
+  samples.fill(0, 16000*8, 16000*9);
+  const ranges = speechRanges(samples);
+  assert.ok(ranges[0].end >= 8*16000 && ranges[0].end <= 9*16000);
+  assert.equal(ranges[0].start,0);
+  assert.equal(ranges.at(-1)?.end,samples.length);
+  assert.ok(ranges.every(r => r.end-r.start <= 160000));
+  assert.equal(joinTranscript('明天去图书馆','去图书馆看书',true),'明天去图书馆看书');
+  assert.equal(joinTranscript('我知道','我知道',false),'我知道 我知道');
+});
+
+test('database voice cache resolves only matching names and bytes', async t => {
+  const { cachedVoice } = await import('../src/qq/voice.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'qq-ptt-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const bytes = Buffer.from('\x02#!SILK_V3sample');
+  const digest = createHash('md5').update(bytes).digest('hex');
+  const folder = path.join(root,'Ptt','2026-12','Ori');
+  fs.mkdirSync(folder,{recursive:true});
+  fs.writeFileSync(path.join(folder,digest+'.amr'),bytes);
+  assert.deepEqual(await cachedVoice(root,{md5:digest,name:digest+'.amr'}),bytes);
+  assert.equal(await cachedVoice(root,{md5:'0'.repeat(32),name:digest+'.amr'}),null);
+});
+
+test('exact history lookup uses verified voice cache before live message lookup',async t=>{
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'voice-db-'));
+  const prior = process.env.QQ_VOICE_COMMAND;
+  t.after(()=>{
+    if (prior == null) delete process.env.QQ_VOICE_COMMAND;
+    else process.env.QQ_VOICE_COMMAND = prior;
+    fs.rmSync(root,{recursive:true,force:true});
+  });
+  const payload=Buffer.from('\x02#!SILK_V3sample');
+  const md5=createHash('md5').update(payload).digest('hex');
+  const folder=path.join(root,'Ptt','2026-12','Ori');
+  fs.mkdirSync(folder,{recursive:true});
+  fs.writeFileSync(path.join(folder,md5+'.amr'),payload);
+  let rowId='234';
+  const bridge={
+    read:async (method:string,args:unknown)=>{
+      assert.equal(method,'history');
+      assert.deepEqual(args,{kind:'group',peer:'50001',anchor:'234',count:1,older:true});
+      return [{message_id:rowId,message:[{type:'voice',data:{md5}}]}];
+    },
+    resolvePeer:async()=>{throw Error('no exact match');},
+    call:async()=>{throw Error('unexpected live call');},
+  };
+  const native={mediaRoot:root,getMediaBridge:()=>bridge};
+  const service=new QQMediaService({rootDir:root,marketStickers:{},channel:{
+    getMediaHost:()=>({resolveRef:()=> '234',isAllowed:()=>true,getNativeQQ:()=>native}),
+  }} as never);
+  delete process.env.QQ_VOICE_COMMAND;
+  assert.equal(service.voiceStatus().ready,false);
+  process.env.QQ_VOICE_COMMAND=JSON.stringify([process.execPath,'-e',"console.log(require('fs').readFileSync(0).length)"]);
+  assert.equal(service.voiceStatus().ready,true);
+  const args={key:'group:50001',messageId:'id:234'};
+  assert.equal((await service.getMessageAudio(args)).transcript,String(payload.length));
+  rowId='235';
+  await assert.rejects(service.getMessageAudio(args),/no exact match/);
+  bridge.read=async()=>{throw Error('history unavailable');};
+  await assert.rejects(service.getMessageAudio(args),/no exact match/);
+});

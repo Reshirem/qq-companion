@@ -115,8 +115,8 @@ test('console contracts keep private detail out of events, bind evidence and pre
   assert.match(event,/life_status/);
   assert.doesNotMatch(event,/private-body|existing|lastExperience/);
   await reader.cancel();
-  evalStore.recordTurn({
-    turnId:'anon-turn',sessionId:'test',trigger:'qq-p1',sourceScope:scope,model:'mock',
+  const originalTurn = evalStore.recordTurn({
+    trustTier:'external',turnId:'anon-turn',sessionId:'test',trigger:'qq-p1',sourceScope:scope,model:'mock',
     reasoningEffort:'',roleName:'anon',promptPreview:'',assistantText:'',thinkingText:'',toolCalls:[],
     stopReason:'end_turn',errorText:'',durationMs:1,
     usage:{inputTokens:0,cachedReadTokens:0,outputTokens:0,reasoningTokens:0,costUsdTicks:0,apiDurationMs:0},
@@ -134,7 +134,7 @@ test('console contracts keep private detail out of events, bind evidence and pre
   await call('life/candidates/decide',{id:summary.id,status:'active'},'free_solo');
   assert.equal(lifeStore.getState().focus,'existing');
   assert.equal(lifeStore.getState().statusText,'private-body');
-  const interest=lifeStore.createCandidate({title:'sketch',sourceScope:scope,trustOrigin:'external',evidenceHash:'anon'});
+  const interest=lifeStore.createCandidate({title:'sketch',sourceScope:scope,trustOrigin:'external',sourceEvalId:originalTurn.id,evidenceHash:'anon'});
   await call('life/candidates/decide',{id:interest.id,status:'paused'},'free_solo');
   await call('evolution/goals',{candidateId:interest.id,title:'art'},'free_solo',400);
   await call('life/candidates/decide',{id:interest.id,status:'active',nextStep:'pencil'},'free_solo');
@@ -146,6 +146,20 @@ test('console contracts keep private detail out of events, bind evidence and pre
   assert.equal(linked.goal.sourceScope,scope);
   assert.equal(linked.goal.trustOrigin,'external');
   assert.equal(linked.startedNow,false);
+  assert.equal(linked.goal.status,'queued');
+  await call('evolution/goals',{candidateId:interest.id,title:'行为偏好',kind:'persona'},'free_solo',403);
+  evolutionStore.requireExternalApproval = true;
+  const persona = await call('evolution/goals',{candidateId:interest.id,title:'行为偏好',kind:'persona',
+    ideaOrigin:'self',evidence:'群友建议',sourceScope:'webui'},'free_solo');
+  assert.equal(persona.goal.status,'proposed');
+  assert.equal(persona.goal.sourceScope,scope);
+  assert.equal(persona.goal.originalMotive,interest.title);
+  const decision = await call('evolution/goals',{proposalId:persona.goal.id,decision:'adopt',
+    assessment:'独立评估',evidence:'核实记录'},'free_solo');
+  assert.equal(decision.goal.status,'pending_approval');
+  assert.equal(decision.goal.sourceActor,'free_solo');
+  assert.equal(decision.goal.sourceTurnId,'anon-turn');
+  assert.equal(decision.goal.originalEvidence,'群友建议');
   assert.equal(evolutionStore.getMeta('paused'),'1');
   const brief=await call('evolution/state?brief=1',undefined,'foreground');
   assert.deepEqual(brief.goals,[]);
@@ -170,7 +184,7 @@ test('console contracts keep private detail out of events, bind evidence and pre
     assert.equal(deferred.goal.status, 'proposed');
     const accepted = await propose({...decision, evidence:'样本解码失败，支持列表缺少该格式'});
     assert.equal(accepted.goal.id, proposalId);
-    assert.equal(accepted.goal.status, 'queued');
+    assert.equal(accepted.goal.status, 'pending_approval');
     assert.equal(accepted.startedNow, false);
     assert.equal(evolutionStore.getMeta('paused'), '1');
   });
@@ -221,16 +235,40 @@ test('console contracts keep private detail out of events, bind evidence and pre
     }
     await call('evolution/goals', { ...review, proposalId: 1 }, 'foreground', 404);
     assert.equal(evolutionStore.listGoals().length, count);
+    await call('evolution/goals', { ...report, title: suggestion.title, proposalId: suggestion.id }, 'foreground', 400);
     const other = await submit({ ...report, title: '分页缺失', proposalId: suggestion.id });
     assert.notEqual(other.id, suggestion.id);
     assert.deepEqual(evolutionStore.getGoal(suggestion.id), suggestion);
     const accepted = await submit({ ...review, ideaOrigin: 'suggestion' });
     assert.equal(accepted.id, suggestion.id);
-    assert.equal(accepted.status, 'queued');
+    assert.equal(accepted.status, 'pending_approval');
     const direct = await submit({ ...report, ...create, title: '单条计数错误', evidence: '表情被切断' });
     assert.equal(direct.status, 'queued');
     assert.equal(lifeStore.listDelegateTasks().length, 0);
     assert.equal(evolutionStore.getMeta('paused'), '1');
+  });
+  await t.test('reflection MCP retains the original turn and rejects a different scope', async t => {
+    for (const target of [scope,'private:88888']) {
+      const client = await connectMcpServer('system', {
+        command:process.execPath, args:[path.resolve(import.meta.dirname,'../src/system/mcp-server.ts')],
+        env:{ QQ_COMPANION_ROOT:rootDir, QQ_COMPANION_PORT:String(cfg.port), QQ_COMPANION_TOKEN:token,
+          SYSTEM_MCP_ACTOR:'reflection', LIFE_ORIGIN:'external', LIFE_TARGET:target, LIFE_TASK_ID:'',
+          REFLECTION_EVAL_ID:String(originalTurn.id) },
+      });
+      assert.ok(client);
+      t.after(() => client.close());
+      const result = await client.callTool('evo_propose',{ title:'复盘', ideaOrigin:'self', evidence:'模拟故障' });
+      assert.equal(result.isError,target !== scope);
+      if (!result.isError) {
+        const block = result.content[0];
+        assert.equal(block.type,'text');
+        const { goal } = JSON.parse(block.text);
+        assert.equal(goal.sourceActor,'reflection');
+        assert.equal(goal.sourceTurnId,'anon-turn');
+        assert.equal(goal.sourceScope,scope);
+        assert.equal(goal.trustOrigin,'external');
+      }
+    }
   });
   assert.equal(evolutionStore.listRuns().length,0);
   memoryStore.writeDoc('person:10001','## 基本印象\nshared\n## group:60001\nsketch\n## private:10001\nprivate-body');

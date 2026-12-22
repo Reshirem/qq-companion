@@ -25,7 +25,7 @@ import { CandidateDetails } from '../src/web/public/panels/personal-life.js';
 import { ScopePreview } from '../src/web/public/panels/memory.js';
 import { Navigation, parseRoute } from '../src/web/public/navigation.js';
 import { StatusRows } from '../src/web/public/panels/overview.js';
-import { ContactSettings, MemoryModelField } from '../src/web/public/panels/life.js';
+import { ContactSettings, MemoryModelField, DelegateTree } from '../src/web/public/panels/life.js';
 import { ToolList } from '../src/web/public/panels/tool-list.js';
 
 test('life, memory and growth render scoped evidence, separate private detail and distinguish replay from live results', () => {
@@ -469,4 +469,18 @@ test('memory routine suggests conversational models and keeps manual model IDs e
   });
   assert.deepEqual(options, ['chat-x', 'local']);
   assert.equal(selected, 'manual-id');
+});
+
+test('#6.5 delegate tree places parent before queued children and supports individual cancellation', () => {
+  const canceled: number[] = [];
+  const tree = DelegateTree({
+    delegates: [{id:2, parentTaskId:1, status:'running', title:'子项'}, {id:1, status:'running', title:'根项'}],
+    runner: {resources:{active:1, limit:1, queued:1}, delegateTasks:[
+      {id:1, phase:'waiting'}, {id:2, phase:'queued', queueReason:'等待后台名额', elapsedMs:8000},
+    ]},
+    busy:false, cancelDelegate:(id:number) => canceled.push(id),
+  });
+  const rows = walkVNode(tree, ({ tag, props }) => { if (tag === 'button' && typeof props.onClick === 'function') props.onClick(); });
+  assert.match(rows, /根项.*等待子任务.*子项.*等待后台名额.*8 秒/s);
+  assert.deepEqual(canceled, [1, 2]);
 });

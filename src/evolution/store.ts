@@ -19,6 +19,11 @@ export interface EvolutionGoalRow {
   trustOrigin: TrustTier;
   sourceScope: string;
   candidateId: number | null;
+  originalMotive: string;
+  originalEvidence: string;
+  sourceActor: string;
+  sourceTurnId: string;
+  sourceTaskId: number | null;
   ideaOrigin: IdeaOrigin;
   evidence: string;
   assessment: string;
@@ -66,6 +71,11 @@ function mapGoal(r: Record<string, unknown>): EvolutionGoalRow {
     kind: (VALID_GOAL_KINDS.has(r.kind as EvolutionGoalKind) ? r.kind : 'explore') as EvolutionGoalKind,
     trustOrigin: r.trust_origin === 'external' ? 'external' : 'trusted',
     sourceScope: String(r.source_scope ?? ''),
+    originalMotive: String(r.original_motive || r.hypothesis || r.title || ''),
+    originalEvidence: String(r.original_evidence ?? ''),
+    sourceActor: String(r.source_actor ?? ''),
+    sourceTurnId: String(r.source_turn_id ?? ''),
+    sourceTaskId: Number(r.source_task_id) || null,
     ideaOrigin: (r.idea_origin || 'legacy') as IdeaOrigin,
     evidence: String(r.evidence ?? ''),
     assessment: String(r.assessment ?? ''),
@@ -104,6 +114,10 @@ function mapRun(r: Record<string, unknown>): EvolutionRunRow {
     createdAt: Number(r.created_at ?? 0),
     updatedAt: Number(r.updated_at ?? 0),
   };
+}
+
+export class ExternalSuggestionsClosed extends Error {
+  constructor() { super('号主已关闭外部成长建议，不能提交或采纳。'); }
 }
 
 export class EvolutionStore {
@@ -187,6 +201,10 @@ export class EvolutionStore {
     if (!goalCols.has('candidate_id')) {
       this.db.exec('ALTER TABLE evolution_goals ADD COLUMN candidate_id INTEGER');
     }
+    for (const column of ['original_motive', 'original_evidence', 'source_actor', 'source_turn_id']) {
+      if (!goalCols.has(column)) this.db.exec(`ALTER TABLE evolution_goals ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!goalCols.has('source_task_id')) this.db.exec('ALTER TABLE evolution_goals ADD COLUMN source_task_id INTEGER');
     if (!goalCols.has('evidence')) this.db.exec("ALTER TABLE evolution_goals ADD COLUMN evidence TEXT NOT NULL DEFAULT ''");
     if (!goalCols.has('assessment')) this.db.exec("ALTER TABLE evolution_goals ADD COLUMN assessment TEXT NOT NULL DEFAULT ''");
     if (!goalCols.has('owner_decision')) this.db.exec('ALTER TABLE evolution_goals ADD COLUMN owner_decision TEXT');
@@ -199,6 +217,12 @@ export class EvolutionStore {
           AND NOT EXISTS (SELECT 1 FROM evolution_runs WHERE goal_id = evolution_goals.id);
         COMMIT;`);
     }
+    // Older releases could queue a reviewed suggestion without owner approval.
+    this.db.exec(`UPDATE evolution_goals SET status = 'pending_approval'
+      WHERE status = 'queued' AND idea_origin = 'suggestion'
+        AND (trust_origin = 'external' OR source_scope LIKE 'group:%')
+        AND COALESCE(owner_decision,'') != 'approve'
+        AND NOT EXISTS (SELECT 1 FROM evolution_runs WHERE goal_id = evolution_goals.id)`);
   }
 
   getMeta(key: string, fallback = ''): string {
@@ -227,6 +251,10 @@ export class EvolutionStore {
     trustOrigin?: TrustTier;
     sourceScope?: string;
     candidateId?: number;
+    originalMotive?: string;
+    sourceActor?: string;
+    sourceTurnId?: string;
+    sourceTaskId?: number;
     ideaOrigin?: Exclude<IdeaOrigin, 'legacy'>;
     evidence?: string;
     priority?: number;
@@ -250,7 +278,11 @@ export class EvolutionStore {
       : 'explore';
     const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
     const evidence = String(input.evidence ?? '').trim().slice(0, 1000);
-    const ideaOrigin = input.ideaOrigin ?? (trustOrigin === 'external' && !input.candidateId ? 'suggestion' : 'self');
+    const sourceScope = String(input.sourceScope ?? '').trim().slice(0, 80);
+    const external = trustOrigin === 'external' || sourceScope.startsWith('group:');
+    const ideaOrigin = kind === 'persona' && external ? 'suggestion'
+      : input.ideaOrigin ?? (trustOrigin === 'external' && !input.candidateId ? 'suggestion' : 'self');
+    if (external && ideaOrigin === 'suggestion' && !this.requireExternalApproval) throw new ExternalSuggestionsClosed();
     if (input.ideaOrigin === 'self' && !evidence) throw new Error('自主分析需要说明依据');
     if (input.status === 'pending_approval') throw new Error('外部建议需先完成独立复核');
     const status: EvolutionGoalStatus = ideaOrigin === 'suggestion' ? 'proposed' : VALID_GOAL_STATUSES.has(input.status as EvolutionGoalStatus)
@@ -260,15 +292,20 @@ export class EvolutionStore {
     const now = Date.now();
     const info = this.db
       .prepare(
-        `INSERT INTO evolution_goals (title, kind, trust_origin, source_scope, candidate_id, idea_origin, evidence, priority, status, hypothesis, progress_note, next_step, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+        `INSERT INTO evolution_goals (title, kind, trust_origin, source_scope, candidate_id, original_motive, original_evidence, source_actor, source_turn_id, source_task_id, idea_origin, evidence, priority, status, hypothesis, progress_note, next_step, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
       )
       .run(
         title,
         kind,
         trustOrigin,
-        String(input.sourceScope ?? '').trim().slice(0, 80),
+        sourceScope,
         Number.isSafeInteger(input.candidateId) && Number(input.candidateId) > 0 ? Number(input.candidateId) : null,
+        (input.originalMotive || hypothesis).slice(0, 2000),
+        evidence,
+        (input.sourceActor || '').slice(0, 80),
+        (input.sourceTurnId || '').slice(0, 120),
+        input.sourceTaskId || null,
         ideaOrigin,
         evidence,
         priority,
@@ -299,23 +336,26 @@ export class EvolutionStore {
     const basis = evidence.trim().slice(0, 1000);
     if (!reason || !['adopt', 'defer', 'dismiss'].includes(decision)) throw new Error('需要有效决定和判断理由');
     if (decision === 'adopt' && !basis) throw new Error('采纳建议需要独立核实的依据');
-    // Review may be performed by a different actor. Use the original suggestion's source.
-    const status = decision === 'adopt' ? 'queued' : decision === 'dismiss' ? 'abandoned' : 'proposed';
+    const proposal = this.getGoal(id);
+    const external = proposal?.trustOrigin === 'external' || proposal?.sourceScope.startsWith('group:');
+    if (decision === 'adopt' && external && !this.requireExternalApproval) throw new ExternalSuggestionsClosed();
+    const status = decision === 'adopt' ? (external ? 'pending_approval' : 'queued') : decision === 'dismiss' ? 'abandoned' : 'proposed';
     const { changes } = this.db.prepare(`UPDATE evolution_goals
-      SET status = CASE WHEN ? = 'queued' AND trust_origin = 'external' AND candidate_id IS NULL
-        AND ? = 1 THEN 'pending_approval' ELSE ? END, evidence = ?, assessment = ?, updated_at = ?
+      SET status = ?, evidence = ?, assessment = ?, updated_at = ?
       WHERE id = ? AND idea_origin = 'suggestion' AND status = 'proposed'`)
-      .run(status, Number(this.requireExternalApproval), status, basis, reason, Date.now(), id);
+      .run(status, basis, reason, Date.now(), id);
     if (!changes) throw new Error('建议不存在或已处理');
     this.syncMarkdownChronicle();
     return this.getGoal(id)!;
   }
 
   decideApproval(id: number, decision: OwnerDecision): EvolutionGoalRow | null {
+    if (decision === 'approve' && !this.requireExternalApproval) return null;
     const status = decision === 'approve' ? 'queued' : decision === 'reject' ? 'abandoned' : 'pending_approval';
     const { changes } = this.db.prepare(`UPDATE evolution_goals
       SET status = ?, owner_decision = ?, updated_at = ?
-      WHERE id = ? AND status = 'pending_approval' AND idea_origin = 'suggestion' AND trust_origin = 'external'`)
+      WHERE id = ? AND status = 'pending_approval' AND idea_origin = 'suggestion'
+        AND (trust_origin = 'external' OR source_scope LIKE 'group:%')`)
       .run(status, decision, Date.now(), id);
     if (!changes) return null;
     this.syncMarkdownChronicle();

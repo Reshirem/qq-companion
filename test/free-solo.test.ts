@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import { loadConfig } from '../src/config.ts';
+import { BackgroundResources } from '../src/life/resources.ts';
 import { LifeRunner } from '../src/life/runner.ts';
 import { LifeStore } from '../src/life/store.ts';
 import { MemoryStore } from '../src/memory/store.ts';
@@ -215,6 +216,7 @@ test('nested delegates inherit scope, join exactly once, resume their session an
     },
   } as unknown as BrainManager;
   const runner = new LifeRunner({
+    resources: new BackgroundResources(() => 3),
     rootDir, getConfig: () => cfg, brainManager, lifeStore: store,
     onDelegateFinished: task => reports.push(task.id),
     getMcpSnapshot: () => ({ mcpServers: { system: { command: 'node', args: [] } }, skills: [], trustedExtensionIds: [] }),
@@ -228,8 +230,8 @@ test('nested delegates inherit scope, join exactly once, resume their session an
     return out.task.id;
   };
   const parent = await start();
-  assert.equal((await runner.startDelegate(input)).started, false);
-  const [a, b] = await Promise.all([1, 2].map(() => start({
+  assert.equal((await runner.startDelegate(input)).started, true);
+  const [a, b] = await Promise.all([1, 2].map(i => start({ prompt: '核对资料 ' + i,
     parentTaskId: parent, trustOrigin: 'trusted', sourceScope: 'webui', notifyTargetKey: 'private:99999',
   })));
   assert.equal(calls.length, 3);
@@ -249,7 +251,7 @@ test('nested delegates inherit scope, join exactly once, resume their session an
   assert.equal((await runner.startDelegate({ ...input, sourceScope: 'group:99999', resumeId: parent })).started, false);
   const next = await start({ resumeId: parent });
   assert.equal(calls.at(-1)?.session, 'session-' + parent);
-  const child = await start({ parentTaskId: next });
+  const child = await start({ parentTaskId: next, prompt: '查子项' });
   await runner.cancelDelegate(next);
   assert.equal((await runner.waitForTask(next))?.status, 'canceled');
   assert.equal((await runner.waitForTask(child))?.status, 'canceled');
