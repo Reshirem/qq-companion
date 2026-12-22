@@ -1,3 +1,4 @@
+import { summarizeFailures } from './failure-review.ts';
 import { foregroundEvent } from './foreground-event.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
@@ -8,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { buildManagedGrokModelKey, type LlmProviderConfig, type ReasoningEffort } from '../config.ts';
-import { computeRoleHash, type BrainRuntime, type BrainStatusSnapshot, type BrainTurnOptions, type TrustTier } from './brain.ts';
+import { computeRoleHash, type BrainRuntime, type BrainStatusSnapshot, type BrainTurnOptions, type BrainTurnResult, type TrustTier } from './brain.ts';
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from './eval-store.ts';
 import { resolveProviderApiKey, resolveProviderUrls, type ProviderModelItem } from './llm-providers.ts';
 
@@ -256,6 +257,12 @@ export function stripCompactionWrapper(raw: string): string {
     .replace(TRAILING_SUMMARY_TAG_RE, '')
     .trim()
     .slice(0, MAX_CARRYOVER_CHARS);
+}
+
+// Compaction combines several conversations. Never attach the global summary to a QQ turn.
+export function shouldCarryOver(summary: string, options: BrainTurnOptions): boolean {
+  return Boolean(summary) && options.trigger !== 'compact' && options.trustTier !== 'external' &&
+    !/^(private|group):/.test(options.sourceScope ?? '');
 }
 
 export function buildCarryoverPrompt(summary: string, prompt: string): string {
@@ -1085,7 +1092,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
   async sendPrompt(
     text: string,
     options: BrainTurnOptions = {},
-  ): Promise<{ turnId: string; text: string; thinking: string; stopReason: string; usage: TurnUsage; record: EvalTurnRow | null }> {
+  ): Promise<BrainTurnResult> {
     const prompt = String(text ?? '').trim();
     if (!prompt) throw new Error('输入内容不能为空');
     if (this.state === 'busy') throw new Error('上一轮对话仍在生成中，请稍候或点击中止');
@@ -1098,7 +1105,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     const gitCommit = this.opts.getGitCommit?.() || this.opts.gitCommit || '';
     const roleHash = computeRoleHash(this.opts.systemPrompt);
     const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
-    const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
+    const carryingSummary = shouldCarryOver(this.pendingCarryover, options);
     const input = trigger === 'webui'
       ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
       : prompt;
@@ -1221,7 +1228,8 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     if (errorText && stopReason === 'error') {
       throw new Error(errorText);
     }
-    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record };
+    const review = trigger === 'delegate' ? summarizeFailures(toolCalls, options.delegateReview) : undefined;
+    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record, review };
   }
 
   async cancelTurn(): Promise<boolean> {

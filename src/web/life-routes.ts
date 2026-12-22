@@ -20,6 +20,7 @@ import type { LifeRunner } from '../life/runner.ts';
 import {
   formatLocalDateKey,
   listWorkspaceFiles,
+  normalizeTargetKey,
   readWorkspaceFile,
   type DelegateTaskRow,
   type IntentStatus,
@@ -139,6 +140,7 @@ export function buildLifeStatusSnapshot(deps: {
     counts: deps.lifeStore.getCounts(),
     candidateRevision: deps.lifeStore.getCandidateRevision(),
     ownerQQ: cfg.qq.ownerQQ || '',
+    proactiveMode: cfg.autonomy.proactiveMode,
     proactiveAllowPrivate: cfg.autonomy.proactiveAllowPrivate,
     proactiveAllowGroups: cfg.autonomy.proactiveAllowGroups,
     knownGroups: listKnownGroups(deps.qqChannel),
@@ -224,6 +226,11 @@ export async function handleLifeRoutes(
     const cfg = ctx.getConfig();
     const prev = cfg.autonomy;
 
+    const proactiveMode = body.proactiveMode === undefined ? prev.proactiveMode : body.proactiveMode;
+    if (proactiveMode !== 'rules' && proactiveMode !== 'autonomous') {
+      ctx.sendJson(res, 400, { error: '请选择自主联系或使用原有联系规则' });
+      return true;
+    }
     let proactiveAllowGroups = prev.proactiveAllowGroups;
     if (body.proactiveAllowGroups !== undefined) {
       try {
@@ -256,6 +263,7 @@ export async function handleLifeRoutes(
 
     const nextAutonomy: AutonomyConfig = {
       freeSolo: normalizeFreeSolo(body.freeSolo, prev.freeSolo),
+      proactiveMode,
       proactiveAllowPrivate: typeof body.proactiveAllowPrivate === 'boolean' ? body.proactiveAllowPrivate : prev.proactiveAllowPrivate,
       proactiveAllowGroups,
       proactiveCooldownMin: clampInt(body.proactiveCooldownMin, prev.proactiveCooldownMin, 5, 1_440),
@@ -310,8 +318,11 @@ export async function handleLifeRoutes(
     const cfg = ctx.getConfig().autonomy;
     ctx.sendJson(res, 200, external ? ctx.lifeStore.recallLife(source) : {
       ...ctx.lifeStore.recallLife(),
-      proactiveAllowPrivate: cfg.proactiveAllowPrivate,
-      proactiveAllowGroups: cfg.proactiveAllowGroups,
+      proactiveMode: cfg.proactiveMode,
+      ...(cfg.proactiveMode === 'rules' ? {
+        proactiveAllowPrivate: cfg.proactiveAllowPrivate,
+        proactiveAllowGroups: cfg.proactiveAllowGroups,
+      } : {}),
     });
     return true;
   }
@@ -492,10 +503,17 @@ export async function handleLifeRoutes(
     const body = await ctx.readJsonBody(req);
     const cfg = ctx.getConfig();
     try {
+      const targetKey = normalizeTargetKey(external ? source : typeof body.targetKey === 'string' ? body.targetKey : '');
+      const resolvedKey = targetKey || (cfg.qq.ownerQQ ? 'private:' + cfg.qq.ownerQQ : '');
+      if (actor === 'foreground' && ctx.scheduler?.isHandingOffThought?.() && resolvedKey === source) {
+        ctx.sendJson(res, 409, { error: '正在交接这段会话的念头，无需再次唤醒自己' });
+        return true;
+      }
       const item = ctx.lifeStore.pushThought({
         kind: typeof body.kind === 'string' ? body.kind : 'share',
         summary: String(body.summary ?? ''),
-        targetKey: external ? source || '' : typeof body.targetKey === 'string' ? body.targetKey : '',
+        targetKey,
+        ownerQQ: external ? undefined : cfg.qq.ownerQQ,
         mood: typeof body.mood === 'string' ? body.mood : '',
         ttlHours: body.ttlHours !== undefined && body.ttlHours !== null && body.ttlHours !== '' ? Number(body.ttlHours) : undefined,
         defaultTtlHours: cfg.autonomy.defaultThoughtTtlHours,
@@ -565,11 +583,12 @@ export async function handleLifeRoutes(
       }
       const wait = clampInt(url.searchParams.get('waitSec'), 0, 0, 60);
       const item = wait && ctx.lifeRunner ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
+      let consumed = false;
       if (item && item.status !== 'running') {
         if (parentTaskId) ctx.lifeRunner?.collectChild(parentTaskId, item);
-        if (actor === 'foreground') ctx.scheduler?.consumeDelegateReport(item.id, source);
+        if (actor === 'foreground') consumed = ctx.scheduler?.consumeDelegateReport(item.id, source) ?? false;
       }
-      ctx.sendJson(res, 200, { items: item ? [item] : [] });
+      ctx.sendJson(res, 200, { items: item ? [item] : [], consumed });
       return true;
     }
     ctx.sendJson(res, 200, {
@@ -586,8 +605,10 @@ export async function handleLifeRoutes(
     }
     const body = await ctx.readJsonBody(req);
     const requested = typeof body.notifyTargetKey === 'string' ? body.notifyTargetKey.trim() : '';
-    const notifyTargetKey = external || background ? source : requested || source;
+    const notifyTargetKey = external || background || /^(private|group):/.test(source) ? source : requested || source;
+    const beforeStart = actor === 'foreground' ? ctx.scheduler?.prepareDelegate?.(source, body.ack) : undefined;
     const resDel = await ctx.lifeRunner.startDelegate({
+      beforeStart,
       title: String(body.title ?? ''),
       prompt: String(body.prompt ?? ''),
       trustOrigin: trustTier,

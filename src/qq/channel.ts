@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import type { CompanionConfig } from '../config.ts';
+import { MAX_TOOL_TEXT_CHARS } from '../runtime/mcp-client.ts';
 import { checkQQOutboundText } from '../runtime/outbound-guard.ts';
 import { normalizeAtUserIds, normalizeSendBubbles, parseQQKey, resolveReferenceMessageId } from './message-reference.ts';
 export { parseQQKey };
 import {
   classifyIncomingWake,
+  compactModelMessage,
   describeAge,
   extractSegmentsSummary,
   formatRawMessageForModel,
@@ -169,6 +171,16 @@ const MAX_SEEN_IN_CONTEXT_IDS = 120;
 const MAX_READ_REFERENCES = 500;
 const AUTO_HISTORY_MAX_COUNT = 40;
 const AUTO_HISTORY_MAX_BYTES = 14_000;
+
+// Take whole messages in transport order, keeping even a large first message intact.
+function historyPrefix<T>(rows: T[], budget: number, size: (row: T) => number): T[] {
+  let used = 0;
+  for (let i = 0; i < rows.length; i++) {
+    used += size(rows[i]) + 1;
+    if (i > 0 && used > budget) return rows.slice(0, i);
+  }
+  return rows;
+}
 
 function cleanDisplayName(raw: unknown, userId: string): string {
   const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
@@ -827,7 +839,7 @@ export class QQChannel extends EventEmitter {
     conv.lastIncomingMessageId = msgId;
     conv.lastMessageAt = Math.max(conv.lastMessageAt, time);
 
-    const view = formatRawMessageForModel(ev, { selfId, ownerQQ: cfg.qq.ownerQQ, seq });
+    const view = formatRawMessageForModel(ev, { selfId, ownerQQ: cfg.qq.ownerQQ, seq, maxTextChars: 1000 });
     this.rememberSenderName(kind, peerId, userId, ev.sender?.card || ev.sender?.nickname);
     this.applySenderNames(kind, peerId, view);
     conv.recentMessages.push(view);
@@ -1314,26 +1326,16 @@ export class QQChannel extends EventEmitter {
       };
     };
 
-    let keptEntries = candidateEntries;
-    if (isAutoCount && keptEntries.length > 1) {
-      const fastBudget = AUTO_HISTORY_MAX_BYTES - 512;
-      let accBytes = 0;
-      let take = 0;
-      for (const e of keptEntries) {
-        const itemBytes = Buffer.byteLength(serializeModelData(e.msg, now), 'utf8') + 1;
-        if (take > 0 && accBytes + itemBytes > fastBudget) break;
-        accBytes += itemBytes;
-        take += 1;
-      }
-      keptEntries = keptEntries.slice(0, Math.max(1, take));
-    }
-
+    // The auto budget is in UTF-8 bytes. Explicit reads are bounded by the compact MCP string.
+    let keptEntries = isAutoCount
+      ? historyPrefix(candidateEntries, AUTO_HISTORY_MAX_BYTES - 512, e => Buffer.byteLength(serializeModelData(e.msg, now)))
+      : historyPrefix(candidateEntries, MAX_TOOL_TEXT_CHARS, e =>
+          JSON.stringify(compactModelMessage({ ...e.msg, new: true }, now)).length);
     let selected = evaluateSelection(keptEntries);
-    while (
-      isAutoCount &&
-      keptEntries.length > 1 &&
-      Buffer.byteLength(serializeModelData(selected.payload, now), 'utf8') > AUTO_HISTORY_MAX_BYTES
-    ) {
+    while (keptEntries.length > 1) {
+      const payload = params.staged && !isAutoCount ? { ...selected.payload, readOnly: true } : selected.payload;
+      const wire = serializeModelData(payload, now);
+      if (isAutoCount ? Buffer.byteLength(wire) <= AUTO_HISTORY_MAX_BYTES : wire.length <= MAX_TOOL_TEXT_CHARS) break;
       keptEntries = keptEntries.slice(0, keptEntries.length - 1);
       selected = evaluateSelection(keptEntries);
     }
@@ -1502,38 +1504,41 @@ export class QQChannel extends EventEmitter {
     const peerNames = await this.resolvePeerSenderNames(kind, peerId);
 
     let rawRows: RawQQMessage[] = [];
-    if (typeof params.afterUnixSec === 'number' && params.afterUnixSec > 0 && this.transport.getHistoryRange) {
+    const after = params.afterUnixSec ?? 0;
+    const anchor = String(params.anchorMessageId ?? '').replace(/^id:/i, '').trim();
+    if (after > 0 && !anchor && this.transport.getHistoryRange) {
       rawRows = await this.transport.getHistoryRange({
         kind,
         peerId,
-        afterUnixSec: Math.floor(params.afterUnixSec),
+        afterUnixSec: Math.floor(after),
         afterNativeId: '',
         count,
       });
     } else {
-      const anchor = params.anchorMessageId ? String(params.anchorMessageId).replace(/^id:/i, '').trim() : undefined;
       rawRows = await this.transport.getHistory({
         kind,
         peerId,
         count,
         anchorId: anchor || undefined,
-        reverseOrder: params.reverseOrder !== false,
+        // Range scans run oldest first. Resume inclusively at the first omitted row.
+        reverseOrder: after > 0 && anchor ? false : params.reverseOrder !== false,
       });
     }
-    const messages = rawRows
-      .map((row) => {
-        const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, maxTextChars: 1200 });
-        this.applySenderNames(kind, peerId, msg, peerNames);
-        return msg;
-      })
-      .sort((a, b) => (a.time || 0) - (b.time || 0));
+    const candidates = rawRows.map(row => {
+      const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ });
+      this.applySenderNames(kind, peerId, msg, peerNames);
+      return msg;
+    });
+    const messages = historyPrefix(candidates, MAX_TOOL_TEXT_CHARS - 512, msg => JSON.stringify(msg).length);
+    const next = candidates[messages.length];
     const conv = this.conversations.get(key);
     return {
       key,
       name: conv?.name || peerId,
       readOnly: true,
       count: messages.length,
-      messages,
+      ...(next ? { truncatedByBudget: true, nextAnchorMessageId: next.messageId } : {}),
+      messages: messages.sort((a, b) => (a.time || 0) - (b.time || 0)),
     };
   }
 

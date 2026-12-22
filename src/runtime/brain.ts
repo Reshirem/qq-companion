@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { EventEmitter } from 'node:events';
+import type { FailureReview } from './failure-review.ts';
 import type { ReasoningEffort } from '../config.ts';
 import type { EvalTrigger, EvalTurnRow, TurnUsage } from './eval-store.ts';
 import type {
@@ -30,6 +31,7 @@ export interface SystemPromptBundle {
 
 export interface BrainTurnOptions {
   sourceScope?: string;
+  delegateReview?: FailureReview & { status?: string };
   prepareQQ?: () => Promise<{ text: string; prompt: string; confirm: () => void; close?: () => void }>;
   trigger?: EvalTrigger;
   trustTier?: TrustTier;
@@ -43,6 +45,8 @@ export interface BrainTurnResult {
   stopReason: string;
   usage: TurnUsage;
   record: EvalTurnRow | null;
+  /** Task evidence also available when eval recording is disabled. */
+  review?: FailureReview;
 }
 
 export interface BrainStatusSnapshot extends AcpStatusSnapshot {

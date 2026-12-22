@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,14 +29,96 @@ import {
   readWorkspaceFile,
 } from '../src/life/store.ts';
 import { MemoryStore } from '../src/memory/store.ts';
+import { handleLifeRoutes } from '../src/web/life-routes.ts';
+import { soloContext } from '../src/life/solo.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('autonomous contact keeps channel boundaries and legacy contact settings survive mode switches', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-contact-'));
+  const store = new LifeStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  let cfg = loadConfig(rootDir);
+  const group = 'group:60001';
+  assert.equal(store.checkProactiveEligibility(group, cfg).allowed, true);
+  assert.equal(cfg.autonomy.proactiveMode, 'autonomous');
+  assert.equal(store.checkProactiveEligibility('invalid', cfg).reason, 'invalid_target');
+  assert.equal(store.checkProactiveEligibility('', cfg).reason, 'no_target');
+  const denied = { isChannelKeyAllowed: () => false };
+  assert.equal(store.checkProactiveEligibility(group, cfg, denied).reason, 'channel_disallowed');
+  const file = path.join(rootDir, 'config.json');
+  fs.copyFileSync(path.join(ROOT, 'config.example.json'), file);
+  assert.equal(loadConfig(rootDir).autonomy.proactiveMode, 'autonomous');
+  fs.writeFileSync(file, JSON.stringify({ autonomy: { freeSolo: { enabled: false } } }));
+  assert.equal(loadConfig(rootDir).autonomy.proactiveMode, 'autonomous');
+  fs.writeFileSync(file, JSON.stringify({ autonomy: { proactiveAllowPrivate: false,
+    proactiveAllowGroups: ['60002'], proactiveCooldownMin: 45, maxDailyProactivePerKey: 1 } }));
+  cfg = loadConfig(rootDir);
+  const original = cfg.autonomy;
+  assert.equal(cfg.autonomy.proactiveMode, 'rules');
+  assert.equal(store.checkProactiveEligibility('private:55555', cfg).reason, 'private_disabled');
+  assert.equal(store.checkProactiveEligibility(group, cfg).reason, 'group_not_whitelisted');
+  async function change(body: Record<string, unknown>, actor = 'webui') {
+    let status = 0;
+    const req: Partial<IncomingMessage> = { method: 'POST', headers: { 'x-mcp-actor': actor } };
+    await handleLifeRoutes(req as IncomingMessage,
+      {} as ServerResponse, new URL('http://localhost/api/life/config'), {
+        rootDir, lifeStore: store, getConfig: () => cfg, setConfig: next => { cfg = next; },
+        readJsonBody: async () => body, sendJson: (_, code) => { status = code; },
+      });
+    return status;
+  }
+  assert.equal(await change({ proactiveMode: 'autonomous' }, 'external'), 403);
+  assert.equal(await change({ proactiveMode: 'invalid' }), 400);
+  assert.equal(loadConfig(rootDir).autonomy.proactiveMode, 'rules');
+  assert.equal(await change({ proactiveMode: 'autonomous' }), 200);
+  assert.equal(await change({ freeSolo: { enabled: false } }), 200);
+  cfg = loadConfig(rootDir);
+  assert.equal(cfg.autonomy.proactiveMode, 'autonomous');
+  assert.equal(store.checkProactiveEligibility('private:55555', cfg).allowed, true);
+  store.recordProactiveSent(group, 'share');
+  assert.equal(store.checkProactiveEligibility(group, cfg).allowed, true);
+  assert.equal(store.checkProactiveEligibility(group, cfg, denied).reason, 'channel_disallowed');
+  const context = soloContext(store, rootDir, cfg, Date.now());
+  assert.match(context, /QQ 通道/);
+  assert.doesNotMatch(context, /60002/);
+  assert.equal(await change({ proactiveMode: 'rules' }), 200);
+  assert.deepEqual(loadConfig(rootDir).autonomy, { ...original, freeSolo: cfg.autonomy.freeSolo });
+  assert.equal(store.checkProactiveEligibility(group, cfg).reason, 'group_not_whitelisted');
+});
+
+test('thought retries coalesce while pending and while the same send awaits a reply', t => {
+  let now = Date.now();
+  const store = new LifeStore(':memory:', { now: () => now });
+  t.after(() => store.close());
+  const thought = { summary: '想说一件新鲜事', targetKey: 'group:60001' };
+  const pending = store.pushThought(thought);
+  assert.equal(store.pushThought(thought).id, pending.id);
+  store.resolveThought(pending.id, 'handed_off');
+  assert.equal(store.pushThought(thought).id, pending.id);
+  store.resolveThought(pending.id, 'sent');
+  store.recordProactiveSent(thought.targetKey, 'share', now);
+  now += 1_000;
+  assert.equal(store.pushThought(thought).id, pending.id);
+  assert.notEqual(store.pushThought({ ...thought, summary: '刚收到其他消息' }).id, pending.id);
+  assert.notEqual(store.pushThought({ ...thought, targetKey: 'group:60002' }).id, pending.id);
+  store.markIncomingReply(thought.targetKey);
+  const fresh = store.pushThought(thought);
+  assert.notEqual(fresh.id, pending.id);
+  now = fresh.expiresAt;
+  assert.notEqual(store.pushThought(thought).id, fresh.id);
+  const owner = { summary: '回家啦', ownerQQ: '88888' };
+  const implicit = store.pushThought(owner);
+  assert.equal(store.pushThought({ ...owner, targetKey: 'private:88888' }).id, implicit.id);
+  assert.notEqual(store.pushThought({ ...owner, targetKey: 'private:77777' }).id, implicit.id);
+});
 
 test('LifeStore persists self_state, intents, thoughts, and proactive eligibility/cooldown rules', () => {
   let now = Date.parse('2026-12-07T08:00:00Z');
   const store = new LifeStore(':memory:', { now: () => now });
   const cfg = loadConfig(os.tmpdir());
   cfg.qq.ownerQQ = '88888';
+  cfg.autonomy.proactiveMode = 'rules';
   cfg.autonomy.proactiveAllowPrivate = true;
   cfg.autonomy.proactiveAllowGroups = ['60001'];
   cfg.autonomy.proactiveCooldownMin = 120;

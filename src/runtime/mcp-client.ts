@@ -27,7 +27,7 @@ export interface McpClientHandle {
   close: () => void;
 }
 
-const MAX_TOOL_TEXT_CHARS = 28_000;
+export const MAX_TOOL_TEXT_CHARS = 28_000;
 const HEADER_DELIM = Buffer.from('\r\n\r\n');
 const HEADER_DELIM_LF = Buffer.from('\n\n');
 

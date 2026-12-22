@@ -5,7 +5,10 @@ import { MEMORY_SOFT_LIMITS, parseMemoryTarget, parsePersonFrontmatter, type Mem
 import { resolveRequestTrust } from './mcp-context.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
+const QQ_SCOPE = /^(?:group|private):[1-9]\d{4,19}$/;
+
 export interface MemoryRouteQQChannelLike {
+  isKeyAllowed?(key: string): boolean;
   getScopeDisplayName?(scopeKey: string): string;
   getKnownUserDisplayName?(userId: string): string;
 }
@@ -60,23 +63,24 @@ export async function handleMemoryRoutes(
     try {
       const trust = resolveRequestTrust(req, ctx.scheduler);
       const external = trust.trustTier === 'external';
-      if (external && !/^(?:group|private):[1-9]\d{4,19}$/.test(trust.sourceScope)) {
+      if (external && !QQ_SCOPE.test(trust.sourceScope)) {
         ctx.sendJson(res, 403, { error: '缺少当前场合来源' });
         return true;
       }
-      const requestedScope = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
-      const effectiveScope = (value?: string) => external ? trust.sourceScope : value;
-      const assertExternalTarget = (target: string, scope?: string, write = false) => {
-        if (!external) return;
-        const info = parseMemoryTarget(target);
-        const current = trust.sourceScope.toLowerCase();
-        const selected = (scope || current).toLowerCase();
-        if (selected !== current) throw new Error('当前回合只能访问当前场合记忆');
-        if (info.kind === 'self') throw new Error('外部回合不能访问私人自我记忆');
-        if (write && info.kind !== 'person' && info.kind !== 'diary') {
-          throw new Error('外部回合只能追加人物场合小节或当前场合月记');
+      const effectiveScope = (value: unknown) => external ? trust.sourceScope :
+        typeof value === 'string' && value.trim() ? value.trim() : undefined;
+      const qqForeground = trust.actor === 'foreground' && QQ_SCOPE.test(trust.sourceScope);
+      const readScope = (value: unknown, recall: unknown, target?: string) => {
+        if (recall === undefined) {
+          const explicit = effectiveScope(value);
+          if (explicit || !qqForeground) return explicit;
+          return target && QQ_SCOPE.test(target) ? target : trust.sourceScope;
         }
-        if (info.kind === 'scope' && info.scopeKey !== current) throw new Error('目标场合与当前来源不一致');
+        if (!qqForeground ||
+            typeof recall !== 'string' || !QQ_SCOPE.test(recall) || !ctx.qqChannel?.isKeyAllowed?.(recall)) {
+          throw new Error('仅 QQ 前台可主动回想一个允许访问的会话');
+        }
+        return recall;
       };
       if (req.method === 'GET' && pathname === '/api/memory/status') {
         ctx.sendJson(res, 200, external ? { enabled:ctx.getConfig().memory.enabled, scope:trust.sourceScope } : ctx.memoryStore.getStatus());
@@ -98,7 +102,7 @@ export async function handleMemoryRoutes(
       }
 
       if (req.method === 'GET' && pathname === '/api/memory/index') {
-        const scope = effectiveScope(url.searchParams.get('scope') || undefined);
+        const scope = readScope(url.searchParams.get('scope'), url.searchParams.get('recallScope') ?? undefined);
         const bypassEnabled = !external && url.searchParams.get('admin') === '1';
         const items = ctx.memoryStore.listIndex({ scope, bypassEnabled }).map((item) => {
           const title = resolveDocTitle(item, ctx.qqChannel);
@@ -118,8 +122,12 @@ export async function handleMemoryRoutes(
       if (req.method === 'POST' && pathname === '/api/memory/read') {
         const body = await ctx.readJsonBody(req);
         const target = String(body.target ?? '').trim();
-        const scope = effectiveScope(requestedScope(body.scope));
-        assertExternalTarget(target, scope);
+        const scope = readScope(body.scope, body.recallScope, target);
+        if (external || body.recallScope !== undefined) {
+          const info = parseMemoryTarget(target);
+          if (info.kind === 'self') throw new Error('场合查询不能访问私人自我记忆');
+          if (info.kind === 'scope' && info.scopeKey !== scope) throw new Error('目标场合与查询范围不一致');
+        }
         const rawResult = ctx.memoryStore.readTarget({
           target,
           scope,
@@ -133,7 +141,7 @@ export async function handleMemoryRoutes(
 
       if (req.method === 'POST' && pathname === '/api/memory/search') {
         const body = await ctx.readJsonBody(req);
-        const scope = effectiveScope(requestedScope(body.scope));
+        const scope = readScope(body.scope, body.recallScope);
         const kind = typeof body.kind === 'string' && body.kind ? body.kind : undefined;
         if (external && kind === 'self') throw new Error('外部回合不能检索私人自我记忆');
         const result = ctx.memoryStore.search({
@@ -150,8 +158,12 @@ export async function handleMemoryRoutes(
       if (req.method === 'POST' && pathname === '/api/memory/note') {
         const body = await ctx.readJsonBody(req);
         const target = String(body.target ?? '').trim();
-        const scope = effectiveScope(requestedScope(body.scope));
-        assertExternalTarget(target, scope, true);
+        if (body.recallScope !== undefined) throw new Error('recallScope 只用于读取记忆');
+        const scope = effectiveScope(body.scope);
+        if (external) {
+          const { kind } = parseMemoryTarget(target);
+          if (kind !== 'person' && kind !== 'diary') throw new Error('外部回合只能追加人物场合小节或当前场合月记');
+        }
         const result = ctx.memoryStore.appendNote({
           target,
           text: String(body.text ?? ''),

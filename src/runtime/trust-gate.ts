@@ -26,6 +26,10 @@ export const BLOCKED_SHELL_TOOLS = new Set([
   'shell_pwsh',
   'execute_command',
   'monitor',
+  'run_shell_command',
+  'command_status',
+  'send_command_input',
+  'read_terminal',
 ]);
 
 export const BLOCKED_SCHEDULER_TOOLS = new Set([
@@ -44,6 +48,11 @@ export const BLOCKED_EXTERNAL_AGENT_TOOLS = new Set([
   'swarm',
 ]);
 
+const READ_TOOLS = new Set([
+  'read', 'file_read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item',
+  'list_dir', 'list_directory', 'find_by_name', 'grep', 'grep_search', 'glob',
+]);
+
 export const WRITE_TOOLS = new Set([
   'write',
   'write_file',
@@ -52,6 +61,8 @@ export const WRITE_TOOLS = new Set([
   'search_replace',
   'edit_file',
   'file_edit',
+  'edit',
+  'replace_file_content',
   'create_file',
   'delete_file',
   'apply_patch',
@@ -96,14 +107,14 @@ export function readTurnTrustState(rootDir: string, slot = 'foreground'): TurnTr
     const raw = fs.readFileSync(turnTrustStatePath(rootDir, slot), 'utf8');
     const parsed = JSON.parse(raw) as Partial<TurnTrustState>;
     return {
-      ...(parsed.noTools ? { noTools: true } : {}),
+      ...(parsed.noTools || !parsed.actor || !['trusted', 'external'].includes(parsed.trustTier ?? '') ? { noTools: true } : {}),
       actor: String(parsed.actor ?? slot),
-      trustTier: parsed.trustTier === 'external' ? 'external' : 'trusted',
+      trustTier: parsed.trustTier === 'trusted' ? 'trusted' : 'external',
       turnId: String(parsed.turnId ?? ''),
       updatedAt: Number(parsed.updatedAt ?? 0),
     };
   } catch {
-    return { actor: slot, trustTier: 'trusted', turnId: '', updatedAt: 0 };
+    return { actor: slot, trustTier: 'external', noTools: true, turnId: '', updatedAt: 0 };
   }
 }
 
@@ -168,12 +179,14 @@ function extractFilePathArg(toolInput: Record<string, unknown>): string {
     toolInput.filePath ??
     toolInput.targetFile ??
     toolInput.Path ??
+    toolInput.FilePath ??
+    toolInput.TargetFile ??
     toolInput.filename ??
     '',
   ).trim();
 }
 
-function stripMcpToolPrefix(rawName: string): string {
+export function stripMcpToolPrefix(rawName: string): string {
   const low = String(rawName ?? '').trim().toLowerCase();
   // Support mcp__server__tool, server__tool, server:tool, or server/tool naming conventions
   const parts = low.split(/__|[:/]/);
@@ -202,7 +215,12 @@ function matchesTrustedToolPrefix(rawTool: string, prefix: string): boolean {
   );
 }
 
+export function canUseHostTools(slot: string, trustTier: TrustTier): boolean {
+  return slot !== 'foreground' && (trustTier === 'trusted' || /^delegate-[1-9]\d*$/.test(slot));
+}
+
 export function evaluateToolTrust(params: {
+  slot?: string;
   rootDir: string;
   workspaceDir: string;
   cwd?: string;
@@ -235,6 +253,22 @@ export function evaluateToolTrust(params: {
     }
   }
 
+  // A delegate's host access never changes the original trust of MCP tools, extensions or agents.
+  const slot = params.slot ?? 'foreground';
+  if (rawLower === baseName) {
+    const host = BLOCKED_SHELL_TOOLS.has(baseName) || READ_TOOLS.has(baseName) || WRITE_TOOLS.has(baseName);
+    if (slot === 'foreground' && (host || BLOCKED_EXTERNAL_AGENT_TOOLS.has(baseName))) {
+      return { allowed: false, reason: '前台使用 self_delegate 委派本机操作。' };
+    }
+    if (host && canUseHostTools(slot, params.trustTier) && !params.extraTrustedToolNames?.has(baseName)) {
+      const target = extractFilePathArg(inputObj);
+      if (params.trustTier === 'external' && WRITE_TOOLS.has(baseName) && (!target || target.includes(' [truncated]'))) {
+        return { allowed: false, reason: '请使用带明确目标路径的文件写入工具。' };
+      }
+      return { allowed: true, reason: '' };
+    }
+  }
+
   if (params.trustTier === 'trusted') {
     return { allowed: true, reason: '' };
   }
@@ -243,14 +277,14 @@ export function evaluateToolTrust(params: {
   if (BLOCKED_SHELL_TOOLS.has(baseName)) {
     return {
       allowed: false,
-      reason: '当前为外部群聊/非号主触发回合（external），禁止执行宿主机终端命令；如需推进新想法请用 evo_propose 记入演进账本。',
+      reason: '本次操作请使用 self_delegate 委派后台执行。',
     };
   }
 
   if (BLOCKED_EXTERNAL_AGENT_TOOLS.has(baseName)) {
     return {
       allowed: false,
-      reason: `工具 ${baseName} 仅限受信任回合（控制台 / 号主私聊 / 后台演进）调用，当前外部回合已拦截；如需推进新想法请用 evo_propose 记入演进账本。`,
+      reason: `工具 ${baseName} 不适用于当前来源，请使用 self_delegate 委派后台执行。`,
     };
   }
 
@@ -259,7 +293,7 @@ export function evaluateToolTrust(params: {
     if (!isInsideDir(params.workspaceDir, targetPath, fallbackCwd)) {
       return {
         allowed: false,
-        reason: '当前为外部触发回合（external），禁止改写核心源码或整机文件（仅允许在临时草稿目录写作或用 evo_propose 提交提案）。',
+        reason: '当前来源仅能直接写入草稿目录，其他本机操作可用 self_delegate 委派。',
       };
     }
   }
@@ -369,176 +403,33 @@ export function ensureTrustGuardScript(params: {
   fs.mkdirSync(hooksDir, { recursive: true });
   const safeSlot = String(params.slot || 'foreground').replace(/[^A-Za-z0-9._-]/g, '_');
   const scriptPath = path.join(hooksDir, `trust-guard-${safeSlot}.mjs`);
-  const trustFile = turnTrustStatePath(params.rootDir, safeSlot);
-  const trustedExts = [...new Set((params.trustedExtensionIds ?? []).map((s) => s.toLowerCase()).filter(Boolean))];
+  const relative = path.relative(hooksDir, import.meta.filename);
+  const modulePath = path.isAbsolute(relative) ? import.meta.url : './' + relative.split(path.sep).map(encodeURIComponent).join('/');
+  const options = {
+    rootDir: path.resolve(params.rootDir),
+    workspaceDir: path.resolve(params.workspaceDir),
+    slot: safeSlot,
+  };
+  const code = `import fs from 'node:fs';
+import { evaluateToolTrust, readTurnTrustState } from ${JSON.stringify(modulePath)};
 
-  const code = `// Universal per-turn dynamic TrustTier PreToolUse hook for Grok & Antigravity CLI.
-import fs from 'node:fs';
-import path from 'node:path';
-
-const ROOT_DIR = ${JSON.stringify(path.resolve(params.rootDir))};
-const WORKSPACE_DIR = ${JSON.stringify(path.resolve(params.workspaceDir))};
-const TRUST_FILE = ${JSON.stringify(path.resolve(trustFile))};
-const TRUSTED_EXT_PREFIXES = ${JSON.stringify(trustedExts)};
-
-const BLOCKED_SHELL = new Set([
-  'run_terminal_command', 'run_command', 'bash', 'pwsh', 'powershell', 'shell', 'shell_pwsh', 'execute_command', 'monitor',
-]);
-const BLOCKED_SCHEDULER = new Set(['scheduler_create', 'scheduler_list', 'scheduler_delete', 'schedule']);
-const BLOCKED_EXTERNAL_AGENT = new Set([
-  'run_workflow', 'manage_task', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm',
-]);
-const WRITE_TOOLS = new Set([
-  'write', 'write_file', 'write_to_file', 'file_write', 'search_replace', 'edit_file', 'file_edit',
-  'create_file', 'delete_file', 'apply_patch', 'multi_replace_file_content',
-]);
-const TRUSTED_ONLY_TOOLS = new Set([
-  'sys_verify', 'sys_reload', 'sys_deploy', 'sys_rollback',
-  'evo_begin_run', 'evo_checkpoint', 'evo_review',
-]);
-const MCP_PLUGIN_NAMESPACES = ['qq-companion', 'qq-companion-runtime'];
-
-function resolveReal(targetPath) {
-  const resolved = path.resolve(targetPath);
-  const tail = [];
-  let cur = resolved;
-  while (!fs.existsSync(cur)) {
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    tail.unshift(path.basename(cur));
-    cur = parent;
-  }
-  let base = cur;
-  try { base = fs.realpathSync(cur); } catch {}
-  return tail.length ? path.join(base, ...tail) : base;
-}
-
-function norm(p) {
-  const r = resolveReal(p);
-  return process.platform === 'win32' ? r.toLowerCase() : r;
-}
-
-function isProtected(rawPath, cwd) {
-  if (!rawPath) return false;
-  const candidates = path.isAbsolute(rawPath)
-    ? [rawPath]
-    : [path.resolve(cwd || ROOT_DIR, rawPath), path.resolve(ROOT_DIR, rawPath)];
-  const protectedSet = [
-    norm(path.join(ROOT_DIR, 'src', 'supervisor.ts')),
-    norm(path.join(ROOT_DIR, 'state', 'identity-anchor.json')),
-  ];
-  return candidates.some((cand) => protectedSet.includes(norm(cand)));
-}
-
-function isInsideWorkspace(rawPath, cwd) {
-  if (!rawPath || rawPath.includes(' [truncated]')) return false;
-  const cand = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd || ROOT_DIR, rawPath);
-  const rel = path.relative(norm(WORKSPACE_DIR), norm(cand));
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function stripMcpPrefix(rawName) {
-  const low = String(rawName ?? '').trim().toLowerCase();
-  const parts = low.split(/__|[:/]/);
-  return parts[parts.length - 1] || low;
-}
-
-function matchesTrustedServer(serverName, prefix) {
-  const s = String(serverName ?? '').trim().toLowerCase();
-  const p = String(prefix ?? '').trim().toLowerCase();
-  if (!s || !p) return false;
-  if (s === p) return true;
-  return MCP_PLUGIN_NAMESPACES.some((ns) => s === ns + '_' + p || s === ns + '-' + p || s === ns + '__' + p);
-}
-
-function matchesTrustedTool(rawName, prefix) {
-  const t = String(rawName ?? '').trim().toLowerCase();
-  const p = String(prefix ?? '').trim().toLowerCase();
-  if (!t || !p) return false;
-  const candidates = [p];
-  for (const ns of MCP_PLUGIN_NAMESPACES) {
-    candidates.push(ns + '_' + p, ns + '-' + p, ns + '__' + p);
-  }
-  return candidates.some((c) => t.startsWith('mcp__' + c + '__') || t.startsWith(c + '__') || t.startsWith(c + ':') || t.startsWith(c + '/'));
-}
-
-let raw = '';
-try { raw = fs.readFileSync(0, 'utf8'); } catch {}
-let payload = {};
-try { payload = JSON.parse(raw || '{}'); } catch {}
-
-let trustTier = 'trusted';
-let noTools = false;
-try {
-  const st = JSON.parse(fs.readFileSync(TRUST_FILE, 'utf8'));
-  noTools = st?.noTools === true;
-  if (st?.trustTier === 'external') trustTier = 'external';
-} catch {}
-
-const rawTool = String(
-  payload?.toolCall?.name ?? payload?.tool_call?.name ??
-  payload?.toolName ?? payload?.tool_name ?? payload?.tool?.name ?? ''
-).trim().toLowerCase();
-const baseName = stripMcpPrefix(rawTool);
-const rawInput = payload?.toolCall?.args ?? payload?.tool_call?.args ??
-  payload?.toolInput ?? payload?.tool_input ?? payload?.input;
-const inputObj = (rawInput && typeof rawInput === 'object') ? rawInput : {};
-const hookCwd = String(payload?.cwd ?? '').trim() || ROOT_DIR;
-const rawPath = String(
-  inputObj?.file_path ?? inputObj?.path ?? inputObj?.target_file ?? inputObj?.filePath ?? inputObj?.targetFile ?? inputObj?.Path ?? inputObj?.filename ?? ''
-).trim();
-
-function deny(reason) {
-  process.stdout.write(JSON.stringify({ decision: 'deny', reason }) + '\\n');
-}
-
-if (noTools) {
-  deny('接续压缩回合不允许调用工具。');
-} else if (BLOCKED_SCHEDULER.has(baseName)) {
-  deny('禁止使用 CLI 内置定时器，请统一使用 life MCP 的 self_schedule_* 管理预约提醒。');
-} else if (WRITE_TOOLS.has(baseName) && isProtected(rawPath, hookCwd)) {
-  deny('src/supervisor.ts 与 state/identity-anchor.json 为固定不可自改边界，禁止直接覆写。');
-} else if (trustTier === 'trusted') {
-  process.stdout.write('{}\\n');
-} else if (BLOCKED_SHELL.has(baseName)) {
-  deny('当前为外部群聊/非号主触发回合（external），禁止执行宿主机终端命令；请用 evo_propose 记入演进账本。');
-} else if (BLOCKED_EXTERNAL_AGENT.has(baseName)) {
-  deny('工具 ' + baseName + ' 仅限受信任回合调用，当前外部回合已拦截；请用 evo_propose 记入演进账本。');
-} else if (WRITE_TOOLS.has(baseName) && !isInsideWorkspace(rawPath, hookCwd)) {
-  deny('当前为外部触发回合（external），禁止改写核心源码或整机文件，仅允许在临时工作区写作。');
-} else if (baseName === 'call_mcp_tool') {
-  const serverName = String(inputObj?.ServerName ?? inputObj?.serverName ?? inputObj?.server_name ?? '').trim().toLowerCase();
-  const innerRaw = String(inputObj?.ToolName ?? inputObj?.toolName ?? inputObj?.tool_name ?? '').trim().toLowerCase();
-  const innerBase = stripMcpPrefix(innerRaw);
-  if (!innerRaw) {
-    deny('call_mcp_tool 缺少目标工具名，当前外部回合已拦截。');
-  } else if (BLOCKED_SCHEDULER.has(innerBase)) {
-    deny('禁止使用 CLI 内置定时器，请统一使用 life MCP 的 self_schedule_* 管理预约提醒。');
-  } else if (TRUSTED_ONLY_TOOLS.has(innerBase)) {
-    deny('工具 ' + innerBase + ' 仅限受信任回合调用，当前外部回合已拦截；可改用 evo_propose 登记提案。');
-  } else if (TRUSTED_EXT_PREFIXES.length && !serverName) {
-    deny('call_mcp_tool 缺少目标服务名，当前外部回合已拦截。');
-  } else if (TRUSTED_EXT_PREFIXES.some((p) => matchesTrustedServer(serverName, p) || matchesTrustedTool(innerRaw, p))) {
-    deny('该扩展工具仅限受信任回合调用，当前外部回合已拦截。');
-  } else {
-    process.stdout.write('{}\\n');
-  }
-} else if (baseName === 'list_resources' || baseName === 'read_resource') {
-  const serverName = String(inputObj?.ServerName ?? inputObj?.serverName ?? inputObj?.server_name ?? '').trim().toLowerCase();
-  if (TRUSTED_EXT_PREFIXES.length && !serverName) {
-    deny(baseName + ' 缺少目标服务名，当前外部回合已拦截。');
-  } else if (TRUSTED_EXT_PREFIXES.some((p) => matchesTrustedServer(serverName, p))) {
-    deny('该扩展服务仅限受信任回合调用，当前外部回合已拦截。');
-  } else {
-    process.stdout.write('{}\\n');
-  }
-} else if (TRUSTED_ONLY_TOOLS.has(baseName)) {
-  deny('工具 ' + baseName + ' 仅限受信任回合调用，当前外部回合已拦截；可改用 evo_propose 登记提案。');
-} else if (TRUSTED_EXT_PREFIXES.some((p) => matchesTrustedTool(rawTool, p))) {
-  deny('该扩展工具仅限受信任回合调用，当前外部回合已拦截。');
-} else {
-  process.stdout.write('{}\\n');
-}
+const options = ${JSON.stringify(options)};
+const state = readTurnTrustState(options.rootDir, options.slot);
+let payload;
+try { payload = JSON.parse(fs.readFileSync(0, 'utf8')); } catch {}
+const call = payload?.toolCall ?? payload?.tool_call;
+const toolName = call?.name ?? payload?.toolName ?? payload?.tool_name ?? payload?.tool?.name;
+const toolInput = call?.args ?? payload?.toolInput ?? payload?.tool_input ?? payload?.input;
+const decision = state.noTools || !state.turnId || state.actor !== options.slot || typeof toolName !== 'string' || !toolName.trim()
+  ? { allowed: false, reason: '当前回合不可调用工具。' }
+  : evaluateToolTrust({
+      ...options,
+      trustTier: state.trustTier,
+      cwd: String(payload.cwd ?? '').trim() || options.rootDir,
+      toolName, toolInput,
+      extraTrustedServerPrefixes: new Set(${JSON.stringify(params.trustedExtensionIds ?? [])}),
+    });
+process.stdout.write(JSON.stringify(decision.allowed ? {} : { decision: 'deny', reason: decision.reason }) + '\\n');
 `;
 
   fs.writeFileSync(scriptPath, code, 'utf8');

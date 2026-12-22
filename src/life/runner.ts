@@ -11,6 +11,7 @@ import {
 import { getGitHead } from '../evolution/worktree.ts';
 import { ExtensionRegistry } from '../extensions/registry.ts';
 import type { MemoryStore } from '../memory/store.ts';
+import { summarizeFailures, type FailureReview } from '../runtime/failure-review.ts';
 import { computeRoleHash } from '../runtime/brain.ts';
 import type { BrainProfileConfig, BrainRuntime, TrustTier } from '../runtime/brain.ts';
 import type { BrainManager, BrainMcpSnapshot } from '../runtime/brain-manager.ts';
@@ -310,6 +311,7 @@ export class LifeRunner extends EventEmitter {
   }
 
   async startDelegate(input: {
+    beforeStart?: () => Promise<{ review: FailureReview; acknowledged?: boolean; sentAck?: boolean }>;
     parentTaskId?: number;
     sourceScope?: string;
     replyTarget?: string;
@@ -322,7 +324,7 @@ export class LifeRunner extends EventEmitter {
     cwd?: string;
     notifyTargetKey?: string;
     ignoreQuota?: boolean;
-  }): Promise<{ started: true; task: DelegateTaskRow } | { started: false; error: string }> {
+  }): Promise<{ started: true; task: DelegateTaskRow; acknowledged?: boolean; sentAck?: boolean } | { started: false; error: string }> {
     const title = String(input.title ?? '').replace(/\s+/g, ' ').trim();
     const prompt = String(input.prompt ?? '').trim();
     if (!title || !prompt) return { started: false, error: 'title 与 prompt 均不能为空' };
@@ -370,8 +372,21 @@ export class LifeRunner extends EventEmitter {
       : previous?.cwd || parent?.cwd || this.opts.rootDir;
     fs.mkdirSync(cwd, { recursive: true });
 
+    let receipt;
+    if (input.beforeStart) {
+      try {
+        receipt = await input.beforeStart();
+      } catch (err) {
+        return { started: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      // Sending the acknowledgement yields to other starts and shutdown.
+      if (this.stopped || (trustOrigin === 'external' && store.hasExternalRoot()) ||
+          (previous && store.sessionRunning(previous.conversationId))) {
+        return { started: false, error: '委派已停止或已有任务运行中' };
+      }
+    }
     const task = this.opts.lifeStore.createDelegateTask({
-      title,
+      review: receipt?.review, title,
       prompt: resumeWarning ? `${resumeWarning}\n${prompt}` : prompt,
       trustOrigin,
       engine: resolved.profile.engine,
@@ -390,7 +405,7 @@ export class LifeRunner extends EventEmitter {
       if (failed?.notifyTargetKey) this.opts.onDelegateFinished?.(failed);
     });
     this.emitStatus();
-    return { started: true, task };
+    return { started: true, task, acknowledged: receipt?.acknowledged, sentAck: receipt?.sentAck };
   }
 
   private async executeDelegateTask(task: DelegateTaskRow, profile: BrainProfileConfig): Promise<void> {
@@ -431,6 +446,7 @@ export class LifeRunner extends EventEmitter {
 
     let summary = '';
     let errorText = '';
+    let review = task.review;
     let status: 'completed' | 'failed' | 'canceled' = 'completed';
     try {
       await brain.start({ resetSession: !task.conversationId });
@@ -439,9 +455,10 @@ export class LifeRunner extends EventEmitter {
       do {
         if (entry.canceled || this.stopped) throw Error('委派已取消');
         res = await brain.sendPrompt(prompt, {
-          trigger: 'delegate', sourceScope: task.sourceScope,
+          trigger: 'delegate', sourceScope: task.sourceScope, delegateReview: review,
           trustTier: task.trustOrigin ?? 'external', timeoutMs: cfg.evolution.timeoutMs,
         });
+        review = res.review ?? summarizeFailures(res.record?.toolCalls ?? [], review);
         if (this.stopped || entry.canceled || /^(cancel|error)/.test(res.stopReason)) break;
         const pending = this.opts.lifeStore.children(task.id).filter(c => !entry.collected.has(c.id));
         if (!pending.length) break;
@@ -452,12 +469,11 @@ export class LifeRunner extends EventEmitter {
           return { id: c.id, status: c.status, result: c.summary || c.errorText };
         }));
       } while (true);
-      summary = res.text.trim() || '任务已完成';
       if (entry.canceled || res.stopReason === 'canceled') status = 'canceled';
       else if (res.stopReason === 'error') {
         status = 'failed';
-        errorText = summary || '后台委派任务返回 error';
-      }
+        errorText = res.text.trim() || '后台委派任务返回 error';
+      } else summary = res.text.trim() || '任务已完成';
     } catch (err) {
       status = entry.canceled ? 'canceled' : 'failed';
       errorText = entry.canceled ? '已手动中止' : (err instanceof Error ? err.message : String(err));
@@ -479,7 +495,9 @@ export class LifeRunner extends EventEmitter {
         }
       }
       if (!this.stopped) {
+        const children = this.opts.lifeStore.children(task.id);
         const doneTask = this.opts.lifeStore.finishDelegateTask(task.id, {
+          review: summarizeFailures([], review, ...children.map(c => c.review)),
           status,
           summary,
           errorText,

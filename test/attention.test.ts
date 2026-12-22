@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { LifeRunner } from '../src/life/runner.ts';
+import type { BrainManager } from '../src/runtime/brain-manager.ts';
+import type { BrainTurnOptions } from '../src/runtime/brain.ts';
+import { handleLifeRoutes } from '../src/web/life-routes.ts';
+import { handleQQRoutes } from '../src/web/qq-routes.ts';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.ts';
 import { LifeStore } from '../src/life/store.ts';
-import type { IncomingQQEvent } from '../src/qq/channel.ts';
+import type { IncomingQQEvent, QQChannel } from '../src/qq/channel.ts';
 import type { EvalTrigger } from '../src/runtime/eval-store.ts';
 import { AttentionScheduler, classifyProactiveTargetTrust, formatMetadataWakePrompt, type RuntimeLike } from '../src/scheduler/attention.ts';
 import { DecisionGate } from '../src/scheduler/decision-gate.ts';
@@ -76,6 +84,133 @@ async function waitForWake(ready: () => boolean) {
   const end = Date.now() + 2000;
   while (!ready() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
 }
+
+test('QQ delegation waits for a same-turn text receipt and brings only task-linked evidence back', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-ack-'));
+  const cfg = loadConfig(rootDir);
+  cfg.brain.foreground.engine = 'native';
+  cfg.brain.delegate = null;
+  const scope = 'group:88888';
+  const dbPath = path.join(rootDir, 'state', 'test.sqlite');
+  const store = new LifeStore(dbPath);
+  const log: string[] = [];
+  const channel = Object.assign(new FakeChannel(), {
+    async sendMessage({key,messages}: {key:string; messages:unknown}) {
+      if (String(messages) === '发送失败') throw Error('通道忙');
+      log.push(key + ' ' + String(messages));
+      return {ok:true, key, sent:1};
+    },
+  });
+  const runtime = Object.assign(new FakeRuntime(), {
+    getActiveTurn: () => ({turnId:'turn-1', text:'', thinking:'', promptPreview:'', tools:[
+      {id:'1', name:'qq_send_image', status:'failed', error:'private detail', inputPreview:'private path'},
+      {id:'2', name:'self_delegate', status:'failed', error:'ack'},
+      ...(reports.length === 4 ? [{id:'4',name:'qq_get_message_images',status:'failed'}] : []),
+      {id:'3', name:'self_delegate', status:'running'},
+    ]}),
+  });
+  const scheduler = new AttentionScheduler({getConfig:()=>cfg, channel, runtime, p1MergeMs:1,
+    decisionGate:new DecisionGate({getConfig:()=>cfg})});
+  const runner = new LifeRunner({
+    rootDir, getConfig:()=>cfg, lifeStore:store,
+    brainManager: { createEphemeralBrain: () => ({
+      start:async()=>{}, stop(){}, getStatus:()=>({sessionId:'s'}),
+      async sendPrompt() {
+        log.push('investigate');
+        return { text:'缺少原图', stopReason:'end_turn', record:{toolCalls:[
+          {id:'3', name:'read', status:'failed'}, {id:'4', name:'read', status:'done'},
+          {id:'5', name:'fetch_image', status:'failed', error:'private data'},
+        ]} };
+      },
+    }) } as unknown as BrainManager,
+    getMcpSnapshot:()=>({mcpServers:{},skills:[],trustedExtensionIds:[]}), getSkillIndexAppendix:()=>'',
+    onDelegateFinished:task=>scheduler.enqueueDelegateCompletion(task),
+  });
+  t.after(()=>{ scheduler.stop(); runner.stop(); store.close(); fs.rmSync(rootDir,{recursive:true,force:true}); });
+  async function call(body:Record<string,unknown>, route='/api/life/delegates', actor='foreground') {
+    const method = route.includes('?id=') ? 'GET' : 'POST';
+    const req = {method, headers:{'x-mcp-actor':actor}} as unknown as IncomingMessage;
+    let out: {started?:boolean; acknowledged?:boolean; sentAck?:boolean; error?:string; task?:{id:number}; consumed?:boolean} = {};
+    const fn = route === '/api/qq/send' ? handleQQRoutes : handleLifeRoutes;
+    await fn(req, {} as ServerResponse, new URL(route,'http://localhost'), {
+      rootDir, getConfig:()=>cfg, setConfig:()=>{}, scheduler, lifeStore:store, lifeRunner:runner,
+      qqChannel:channel as unknown as QQChannel, readJsonBody:async()=>body,
+      sendJson:(_res:ServerResponse,_status:number,data:unknown)=>{out=data as typeof out;},
+    });
+    return out;
+  }
+  const task = {title:'查图片',prompt:'查原因', notifyTargetKey:'private:11111', review:{proposed:true}};
+  const attempts: Awaited<ReturnType<typeof call>>[] = [];
+  const reports: {text:string; opts:BrainTurnOptions}[] = [];
+  let turn = 0;
+  let collected = false;
+  runtime.sendPrompt = async (text:string, opts:BrainTurnOptions={})=>{
+    if (opts.trigger === 'delegate') {
+      reports.push({text,opts});
+      if (reports.length === 4) attempts.push(await call({...task, ack:'续查不应再次接话'}));
+      return {};
+    }
+    if (++turn === 4) {
+      const result = await call({...task, ack:'我来核实'});
+      assert.ok(result.task);
+      await runner.waitForTask(result.task.id);
+      const detail = '/api/life/delegates?id=' + result.task.id;
+      assert.equal((await call({}, detail)).consumed, true);
+      assert.equal((await call({}, detail)).consumed, false);
+      collected = true;
+    } else if (turn === 1) {
+      await call({key:'private:11111',messages:'别处'}, '/api/qq/send');
+      attempts.push(await call(task), await call({...task,ack:'发送失败'}), await call({...task,ack:'我查一下'}));
+    } else {
+      attempts.push(await call(task));
+      await call({key:opts.sourceScope,messages:'我再看看'}, '/api/qq/send');
+      attempts.push(await call({...task,ack:'不应重发'}));
+    }
+    return {};
+  };
+  scheduler.start();
+  for (const seq of [1,2]) {
+    channel.emit('incoming',makeEvent({directWakeReason:'atMention',seq,messageId:String(7000+seq)}));
+    await waitForWake(()=>reports.length>=seq);
+  }
+  assert.match(attempts[0].error || '',/ack/);
+  assert.match(attempts[1].error || '',/通道忙/);
+  assert.equal(attempts[2].acknowledged,true);
+  assert.equal(attempts[2].sentAck,true);
+  assert.match(attempts[3].error || '',/ack/);
+  assert.equal(attempts[4].acknowledged,true);
+  assert.equal(attempts[4].sentAck,false);
+  assert.deepEqual(log,['private:11111 别处',scope+' 我查一下','investigate',scope+' 我再看看','investigate']);
+  assert.equal(reports.length,2);
+  for (const {text,opts} of reports) {
+    assert.equal(opts.sourceScope,scope);
+    assert.deepEqual(opts.delegateReview?.failedTools,['qq_send_image','fetch_image']);
+    assert.ok(!opts.delegateReview?.proposed);
+    assert.match(text,/缺少原图/);
+    assert.doesNotMatch(text,/private detail|private data|private path/);
+  }
+  const owner = 'private:88888';
+  cfg.qq.ownerQQ = '88888';
+  channel.emit('incoming', makeEvent({key:owner, kind:'private',userId:'88888',isOwner:true,directWakeReason:'private',seq:3}));
+  await waitForWake(()=>reports.length===3);
+  assert.equal(reports[2]?.opts.sourceScope,owner);
+  assert.equal(reports[2]?.opts.trustTier,'trusted');
+  channel.emit('incoming',makeEvent({directWakeReason:'atMention', seq:4, messageId:'7004'}));
+  await waitForWake(() => collected);
+  assert.equal(reports.length, 3);
+  channel.emit('incoming', makeEvent({directWakeReason:'atMention', seq:5, messageId:'7005'}));
+  await waitForWake(() => reports.length >= 5);
+  assert.equal(reports.length, 5);
+  assert.ok(attempts.at(-1)?.started && !attempts.at(-1)?.acknowledged);
+  assert.ok(!log.some(item => item.includes('续查不应再次接话')));
+  assert.deepEqual(reports[4]?.opts.delegateReview?.failedTools?.sort(), ['fetch_image','qq_get_message_images','qq_send_image']);
+  const consoleTask = await call({title:'整理',prompt:'独处',ack:'不应外发'},undefined,'webui');
+  assert.ok(consoleTask.started && !consoleTask.acknowledged);
+  assert.ok(!log.some(line=>line.includes('不应外发')));
+  const reopened = new LifeStore(dbPath);
+  try { assert.deepEqual(reopened.getDelegateTask(1)?.review?.failedTools,['qq_send_image','fetch_image']); }
+  finally { reopened.close(); }
+});
 
 test('formatMetadataWakePrompt contains only metadata and never embeds chat body', () => {
   const prompt = formatMetadataWakePrompt({ key: 'group:88888', priority: 1, reason: 'atMention', userId: '20002', messageId: '7001', seq: 2, unreadCount: 3, at: 1 }, 'external', 1);
@@ -548,9 +683,55 @@ test('QQ event separates fallback metadata from the loaded page and never includ
   });
 });
 
+test('manual and automatic thoughts honor channel choices, avoid self-wake loops, and release after handoff', async t => {
+  const cfg = loadConfig(ROOT);
+  cfg.autonomy.proactiveMode = 'autonomous';
+  const lifeStore = new LifeStore(':memory:');
+  const channel = Object.assign(new FakeChannel(), { isKeyAllowed: (key: string) => key === 'group:60001' });
+  const runtime = new FakeRuntime();
+  const scheduler = new AttentionScheduler({
+    getConfig: () => cfg, channel, runtime, lifeStore, decisionGate: new DecisionGate({ getConfig: () => cfg }),
+  });
+  t.after(() => { scheduler.stop(); lifeStore.close(); });
+  const blocked = lifeStore.pushThought({ summary: '通道不接收', targetKey: 'group:60002' });
+  assert.equal((await scheduler.handoffThoughtNow(blocked.id)).ok, false);
+  assert.equal(lifeStore.getThought(blocked.id)?.status, 'ready');
+  assert.equal(await scheduler.flushProactive(), false);
+  const thought = lifeStore.pushThought({ summary: '愿意聊聊吗', targetKey: 'group:60001' });
+  cfg.autonomy.proactiveMode = 'rules';
+  cfg.autonomy.proactiveAllowGroups = [];
+  assert.equal((await scheduler.handoffThoughtNow(thought.id)).ok, false);
+  assert.equal(runtime.prompts.length, 0);
+  cfg.autonomy.proactiveMode = 'autonomous';
+  const pushes: number[] = [];
+  async function push() {
+    const req: Partial<IncomingMessage> = { method: 'POST', headers: { 'x-mcp-actor': 'foreground' } };
+    await handleLifeRoutes(req as IncomingMessage,
+      {} as ServerResponse, new URL('http://localhost/api/life/thoughts'), {
+        rootDir: ROOT, lifeStore, scheduler, getConfig: () => cfg, setConfig() {},
+        readJsonBody: async () => ({ summary: '再次唤醒', targetKey: 'group:60001' }),
+        sendJson: (_, status) => pushes.push(status),
+      });
+  }
+  runtime.sendPrompt = async () => { await push(); return { stopReason: 'end_turn' }; };
+  assert.equal(await scheduler.flushProactive(), true);
+  assert.deepEqual(pushes, [409]);
+  assert.equal(await scheduler.flushProactive(), false);
+  assert.equal((await scheduler.handoffThoughtNow(thought.id)).ok, false);
+  await push();
+  assert.deepEqual(pushes, [409, 200]);
+  const next = lifeStore.listThoughts({ status: 'ready' }).find(row => row.targetKey === 'group:60001');
+  assert.ok(next);
+  runtime.sendPrompt = async () => { throw new Error('前台异常'); };
+  assert.equal((await scheduler.handoffThoughtNow(next.id)).ok, false);
+  assert.equal(scheduler.isHandingOffThought(), false);
+  assert.equal(lifeStore.getThought(next.id)?.status, 'ready');
+});
+
 test('AttentionScheduler delivers due intents and eligible thoughts respecting sleepSchedule, whitelist, and reply unlock', async () => {
   const cfg = loadConfig(ROOT);
   cfg.qq.ownerQQ = '88888';
+  cfg.autonomy.proactiveMode = 'rules';
   cfg.autonomy.proactiveAllowPrivate = true;
   cfg.autonomy.proactiveAllowGroups = ['60001'];
   cfg.autonomy.proactiveCooldownMin = 60;
@@ -811,6 +992,7 @@ test('Proactive wakes (delegate, self-thought, self-intent) grant trusted ONLY t
   // 2. End-to-end scheduler checks across all 3 proactive triggers
   const cfg = loadConfig(ROOT);
   cfg.qq.ownerQQ = '88888';
+  cfg.autonomy.proactiveMode = 'rules';
   cfg.autonomy.proactiveAllowPrivate = true;
   cfg.autonomy.proactiveAllowGroups = ['60001'];
   cfg.autonomy.proactiveCooldownMin = 5;
@@ -1128,6 +1310,8 @@ test('AttentionScheduler carries rolling group summary across turns, protects it
 
 test('isolated A/B/A replay keeps life and external text out of the event, even after reset', async t => {
   const cfg = loadConfig(ROOT);
+  cfg.autonomy.proactiveMode = 'rules';
+  cfg.autonomy.proactiveAllowGroups = [];
   const channel = new FakeChannel();
   const runtime = new FakeRuntime();
   const lifeStore = new LifeStore(':memory:');

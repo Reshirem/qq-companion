@@ -17,15 +17,15 @@ const FOREGROUND_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'evo_propose',
-    description: '自己的分析用 self 附 evidence 入队。可把可复现的工具失败和能力短板登记为成长目标。别人建议先记 suggestion（默认）。复核时传 proposalId、decision、assessment（利弊），采纳须附独立依据 evidence。',
+    description: '上报自身缺陷或改进。新建用 decision=create、proposalId=0。自己查实用 ideaOrigin=self 附 title 和 evidence 入队，别人建议先记 suggestion（默认）。复核旧建议才用真实编号、决定和 assessment，采纳须附独立依据。',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 120 },
         ideaOrigin: { type: 'string', enum: ['self', 'suggestion'] },
         evidence: { type: 'string', maxLength: 1000 },
-        proposalId: { type: 'integer', minimum: 1 },
-        decision: { type: 'string', enum: ['adopt', 'defer', 'dismiss'] },
+        proposalId: { type: 'integer', minimum: 0, description: '新建填 0，复核填 evo_list(status=proposed) 里的编号' },
+        decision: { type: 'string', enum: ['create', 'adopt', 'defer', 'dismiss'] },
         assessment: { type: 'string', maxLength: 1000 },
         kind: { type: 'string', enum: ['bugfix', 'capability', 'refactor', 'persona', 'project', 'explore'] },
         hypothesis: { type: 'string', maxLength: 2000, description: '现象、痛点与改进思路' },
@@ -72,7 +72,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_qq_history_readonly',
-    description: '按会话只读回想 QQ 原文，不改未读。',
+    description: '只读 QQ 历史，不改未读。每条正文最多 8000 字，超长标 textTruncated。续页保持查询条件，将 nextAnchorMessageId 传给 anchorMessageId。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -136,14 +136,14 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'sys_verify',
-    description: '在主目录或指定 run worktree 跑边界校验、typecheck、单测与可选干跑探活。传 runId 会执行匿名回放。',
+    description: '验收指定成长运行，检查固定边界、类型、单测、匿名回放与干跑探活。',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'integer', minimum: 1 },
-        targetDir: { type: 'string' },
         runDryBoot: { type: 'boolean' },
       },
+      required: ['runId'],
       additionalProperties: false,
     },
   },
@@ -156,6 +156,7 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
         target: { type: 'string', enum: ['all', 'extensions', 'prompt'] },
         runId: { type: 'integer', minimum: 1 },
       },
+      required: ['runId'],
       additionalProperties: false,
     },
   },
@@ -249,6 +250,9 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       headers: actorHeaders,
       timeoutMs: 120_000,
     });
+  }
+  if ((name === 'sys_verify' || name === 'sys_reload') && (!Number.isSafeInteger(args.runId) || Number(args.runId) < 1)) {
+    throw Error('请传入 evo_begin_run 返回的 runId');
   }
   if (name === 'sys_verify') {
     return await callApi('/api/system/verify', {

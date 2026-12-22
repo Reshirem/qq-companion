@@ -24,6 +24,8 @@ import {
 import { MemoryStore } from '../src/memory/store.ts';
 import type { QQFriendRequestItem, QQGroupInviteCardRow, QQGroupInviteItem } from '../src/qq/native-qq.ts';
 import { openNativeReminders } from '../src/qq/native-reminders.ts';
+import { AttentionScheduler, type RuntimeLike } from '../src/scheduler/attention.ts';
+import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 import { handleQQRoutes } from '../src/web/qq-routes.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -346,6 +348,76 @@ test('qq stdio MCP server responds to initialize and exposes the 22 QQ, media, c
       'qq_send_card',
     ],
   );
+});
+
+test('foreground QQ recall preserves the other conversation’s unread reminder and queued wake', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-history-recall-'));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.enabled = true;
+  cfg.qq.ownerQQ = '20002';
+  cfg.qq.allow = { private: ['20002'], groups: ['88888'] };
+  const getConfig = () => cfg;
+  const group: RawQQMessage = {
+    group_id: '88888', self_id: '10001', user_id: '30003', message_id: '7011', time: 1750000000,
+    message: [{ type: 'at', data: { qq: '10001' } }, { type: 'text', data: { text: '群里有新消息' } }],
+  };
+  const dm: RawQQMessage = {
+    self_id: '10001', user_id: '20002', message_id: '7012', time: 1750000001,
+    message: [{ type: 'text', data: { text: '私聊有新消息' } }],
+  };
+  for (const [first, second] of [[group, dm], [dm, group]]) {
+    const source = first === group ? 'group:88888' : 'private:20002';
+    const target = second === group ? 'group:88888' : 'private:20002';
+    await t.test(source + ' → ' + target, async t => {
+      const transport = new FakeTransport();
+      const channel = new QQChannel({ rootDir, getConfig, getSecrets: () => [], transport,
+        openReminders: () => openNativeReminders(':memory:') });
+      const turns: string[] = [];
+      const pages: Array<{ readOnly?: boolean; messages: Array<{ messageId: string; new: boolean }> }> = [];
+      const runtime: RuntimeLike = Object.assign(new EventEmitter(), {
+        getStatus: () => ({ state: 'ready' as const, roleName: '测试' }),
+        async sendPrompt() {
+          const scope = scheduler.getActiveSourceScope();
+          turns.push(scope);
+          if (scope === source) {
+            transport.historyRows = [second];
+            transport.emit(second === group ? 'group' : 'private', second);
+            await assert.rejects(() => read('group:99999'), /不在允许名单内/);
+            await read(target, '&messageId=seq:1&count=1');
+            await read(target);
+          } else {
+            await read(scope);
+          }
+        },
+      });
+      const scheduler = new AttentionScheduler({ getConfig, channel, runtime, decisionGate: new DecisionGate({ getConfig }) });
+      async function read(key: string, query = '') {
+        const req: Partial<IncomingMessage> = { method: 'GET', headers: { 'x-mcp-actor': 'foreground' } };
+        await handleQQRoutes(req as IncomingMessage,
+          {} as ServerResponse, new URL('http://localhost/api/qq/history?key=' + key + query), {
+            rootDir, getConfig, setConfig() {}, scheduler, qqChannel: channel, readJsonBody: async () => ({}),
+            sendJson: (_, code, data) => { assert.equal(code, 200); pages.push(data as typeof pages[number]); },
+          });
+      }
+      t.after(() => { scheduler.stop(); channel.stop(); });
+      await channel.start();
+      transport.emit('open');
+      scheduler.start();
+      transport.emit(first === group ? 'group' : 'private', first);
+      assert.equal(await scheduler.flush(), true);
+      assert.equal(channel.getUnreadCount(target), 1);
+      assert.deepEqual(scheduler.getStatus().pendingKeys, [target]);
+      assert.equal(await scheduler.flush(), true);
+      assert.deepEqual(turns, [source, target]);
+      assert.equal(channel.getUnreadCount(target), 0);
+      assert.deepEqual(pages.map(page => Boolean(page.readOnly)), [true, true, false]);
+      for (const page of pages) {
+        assert.equal(page.messages[0].messageId, 'id:' + second.message_id);
+        assert.equal(page.messages[0].new, true);
+      }
+    });
+  }
 });
 
 test('WebUI QQ config & provider routes persist settings, hot-toggle QQChannel, and never echo API keys', async () => {
@@ -916,6 +988,93 @@ test('QQChannel.getHistory supports partial anchored read-ack without unread sno
     restarted.stop();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function longHistoryFixture(t: test.TestContext, texts: string[]) {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-long-history-'));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.enabled = true;
+  cfg.qq.allow.groups = ['88888'];
+  const key = 'group:88888';
+  const transport = new FakeTransport();
+  const channel = new QQChannel({ rootDir, getConfig: () => cfg, getSecrets: () => [], transport,
+    openReminders: () => openNativeReminders(':memory:') });
+  t.after(() => { channel.stop(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  const rows: RawQQMessage[] = texts.map((text, i) => ({
+    group_id: '88888', self_id: '10001', user_id: '20002', message_id: String(71001 + i),
+    time: 1760100000 + i, message: [{ type: 'text', data: { text } }],
+  }));
+  transport.getHistory = async ({ anchorId, reverseOrder, count } = { count: 40 }) => {
+    const ordered = reverseOrder === false ? rows : [...rows].reverse();
+    const start = anchorId ? ordered.findIndex(r => r.message_id === anchorId) : 0;
+    return ordered.slice(start, start + count);
+  };
+  transport.getHistoryRange = async () => rows;
+  await channel.start();
+  transport.emit('open');
+  for (const row of rows) transport.emit('group', row);
+  return { channel, key };
+}
+
+test('QQ history keeps 8000 Unicode characters and identifies a clipped body in both readers', async t => {
+  const exact = '文'.repeat(7999) + '🌱';
+  const texts = ['中'.repeat(1115) + '结尾', exact + '末', exact];
+  const { channel, key } = await longHistoryFixture(t, texts);
+  const page = await channel.prepareHistory({ key, staged: true });
+  const first = JSON.parse(serializeModelData(page.payload));
+  assert.equal(Array.from(first.messages[0].text).length, 8000);
+  assert.equal(first.messages[0].text, exact);
+  assert.equal(first.messages[0].textTruncated, undefined);
+  assert.equal(first.nextAnchorMessageId, 'id:71002');
+  page.close();
+  const readonly = await channel.inspectHistoryReadonly({ key });
+  assert.equal(channel.getUnreadCount(key), 3);
+  const manual = await channel.getHistory({ key, count: 3 });
+  for (const data of [JSON.stringify(readonly), serializeModelData(manual)]) {
+    const [short, clipped, full] = JSON.parse(data).messages;
+    assert.equal(short.text, texts[0]);
+    assert.equal(clipped.text, exact + '…');
+    assert.equal(clipped.textTruncated, true);
+    assert.equal(clipped.textLength, 8001);
+    assert.equal(full.text, exact);
+  }
+  const scan = await channel.readScopeMessagesSince(key, { afterUnixSec: 1 });
+  assert.equal(scan[1].message.text.length, 1201, 'nightly summaries keep their own preview budget');
+});
+
+test('an explicit QQ history count still returns all short messages that fit on the compact wire', async t => {
+  const texts = Array.from({ length: 250 }, (_, i) => '短' + i);
+  const { channel, key } = await longHistoryFixture(t, texts);
+  const page = await channel.getHistory({ key, count: texts.length });
+  assert.equal(page.count, texts.length);
+  assert.ok(serializeModelData(page).length <= 28_000);
+  assert.equal(page.nextAnchorMessageId, undefined);
+});
+
+test('long QQ history pages keep complete messages and a usable anchor before the MCP cutoff', async t => {
+  const texts = Array.from({ length: 5 }, (_, i) => String(i) + '文'.repeat(7999));
+  const { channel, key } = await longHistoryFixture(t, texts);
+  for (const mode of ['foreground', 'readonly', 'range']) {
+    const read = (anchor?: string) => mode === 'foreground'
+      ? channel.getHistory({ key, count: 5, messageId: anchor })
+      : channel.inspectHistoryReadonly({ key, count: 5, anchorMessageId: anchor,
+          afterUnixSec: mode === 'range' ? 1 : undefined });
+    const first = await read();
+    assert.equal(first.truncatedByBudget, true);
+    assert.ok(first.nextAnchorMessageId);
+    const next = await read(String(first.nextAnchorMessageId));
+    const ids = new Set<string>();
+    for (const page of [first, next]) {
+      const wire = mode === 'foreground' ? serializeModelData(page) : JSON.stringify(page);
+      assert.ok(wire.length <= 28_000);
+      for (const msg of JSON.parse(wire).messages) {
+        assert.ok(!ids.has(msg.messageId));
+        ids.add(msg.messageId);
+        assert.equal(msg.text.length, 8000);
+      }
+    }
+    assert.equal(ids.size, 5);
   }
 });
 

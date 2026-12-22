@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { CompanionConfig, LifeRoutineId } from '../config.ts';
+import type { FailureReview } from '../runtime/failure-review.ts';
 import type { BrainEngineId, TrustTier } from '../runtime/brain.ts';
 
 export type IntentKind = 'reminder' | 'followup' | 'activity' | 'solo';
@@ -11,6 +12,7 @@ export type LifeActor = 'foreground' | 'solo' | 'webui' | 'system';
 export type DelegateTaskStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
 export interface DelegateTaskRow {
+  review?: FailureReview;
   parentTaskId?: number;
   sourceScope?: string;
   replyTarget?: string;
@@ -280,6 +282,7 @@ function mapProactiveLog(row: Record<string, unknown>): ProactiveLogRecord {
 
 function mapDelegate(row: Record<string, unknown>): DelegateTaskRow {
   return {
+    review: row.review_json ? JSON.parse(String(row.review_json)) : undefined,
     parentTaskId: Number(row.parent_task_id || 0),
     sourceScope: String(row.source_scope || row.notify_target_key || 'webui'),
     replyTarget: String(row.reply_target || row.notify_target_key || 'webui'),
@@ -467,6 +470,7 @@ export class LifeStore {
       parent_task_id: 'INTEGER NOT NULL DEFAULT 0',
       source_scope: "TEXT NOT NULL DEFAULT ''",
       reply_target: "TEXT NOT NULL DEFAULT ''",
+      review_json: "TEXT NOT NULL DEFAULT ''",
     })) {
       if (!delCols.some(c => c.name === name)) this.db.exec('ALTER TABLE delegate_tasks ADD COLUMN ' + name + ' ' + definition);
     }
@@ -798,6 +802,7 @@ export class LifeStore {
     mood?: string;
     ttlHours?: number;
     defaultTtlHours?: number;
+    ownerQQ?: string;
   }): SelfThoughtRow {
     const now = this.nowFn();
     const rawKind = String(input.kind ?? 'share').trim().toLowerCase() as ThoughtKind;
@@ -809,6 +814,20 @@ export class LifeStore {
     const ttlRaw = input.ttlHours ?? input.defaultTtlHours ?? 12;
     const ttlHours = Math.min(168, Math.max(0.25, Number.isFinite(Number(ttlRaw)) ? Number(ttlRaw) : 12));
     const expiresAt = now + Math.round(ttlHours * 3_600_000);
+
+    const ownerKey = input.ownerQQ ? 'private:' + input.ownerQQ : '';
+    const resolvedKey = targetKey || ownerKey;
+    const alias = resolvedKey === ownerKey ? '' : resolvedKey;
+    const duplicate = this.db.prepare(`
+      SELECT * FROM self_thoughts
+      WHERE target_key IN (?, ?) AND summary = ? AND kind = ? AND mood = ? AND expires_at > ?
+        AND (status IN ('ready', 'handed_off') OR (
+          status = 'sent' AND EXISTS (SELECT 1 FROM proactive_log WHERE target_key = ? AND awaiting_reply = 1)
+          AND id = (SELECT id FROM self_thoughts WHERE target_key IN (?, ?) AND status = 'sent' ORDER BY updated_at DESC, id DESC LIMIT 1)
+        ))
+      ORDER BY id DESC LIMIT 1
+    `).get(resolvedKey, alias, summary, kind, mood, now, resolvedKey, resolvedKey, alias) as Record<string, unknown> | undefined;
+    if (duplicate) return mapThought(duplicate);
 
     const res = this.db
       .prepare(
@@ -863,6 +882,11 @@ export class LifeStore {
       )
       .all(...args, limit) as Array<Record<string, unknown>>;
     return rows.map(mapThought);
+  }
+
+  releaseThought(id: number): void {
+    this.db.prepare(`UPDATE self_thoughts SET status = 'ready', handed_off_at = 0, updated_at = ?
+      WHERE id = ? AND status = 'handed_off'`).run(this.nowFn(), id);
   }
 
   resolveThought(id: number, status: 'sent' | 'dismissed' | 'handed_off'): SelfThoughtRow | null {
@@ -938,6 +962,7 @@ export class LifeStore {
     if (options.isChannelKeyAllowed && !options.isChannelKeyAllowed(resolvedKey)) {
       return { allowed: false, resolvedKey, reason: 'channel_disallowed' };
     }
+    if (cfg.autonomy.proactiveMode === 'autonomous') return { allowed: true, resolvedKey, reason: 'ok' };
 
     if (kind === 'private') {
       if (!cfg.autonomy.proactiveAllowPrivate) {
@@ -1027,6 +1052,7 @@ export class LifeStore {
   }
 
   createDelegateTask(input: {
+    review?: FailureReview;
     parentTaskId?: number;
     sourceScope?: string;
     replyTarget?: string;
@@ -1043,8 +1069,8 @@ export class LifeStore {
     const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
     const info = this.db
       .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target, review_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
       )
       .run(
         input.title.slice(0, 120),
@@ -1056,6 +1082,7 @@ export class LifeStore {
         String(input.notifyTargetKey ?? '').trim().slice(0, 80),
         String(input.conversationId ?? '').trim().slice(0, 120),
         now, input.parentTaskId || 0, input.sourceScope || '', input.replyTarget || '',
+        input.review ? JSON.stringify(input.review) : '',
       );
     return this.getDelegateTask(Number(info.lastInsertRowid))!;
   }
@@ -1067,13 +1094,13 @@ export class LifeStore {
 
   finishDelegateTask(
     id: number,
-    patch: { status: Exclude<DelegateTaskStatus, 'running'>; summary?: string; errorText?: string; conversationId?: string },
+    patch: { status: Exclude<DelegateTaskStatus, 'running'>; review?: FailureReview; summary?: string; errorText?: string; conversationId?: string },
   ): DelegateTaskRow | null {
     const cur = this.getDelegateTask(id);
     if (!cur) return null;
     this.db
       .prepare(
-        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ? WHERE id = ?`,
+        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ?, review_json = COALESCE(?, review_json) WHERE id = ?`,
       )
       .run(
         patch.status,
@@ -1081,6 +1108,7 @@ export class LifeStore {
         String(patch.errorText ?? '').slice(0, 2000),
         patch.conversationId !== undefined ? patch.conversationId : cur.conversationId,
         this.nowFn(),
+        patch.review ? JSON.stringify(patch.review) : null,
         id,
       );
     return this.getDelegateTask(id);

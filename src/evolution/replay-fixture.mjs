@@ -112,7 +112,7 @@ await check('no_contact', () => {
 });
 await check('proactive', () => {
   const now = new Date(2026,1,5,10).getTime();
-  Object.assign(cfg.autonomy,{proactiveAllowGroups:['60001'],proactiveCooldownMin:120,maxDailyProactivePerKey:1,requireReplyBeforeFollowup:true});
+  Object.assign(cfg.autonomy,{proactiveMode:'rules',proactiveAllowGroups:['60001'],proactiveCooldownMin:120,maxDailyProactivePerKey:1,requireReplyBeforeFollowup:true});
   const reason = ms => lifeStore.checkProactiveEligibility(scope,cfg,{nowMs:now+ms}).reason;
   assert.equal(lifeStore.checkProactiveEligibility('group:60002',cfg).reason,'group_not_whitelisted');
   cfg.autonomy.proactiveAllowPrivate = false;

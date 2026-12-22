@@ -244,6 +244,7 @@ export async function handleSystemRoutes(
       foreground: ctx.brainManager.engine,
       delegate: cfg.brain.delegate?.model ? cfg.brain.delegate.engine : cfg.brain.foreground.engine,
       localWork: actor === 'foreground' ? 'self_delegate' : actor === 'delegate' ? 'worker' : actor,
+      reportDefect: 'evo_propose',
       uptimeSec: Math.floor(process.uptime()),
       processRssBytes: process.memoryUsage.rss(),
       recording: cfg.eval.enabled,
@@ -488,14 +489,24 @@ export async function handleSystemRoutes(
       return true;
     }
     const evidence = typeof body.evidence === 'string' ? body.evidence.trim() : '';
-    if (body.proposalId !== undefined || body.decision !== undefined) {
-      const proposal = ctx.evolutionStore.getGoal(Number(body.proposalId));
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const proposalId = Number(body.proposalId ?? 0);
+    // The former schema had no neutral ID or decision. Some clients filled both on new self reports.
+    const legacyReport = body.ideaOrigin === 'self' && title && body.decision === 'adopt';
+    const decision = legacyReport ? 'create' : body.decision ?? (proposalId === 0 ? 'create' : undefined);
+    if (decision !== 'create') {
+      if (body.ideaOrigin === 'self' || !Number.isSafeInteger(proposalId) || proposalId < 1 ||
+          (decision !== 'adopt' && decision !== 'defer' && decision !== 'dismiss')) {
+        ctx.sendJson(res, 400, { error: '新建用 decision=create、proposalId=0。复核用 suggestion、已有建议编号和 adopt/defer/dismiss。' });
+        return true;
+      }
+      const proposal = ctx.evolutionStore.getGoal(proposalId);
       if (!proposal || (trust.trustTier === 'external' && (proposal.sourceScope !== trust.sourceScope || proposal.candidateId))) {
-        ctx.sendJson(res, 404, { error: '找不到建议' });
+        ctx.sendJson(res, 404, { error: '找不到建议。复核请从 evo_list(status=proposed) 取编号，新建用 decision=create、proposalId=0。' });
         return true;
       }
       try {
-        const goal = ctx.evolutionStore.decideSuggestion(proposal.id, body.decision as 'adopt' | 'defer' | 'dismiss',
+        const goal = ctx.evolutionStore.decideSuggestion(proposal.id, decision,
           typeof body.assessment === 'string' ? body.assessment : '', evidence);
         if (goal.status === 'queued') ctx.evolutionRunner.wakeForNewGoal(goal);
         ctx.onEvolutionChange?.();
@@ -529,7 +540,7 @@ export async function handleSystemRoutes(
     const goal = ctx.evolutionStore.createGoal({
       ideaOrigin,
       evidence: evidence || (candidate ? candidate.rationale || '自主采纳的兴趣 #' + candidate.id : ''),
-      title: typeof body.title === 'string' ? body.title : '',
+      title,
       text: typeof body.text === 'string' ? body.text : '',
       kind: (body.kind as EvolutionGoalKind) || 'explore',
       trustOrigin: candidate?.trustOrigin ?? trust.trustTier,

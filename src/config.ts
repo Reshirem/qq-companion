@@ -185,6 +185,7 @@ export interface FreeSoloConfig {
 
 export interface AutonomyConfig {
   freeSolo: FreeSoloConfig;
+  proactiveMode: 'autonomous' | 'rules';
   proactiveAllowPrivate: boolean;
   proactiveAllowGroups: string[];
   proactiveCooldownMin: number;
@@ -416,6 +417,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
   },
   autonomy: {
     freeSolo: { enabled: true, minIntervalMin: 180, maxIntervalMin: 360, timeoutMin: 30, brain: null },
+    proactiveMode: 'autonomous',
     proactiveAllowPrivate: true,
     proactiveAllowGroups: [],
     proactiveCooldownMin: 180,
@@ -598,6 +600,13 @@ export function normalizeFreeSolo(raw: unknown, base = DEFAULT_CONFIG.autonomy.f
   };
 }
 
+function proactiveMode(raw: Record<string, unknown>): AutonomyConfig['proactiveMode'] {
+  if (raw.proactiveMode === 'autonomous') return 'autonomous';
+  // Earlier config files did not name their policy. Preserve their saved choices.
+  const keys = ['proactiveAllowPrivate', 'proactiveAllowGroups', 'proactiveCooldownMin', 'maxDailyProactivePerKey', 'requireReplyBeforeFollowup'];
+  return raw.proactiveMode !== undefined || keys.some(key => Object.hasOwn(raw, key)) ? 'rules' : DEFAULT_CONFIG.autonomy.proactiveMode;
+}
+
 export function loadConfig(rootDir: string): CompanionConfig {
   const raw = readJsonFile(path.join(rootDir, 'config.json')) ?? {};
   const rawGrok = asObj(raw.grok);
@@ -738,6 +747,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
     },
     autonomy: {
       freeSolo: normalizeFreeSolo(rawAuto.freeSolo),
+      proactiveMode: proactiveMode(rawAuto),
       proactiveAllowPrivate: rawAuto.proactiveAllowPrivate !== false,
       proactiveAllowGroups: groupIdList(rawAuto.proactiveAllowGroups),
       proactiveCooldownMin: clampInt(rawAuto.proactiveCooldownMin, DEFAULT_CONFIG.autonomy.proactiveCooldownMin, 5, 1_440),

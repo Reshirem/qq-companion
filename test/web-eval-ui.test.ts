@@ -25,7 +25,7 @@ import { CandidateDetails } from '../src/web/public/panels/personal-life.js';
 import { ScopePreview } from '../src/web/public/panels/memory.js';
 import { Navigation, parseRoute } from '../src/web/public/navigation.js';
 import { StatusRows } from '../src/web/public/panels/overview.js';
-import { MemoryModelField } from '../src/web/public/panels/life.js';
+import { ContactSettings, MemoryModelField } from '../src/web/public/panels/life.js';
 import { ToolList } from '../src/web/public/panels/tool-list.js';
 
 test('life, memory and growth render scoped evidence, separate private detail and distinguish replay from live results', () => {
@@ -432,6 +432,22 @@ test('createWebServer serves eval panel static assets and multi-day createdAt tu
     server.closeAllConnections?.();
     evalStore.close();
   }
+});
+
+test('life settings distinguish autonomous contact and saved rules without claiming a pending switch took effect', () => {
+  const values = { proactiveMode: 'autonomous', proactiveAllowGroups: '60001', proactiveAllowPrivate: false,
+    proactiveCooldownMin: 70, maxDailyProactivePerKey: 3, requireReplyBeforeFollowup: true };
+  const render = () => ContactSettings({ values, active: 'autonomous', onChange: (patch: object) => Object.assign(values, patch) });
+  const automatic = walkVNode(render(), ({ tag, props }) => {
+    if (tag === 'select') (props.onChange as (e: unknown) => void)({ target: { value: 'rules' } });
+    if (tag === 'input') assert.fail('inactive rules should not look enabled');
+  });
+  assert.match(automatic, /QQ 通道/);
+  assert.equal(values.proactiveMode, 'rules');
+  const inputs: unknown[] = [];
+  const rules = walkVNode(render(), ({ tag, props }) => { if (tag === 'input') inputs.push(props.checked ?? props.value); });
+  assert.match(rules, /当前.*自主.*保存.*回应/s);
+  assert.deepEqual(inputs, [false, '60001', 70, 3, true]);
 });
 
 test('memory routine suggests conversational models and keeps manual model IDs editable', () => {

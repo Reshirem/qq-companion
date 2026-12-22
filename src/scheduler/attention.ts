@@ -7,6 +7,7 @@ import {
   type SelfThoughtRow,
 } from '../life/store.ts';
 import type { IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
+import { summarizeFailures } from '../runtime/failure-review.ts';
 import { foregroundEvent, localTime } from '../runtime/foreground-event.ts';
 import { describeAge, serializeModelData } from '../qq/model-view.ts';
 import type { BrainTurnOptions, TrustTier } from '../runtime/brain.ts';
@@ -35,6 +36,7 @@ export interface QueuedWake {
 }
 
 export interface RuntimeLike {
+  getActiveTurn?(): import('../runtime/brain.ts').ActiveTurnSnapshot | null;
   getStatus(): Pick<AcpStatusSnapshot, 'state' | 'roleName'> & { context?: { tokens: number } };
   sendPrompt(text: string, options?: BrainTurnOptions): Promise<unknown>;
   compact?(guidance: string): Promise<unknown>;
@@ -64,6 +66,7 @@ export interface AttentionChannelLike {
   isKeyAllowed?(key: string): boolean;
   getRecentContext(key: string, count?: number): ReturnType<QQChannel['getRecentContext']>;
   prepareHistory?: QQChannel['prepareHistory'];
+  sendMessage?: QQChannel['sendMessage'];
   markDelivered(key: string, seq: number): void;
 }
 
@@ -177,6 +180,12 @@ export class AttentionScheduler extends EventEmitter {
   private pendingDelegateReports: DelegateTaskRow[] = [];
   private activeTurnTrustTier: TrustTier = 'trusted';
   private activeTurnSourceScope = 'webui';
+  private handingOffThought = false;
+  private chatTurn?: {
+    scope: string;
+    receipt?: Promise<unknown>;
+    handoff?: BrainTurnOptions['delegateReview'];
+  };
   private hotDebounces = new Map<string, PendingDebounce>();
   private coldDebounces = new Map<string, PendingDebounce>();
   private deferredWhileBusy = new Map<string, { mode: 'hot' | 'cold'; entry: PendingDebounce }>();
@@ -309,8 +318,47 @@ export class AttentionScheduler extends EventEmitter {
     return this.activeTurnSourceScope;
   }
 
+  isHandingOffThought(): boolean {
+    return this.handingOffThought;
+  }
+
   isCurrentTurnOwnerAuthorized(): boolean {
     return this.activeTurnTrustTier === 'trusted';
+  }
+
+  /** Capture the turn before awaiting QQ so a late receipt can't acknowledge the next chat. */
+  textReceipt(scope: string) {
+    const turn = this.chatTurn;
+    if (turn?.scope === scope && !turn.handoff) return () => { turn.receipt = Promise.resolve(); };
+  }
+
+  prepareDelegate(scope: string, ack: unknown) {
+    const turn = this.chatTurn;
+    if (!turn) return;
+    const evidence = () => {
+      const calls = this.runtime.getActiveTurn?.()?.tools ?? [];
+      // A successful start supersedes previous failed delegation attempts.
+      return summarizeFailures([...calls, { name:'self_delegate', status:'done' }], turn.handoff);
+    };
+    return async () => {
+      if (turn !== this.chatTurn || turn.scope !== scope) throw Error('发起委派的聊天已结束');
+      if (turn.handoff) return { review: evidence() };
+      const sentAck = !turn.receipt;
+      if (!turn.receipt) {
+        const text = typeof ack === 'string' ? ack.trim() : '';
+        if (!text) throw Error('请在 self_delegate 的 ack 里写一句给当前会话的接话，再次调用。任务尚未启动。');
+        if (!this.channel.sendMessage) throw Error('QQ 通道未就绪');
+        turn.receipt = this.channel.sendMessage({key:scope, messages:[text]});
+      }
+      const receipt = turn.receipt;
+      try { await receipt; }
+      catch (err) {
+        if (turn.receipt === receipt) turn.receipt = undefined;
+        throw err;
+      }
+      if (turn !== this.chatTurn) throw Error('发起委派的聊天已结束');
+      return { review: evidence(), acknowledged: true, sentAck };
+    };
   }
 
   enqueueDelegateCompletion(task: DelegateTaskRow): void {
@@ -322,8 +370,11 @@ export class AttentionScheduler extends EventEmitter {
     this.notifyProactiveReady();
   }
 
-  consumeDelegateReport(id: number, scope: string): void {
-    this.pendingDelegateReports = this.pendingDelegateReports.filter(t => t.id !== id || t.notifyTargetKey !== scope);
+  consumeDelegateReport(id: number, scope: string): boolean {
+    const index = this.pendingDelegateReports.findIndex(t => t.id === id && t.notifyTargetKey === scope);
+    if (index < 0) return false;
+    this.pendingDelegateReports.splice(index, 1);
+    return true;
   }
 
   private shouldAutoCompact(nowMs: number): boolean {
@@ -783,6 +834,7 @@ export class AttentionScheduler extends EventEmitter {
 
     this.activeTurnTrustTier = trustTier;
     this.activeTurnSourceScope = batch[0]?.key || '';
+    if (chat) this.chatTurn = { scope: next.key };
     this.onActivity?.();
 
     let failed = false;
@@ -839,6 +891,7 @@ export class AttentionScheduler extends EventEmitter {
     } finally {
       this.activeTurnTrustTier = 'trusted';
       this.activeTurnSourceScope = 'webui';
+      this.chatTurn = undefined;
       this.flushing = false;
       this.emit('status', this.getStatus());
       if (this.pending.size > 0 && !this.sleeping && this.runtime.getStatus().state !== 'busy') {
@@ -891,7 +944,10 @@ export class AttentionScheduler extends EventEmitter {
       const ok = await this.runProactiveTurn({
         trigger: 'delegate',
         event: 'delegate.result', now,
+        delegateReview: { ...task.review, status: task.status },
         data: { id: task.id, title: task.title, status: task.status,
+          failedTools: task.review?.failedTools?.length ? task.review.failedTools : undefined,
+          proposed: task.review?.proposed || undefined,
           result: (task.summary || task.errorText).slice(0, 1400), origin: task.trustOrigin },
         trustTier: task.trustOrigin === 'external' ? 'external' : classifyProactiveTargetTrust(targetKey, ownerQQ, { emptyIsWebui: true }),
         sourceScope: targetKey || 'webui',
@@ -941,8 +997,11 @@ export class AttentionScheduler extends EventEmitter {
     if (!existing) return { ok: false, error: `未找到念头 #${thoughtId}` };
     if (existing.expiresAt <= this.nowFn()) return { ok: false, error: '念头已过期' };
     if (existing.status !== 'ready') return { ok: false, error: `念头 #${thoughtId} 当前状态为 ${existing.status}` };
-    const cfg = this.getConfig();
-    const resolvedKey = existing.targetKey || (cfg.qq.ownerQQ ? `private:${cfg.qq.ownerQQ}` : '');
+    const { allowed, resolvedKey, reason } = this.lifeStore.checkProactiveEligibility(existing.targetKey, this.getConfig(), {
+      nowMs: this.nowFn(),
+      isChannelKeyAllowed: this.channel.isKeyAllowed?.bind(this.channel),
+    });
+    if (!allowed) return { ok: false, error: `当前联系设置或通道不允许交接这条念头（${reason}）` };
     const claimed = this.lifeStore.resolveThought(thoughtId, 'handed_off');
     if (!claimed) return { ok: false, error: `念头 #${thoughtId} 已被处理` };
     const ok = await this.runThoughtHandoff(claimed, resolvedKey, this.nowFn());
@@ -963,7 +1022,9 @@ export class AttentionScheduler extends EventEmitter {
     if (resolvedKey && this.lifeStore && this.channel.getLastAiReplyAt(resolvedKey) > beforeReplyAt) {
       this.lifeStore.resolveThought(thought.id, 'sent');
       this.lifeStore.recordProactiveSent(resolvedKey, thought.kind, this.nowFn());
-    } else if (ok && this.lifeStore?.getThought(thought.id)?.status === 'handed_off') {
+    } else if (!ok) {
+      this.lifeStore?.releaseThought(thought.id);
+    } else if (this.lifeStore?.getThought(thought.id)?.status === 'handed_off') {
       this.lifeStore.resolveThought(thought.id, 'dismissed');
     }
     this.onLifeChange?.();
@@ -973,6 +1034,7 @@ export class AttentionScheduler extends EventEmitter {
   private async runProactiveTurn(params: {
     trigger: EvalTrigger;
     event: string;
+    delegateReview?: BrainTurnOptions['delegateReview'];
     now: number;
     data: object;
     trustTier?: TrustTier;
@@ -982,13 +1044,18 @@ export class AttentionScheduler extends EventEmitter {
     const trustTier: TrustTier = params.trustTier ?? 'external';
     this.activeTurnTrustTier = trustTier;
     this.activeTurnSourceScope = params.sourceScope || 'proactive';
+    this.handingOffThought = params.trigger === 'self-thought';
+    if (params.delegateReview && /^(?:private|group):/.test(this.activeTurnSourceScope)) {
+      this.chatTurn = { scope: this.activeTurnSourceScope, handoff: params.delegateReview };
+    }
     this.emit('status', this.getStatus());
     this.onLifeChange?.();
 
     let failed = false;
     try {
       const prompt = foregroundEvent(params.event, this.activeTurnSourceScope, trustTier, params.now, params.data);
-      const res = (await this.runtime.sendPrompt(prompt, { trigger: params.trigger, trustTier, sourceScope: params.sourceScope })) as
+      const res = (await this.runtime.sendPrompt(prompt, { trigger: params.trigger, trustTier,
+        sourceScope: params.sourceScope, delegateReview: params.delegateReview })) as
         | { stopReason?: string; errorText?: string }
         | undefined;
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason.toLowerCase() : '';
@@ -1020,6 +1087,8 @@ export class AttentionScheduler extends EventEmitter {
     } finally {
       this.activeTurnTrustTier = 'trusted';
       this.activeTurnSourceScope = 'webui';
+      this.handingOffThought = false;
+      this.chatTurn = undefined;
       this.flushing = false;
       this.emit('status', this.getStatus());
       this.onLifeChange?.();
@@ -1028,6 +1097,9 @@ export class AttentionScheduler extends EventEmitter {
         this.scheduleFlush(waitMs);
       } else if (!failed && this.deferredWhileBusy.size > 0) {
         this.drainDeferredWhileBusy();
+      } else if (!failed && this.hasEligibleDevReport()) {
+        // A fast follow-up may already have finished while its parent was reporting.
+        this.notifyProactiveReady();
       }
     }
   }

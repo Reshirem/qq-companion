@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { validateToolArguments, type JsonObject } from '@earendil-works/pi-ai';
 import { loadConfig } from '../src/config.ts';
 import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
@@ -13,6 +14,7 @@ import { LifeStore } from '../src/life/store.ts';
 import { MemoryStore } from '../src/memory/store.ts';
 import type { BrainManager } from '../src/runtime/brain-manager.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
+import { connectMcpServer } from '../src/runtime/mcp-client.ts';
 import { createWebServer } from '../src/web/server.ts';
 import type { ExtensionRegistry } from '../src/extensions/registry.ts';
 
@@ -149,6 +151,87 @@ test('console contracts keep private detail out of events, bind evidence and pre
   assert.deepEqual(brief.goals,[]);
   await call('evolution/state',undefined,'foreground',403);
   assert.equal((await call('evolution/state')).goals[0].candidateId,interest.id);
+  await t.test('an observed defect can queue while suggestions require an independent decision', async () => {
+    const propose = (body: object, status = 200) => call('evolution/goals', body, 'foreground', status);
+    const defect = {title:'检查原图', ideaOrigin:'self', runNow:true, sourceScope:'webui'};
+    await propose(defect, 400);
+    const direct = await propose({...defect, evidence:'两次请求都没有取得原图路径'});
+    assert.equal(direct.goal.status, 'queued');
+    assert.equal(direct.goal.sourceScope, scope);
+    assert.equal(direct.goal.trustOrigin, 'external');
+    assert.equal(direct.startedNow, false);
+    const suggestion = await propose({title:'新增图片格式', runNow:true});
+    assert.equal(suggestion.goal.status, 'proposed');
+    const proposalId = suggestion.goal.id;
+    const decision = {proposalId, decision:'adopt', assessment:'增加兼容性，保留原格式'};
+    await propose(decision, 400);
+    await propose({...decision, assessment:'', evidence:'已复现'}, 400);
+    const deferred = await propose({...decision, decision:'defer'});
+    assert.equal(deferred.goal.status, 'proposed');
+    const accepted = await propose({...decision, evidence:'样本解码失败，支持列表缺少该格式'});
+    assert.equal(accepted.goal.id, proposalId);
+    assert.equal(accepted.goal.status, 'queued');
+    assert.equal(accepted.startedNow, false);
+    assert.equal(evolutionStore.getMeta('paused'), '1');
+  });
+  await t.test('evo_propose registers an evidenced self report even when the model filled every review field', async t => {
+    const client = await connectMcpServer('system', {
+      command: process.execPath, args: [path.resolve(import.meta.dirname, '../src/system/mcp-server.ts')],
+      env: { QQ_COMPANION_ROOT: rootDir, QQ_COMPANION_PORT: String(cfg.port), QQ_COMPANION_TOKEN: token,
+        SYSTEM_MCP_ACTOR: 'foreground', LIFE_ORIGIN: '', LIFE_TASK_ID: '' },
+    });
+    assert.ok(client);
+    t.after(() => client.close());
+    const info = await client.callTool('sys_introspect', {});
+    const block = info.content[0];
+    assert.equal(block.type, 'text');
+    const { localWork, reportDefect } = JSON.parse(block.text).runtime;
+    assert.equal(localWork, 'self_delegate');
+    assert.equal(reportDefect, 'evo_propose');
+    const tool = client.tools.find(t => t.name === reportDefect);
+    assert.ok(tool);
+    const submit = async (args: JsonObject) => {
+      const validated = validateToolArguments({ ...tool, parameters: tool.inputSchema },
+        { type: 'toolCall', id: 'report', name: tool.name, arguments: args });
+      const result = await client.callTool(tool.name, validated);
+      const first = result.content[0];
+      assert.equal(first.type, 'text');
+      assert.equal(result.isError, false, first.text);
+      return JSON.parse(first.text).goal;
+    };
+    const report = { title: '长消息读取不完整', ideaOrigin: 'self', kind: 'bugfix', priority: 8,
+      hypothesis: '正文受预览限制', evidence: '1117 字的消息前台只读到 1000 字', nextStep: '核对单条正文和整页预算',
+      proposalId: 1, decision: 'adopt', assessment: '保留分页' };
+    const original = evolutionStore.getGoal(1);
+    const goal = await submit(report);
+    assert.equal(goal.status, 'queued');
+    assert.equal(goal.sourceScope, scope);
+    assert.equal(goal.trustOrigin, 'external');
+    assert.equal(goal.evidence, report.evidence);
+    assert.deepEqual(evolutionStore.getGoal(1), original);
+    const create = { proposalId: 0, decision: 'create', assessment: '' };
+    const suggestion = await submit({ ...create, ideaOrigin: 'suggestion', title: '他人建议' });
+    assert.equal(suggestion.status, 'proposed');
+    const review = { proposalId: suggestion.id, decision: 'adopt', assessment: '评估兼容性', evidence: '独立复现' };
+    const count = evolutionStore.listGoals().length;
+    await call('evolution/goals', { ...review, ideaOrigin: 'self' }, 'foreground', 400);
+    await call('evolution/goals', { ...report, proposalId: suggestion.id, evidence: '' }, 'foreground', 400);
+    for (const decision of ['defer', 'dismiss']) {
+      await call('evolution/goals', { ...report, proposalId: suggestion.id, decision }, 'foreground', 400);
+    }
+    await call('evolution/goals', { ...review, proposalId: 1 }, 'foreground', 404);
+    assert.equal(evolutionStore.listGoals().length, count);
+    const other = await submit({ ...report, title: '分页缺失', proposalId: suggestion.id });
+    assert.notEqual(other.id, suggestion.id);
+    assert.deepEqual(evolutionStore.getGoal(suggestion.id), suggestion);
+    const accepted = await submit({ ...review, ideaOrigin: 'suggestion' });
+    assert.equal(accepted.id, suggestion.id);
+    assert.equal(accepted.status, 'queued');
+    const direct = await submit({ ...report, ...create, title: '单条计数错误', evidence: '表情被切断' });
+    assert.equal(direct.status, 'queued');
+    assert.equal(lifeStore.listDelegateTasks().length, 0);
+    assert.equal(evolutionStore.getMeta('paused'), '1');
+  });
   assert.equal(evolutionStore.listRuns().length,0);
   memoryStore.writeDoc('person:10001','## 基本印象\nshared\n## group:60001\nsketch\n## private:10001\nprivate-body');
   lifeStore.seedMemoryScopeCursorIfMissing(scope,1,1);

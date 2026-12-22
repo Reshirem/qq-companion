@@ -1,5 +1,6 @@
+import { summarizeFailures, type FailureReview } from '../failure-review.ts';
 import { foregroundEvent } from '../foreground-event.ts';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -51,12 +52,12 @@ import {
   type TrustTier,
 } from '../brain.ts';
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from '../eval-store.ts';
-import { buildCarryoverPrompt, stripCompactionWrapper } from '../grok-acp.ts';
+import { buildCarryoverPrompt, shouldCarryOver, stripCompactionWrapper } from '../grok-acp.ts';
 import { resolveProviderApiKey, resolveProviderUrls } from '../llm-providers.ts';
 import { connectMcpServer, type McpClientHandle, type McpToolSpec } from '../mcp-client.ts';
 import type { McpServerEntry } from '../plugin-bundle.ts';
 import { recentHistory } from '../recent-history.ts';
-import { evaluateToolTrust } from '../trust-gate.ts';
+import { canUseHostTools, evaluateToolTrust } from '../trust-gate.ts';
 
 export interface NativeBrainOptions {
   rootDir: string;
@@ -538,11 +539,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     return this.getStatus();
   }
 
-  private executeHostTool(
+  private async executeHostTool(
     name: string,
     args: Record<string, unknown>,
     trustTier: TrustTier,
-  ): AgentToolResult<{ tool: string }> {
+    signal?: AbortSignal,
+  ): Promise<AgentToolResult<{ tool: string }>> {
     const workspaceRoot = this.opts.workspaceDir || this.opts.rootDir;
     const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
     const decision = evaluateToolTrust({
@@ -550,6 +552,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       workspaceDir: scratchDir,
       cwd: workspaceRoot,
       trustTier,
+      slot: this.opts.slot,
       toolName: name,
       toolInput: args,
     });
@@ -562,17 +565,20 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       if (!cmd) throw new Error('command 不能为空');
       const cwd = args.cwd ? path.resolve(workspaceRoot, String(args.cwd)) : workspaceRoot;
       const timeoutMs = Math.min(300_000, Math.max(5_000, (Number(args.timeoutSec) || 60) * 1000));
-      const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
-        cwd,
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        windowsHide: true,
+      return new Promise(resolve => {
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+          cwd, encoding: 'utf8', timeout: timeoutMs, windowsHide: true, signal,
+        }, (error, stdout, stderr) => {
+          const code = error ? (typeof error.code === 'number' ? error.code : null) : 0;
+          const reason = signal?.aborted ? '已取消' : error?.killed ? '命令超时或被终止' : error?.code;
+          const output = [stdout, stderr, code === null && reason].filter(Boolean).join('\n').trim().slice(-12_000);
+          resolve({
+            isError: Boolean(error),
+            content: [{ type: 'text', text: JSON.stringify({ code, output }) }],
+            details: { tool: name },
+          });
+        });
       });
-      const out = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ code: res.status, output: out.slice(-12_000) }) }],
-        details: { tool: name },
-      };
     }
     if (name === 'file_read') {
       const target = path.resolve(workspaceRoot, String(args.path ?? ''));
@@ -610,29 +616,22 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     throw new Error(`未知宿主机工具：${name}`);
   }
 
-  /**
-   * Builds per-turn executable Pi AgentTool[] with dynamic TrustTier visibility:
-   * - `trusted`: full host tools + all connected MCP servers.
-   * - `external`: omits host shell/file tools and trusted-only MCP/extensions completely so
-   *   the model never wastes turns hitting denied boundaries.
-   */
   private buildTurnTools(trustTier: TrustTier): AgentTool<any>[] {
     const out: AgentTool<any>[] = [];
     const workspaceRoot = this.opts.workspaceDir || this.opts.rootDir;
     const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
     const trustedServerSet = new Set((this.opts.trustedExtensionIds ?? []).map((s) => s.toLowerCase()));
 
-    const delegateHostAccess = this.opts.slot.startsWith('delegate-');
-    if (trustTier === 'trusted' || delegateHostAccess) {
+    if (canUseHostTools(this.opts.slot, trustTier)) {
       for (const def of HOST_TOOL_DEFS) {
         out.push({
           name: def.name,
           label: def.label,
           description: def.description,
           parameters: def.parameters,
-          execute: async (_callId, params) => {
+          execute: async (_callId, params, signal) => {
             const args = params && typeof params === 'object' ? (params as Record<string, unknown>) : {};
-            return this.executeHostTool(def.name, args, delegateHostAccess ? 'trusted' : trustTier);
+            return this.executeHostTool(def.name, args, trustTier, signal);
           },
         });
       }
@@ -646,6 +645,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           workspaceDir: scratchDir,
           cwd: workspaceRoot,
           trustTier: 'external',
+          slot: this.opts.slot,
           toolName: qualifiedName,
           extraTrustedServerPrefixes: trustedServerSet,
         });
@@ -664,6 +664,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
             workspaceDir: scratchDir,
             cwd: workspaceRoot,
             trustTier,
+            slot: this.opts.slot,
             toolName: qualifiedName,
             toolInput: args,
             extraTrustedServerPrefixes: trustedServerSet,
@@ -701,7 +702,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
     const trigger: EvalTrigger = options.trigger ?? 'webui';
     const trustTier: TrustTier = options.trustTier ?? 'trusted';
-    const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
+    const carryingSummary = shouldCarryOver(this.pendingCarryover, options);
     const input = trigger === 'webui'
       ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
       : prompt;
@@ -739,6 +740,11 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     const origin = { sourceScope, trustTier };
     const foreground = this.opts.slot === 'foreground';
     const ordinary = foreground && trigger.startsWith('qq-') && /^(private|group):/.test(sourceScope);
+    const handoff = foreground && trigger === 'delegate' && /^(private|group):/.test(sourceScope)
+      ? options.delegateReview : undefined;
+    const pendingTasks = new Set<number>();
+    let review: FailureReview = summarizeFailures([], handoff);
+    let failedTask = handoff?.status === 'failed';
     const historyTool = 'qq_get_conversation_history';
     let page: Awaited<ReturnType<NonNullable<BrainTurnOptions['prepareQQ']>>> | undefined;
     let sent = false;
@@ -783,15 +789,41 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       identity: { attribution: null },
       transformContext: async (msgs) => pruneOldImages(msgs, foreground ? 3 : 2),
       finishTurn: ({ message, toolResults }) => {
-        if (ordinary && message.role === 'assistant') {
+        if ((ordinary || handoff) && message.role === 'assistant') {
           const calls = message.content.filter(c => c.type === 'toolCall');
           if (reviewing) {
-            if (calls.some(c => c.name === 'evo_propose') || modelCalls >= maxSteps) return { action: 'end' };
+            if (toolResults.some(r => r.toolName === 'evo_propose' && !r.isError) || modelCalls >= maxSteps) {
+              return { action: 'end' };
+            }
             return;
           }
           for (const call of calls) {
-            if (!/^qq_send_(message|card|sticker|poke|image)$/.test(call.name) || call.arguments.key !== sourceScope) continue;
             const result = toolResults.find(r => r.toolCallId === call.id);
+            if (result) {
+              review = summarizeFailures([{ name: call.name, status: result.isError ? 'failed' : 'done' }], review);
+            }
+            if ((call.name === 'self_delegate' || call.name === 'self_delegate_list') && result && !result.isError) {
+              const block = result.content[0];
+              if (block?.type !== 'text') continue;
+              let receipt;
+              try { receipt = JSON.parse(block.text); } catch { continue; }
+              if (call.name === 'self_delegate' && receipt?.replyTarget === sourceScope && Number.isSafeInteger(receipt.id)) {
+                // Earlier failures now belong to this task. Later ones still need a decision.
+                pendingTasks.add(receipt.id);
+                review = {};
+                failedTask = false;
+                if (receipt.acknowledged === true) { sent = true; failedSend = false; }
+              } else if (call.name === 'self_delegate_list' && call.arguments.id && !call.arguments.cancel) {
+                const task = receipt?.items?.[0];
+                if (task?.id !== call.arguments.id || task.status === 'running') continue;
+                const fresh = pendingTasks.delete(task.id) || task.consumed === true;
+                if (!fresh || task.status === 'canceled') continue;
+                review = summarizeFailures([], review, task.review);
+                failedTask ||= task.status === 'failed';
+              }
+              continue;
+            }
+            if (!/^qq_send_(message|card|sticker|poke|image)$/.test(call.name) || call.arguments.key !== sourceScope) continue;
             failedSend = !result || result.isError;
             if (!failedSend) sent = true;
           }
@@ -916,14 +948,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       } else {
         await agent.prompt(user);
       }
-      // A final QQ receipt closes the conversation. Give repeated failures one
-      // separate decision, without any sending tools or synthetic chat history.
+      // Keep the decision private. For pending investigations the original task carries
+      // the failure evidence back, including after a foreground session reset.
       const completed = lastAssistantMsg as AssistantMessage | null;
-      const tools = [...turnBuf.tools.values()];
-      const failures = tools.filter(t => t.status === 'failed');
       const reviewTools = turnTools.filter(t => t.name === 'evo_propose' || t.name === 'evo_list');
-      if (ordinary && !stoppedAtLimit && modelCalls < maxSteps &&
-          failures.length >= 2 && !tools.some(t => t.name === 'evo_propose') &&
+      if ((ordinary || handoff) && !stoppedAtLimit && modelCalls < maxSteps &&
+          (failedTask || review.failedTools?.length) && !review.proposed &&
           reviewTools.some(t => t.name === 'evo_propose') && !agent.state.errorMessage &&
           completed && ['stop', 'toolUse'].includes(completed.stopReason) && this.activeCancelReason === 'none') {
         reviewing = true;
@@ -931,7 +961,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         agent.state.tools = reviewTools;
         try {
           await agent.prompt({ role: 'user', timestamp: Date.now(), content:
-            '【内部复盘】本轮聊天已结束，不再发言。核对本轮失败和委派结果，判断是否暴露自身可修复的缺口。' +
+            '【内部复盘】本轮聊天已结束，不再发言。核对失败和委派结果，判断是否暴露自身可修复的缺口。' +
             '可用 evo_list 查重。确认有缺口时用 evo_propose，ideaOrigin=self，evidence 写工具现象和依据，nextStep 写修复和验收方向。' +
             '别人建议仍按 suggestion。已有目标、临时故障或只是用错参数可简述理由，不必立项。' });
         } catch (err) {
@@ -1042,7 +1072,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     }
     this.emit('turn_end', { turnId, trigger, stopReason, errorText, durationMs, usage, record });
     if (errorText && stopReason === 'error') throw new Error(errorText);
-    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record };
+    const evidence = trigger === 'delegate' ? summarizeFailures(toolCalls, options.delegateReview) : undefined;
+    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record, review: evidence };
   }
 
   async cancelTurn(): Promise<boolean> {

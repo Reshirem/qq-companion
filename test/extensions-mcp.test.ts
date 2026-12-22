@@ -92,7 +92,7 @@ test('system MCP server boots and advertises full self-evolution toolset over Co
 
 test('system MCP server scopes foreground to 3 core tools and keeps all 5 foreground MCP schemas within lean wire budget', async () => {
   const queryTools = (scriptRel: string, extraEnv: Record<string, string> = {}) =>
-    new Promise<Array<{ name: string }>>((resolve, reject) => {
+    new Promise<Array<{ name: string; inputSchema?: { required?: string[]; properties?: Record<string, unknown> } }>>((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(ROOT, scriptRel)], {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, QQ_COMPANION_ROOT: ROOT, ...extraEnv },
@@ -130,6 +130,9 @@ test('system MCP server scopes foreground to 3 core tools and keeps all 5 foregr
 
   const evoSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'evolution' });
   assert.equal(evoSystem.length, 12);
+  for (const name of ['sys_reload','sys_verify']) {
+    assert.ok(evoSystem.find(tool => tool.name === name)?.inputSchema?.required?.includes('runId'), name);
+  }
   const background = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'delegate' });
   assert.deepEqual(background.map(t => t.name).sort(), ['evo_list','evo_propose','sys_introspect','sys_qq_history_readonly']);
 
@@ -140,6 +143,9 @@ test('system MCP server scopes foreground to 3 core tools and keeps all 5 foregr
     queryTools('src/web-search/mcp-server.ts'),
     queryTools('src/life/mcp-server.ts', { LIFE_MCP_ACTOR: 'foreground' }),
   ]);
+  const ack = (tools: typeof life) => tools.find(t => t.name === 'self_delegate')?.inputSchema?.properties?.ack;
+  assert.ok(ack(life));
+  assert.equal(ack(await queryTools('src/life/mcp-server.ts',{LIFE_MCP_ACTOR:'solo', LIFE_ORIGIN:'delegate'})),undefined);
   const totalBytes = Buffer.byteLength(JSON.stringify([...qq, ...mem, ...web, ...life, ...fgSystem]), 'utf8');
   const all = [...qq, ...mem, ...web, ...life, ...fgSystem];
   const common = all.filter(t => !/^qq_(send_card|list_card_templates|list_friend_requests|handle_friend_request|list_group_invites|handle_group_invite)$/.test(t.name));

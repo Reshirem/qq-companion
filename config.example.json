@@ -87,6 +87,7 @@
       "timeoutMin": 30,
       "brain": null
     },
+    "proactiveMode": "autonomous",
     "proactiveAllowPrivate": true,
     "proactiveAllowGroups": [],
     "proactiveCooldownMin": 180,

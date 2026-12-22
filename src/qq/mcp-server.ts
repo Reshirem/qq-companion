@@ -41,7 +41,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_get_conversation_history',
     description:
-      '按需读 QQ 会话历史（含 isOwner/isSelf/cards/forwardIds/replyTo/people 索引）。日常建议省略 count 走增量安全页；若有 hasMoreUnread 可传 messageId=nextAnchorMessageId 续翻。',
+      '读 QQ 历史（含 isOwner/isSelf/cards/forwardIds/replyTo/people）。每条正文最多 8000 字，超长标 textTruncated。日常省略 count，有 nextAnchorMessageId 时传给 messageId 续翻。',
     inputSchema: {
       type: 'object',
       properties: {

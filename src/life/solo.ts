@@ -34,7 +34,10 @@ export function soloContext(store: LifeStore, dir: string, cfg: CompanionConfig,
     growth && '成长反馈 ' + clip(growth, 500),
     '近期预约 ' + clip(intents.map(i => formatLocalClockLabel(i.dueAt) + ' ' + i.title).join('、'), 380),
     '待分享 ' + clip(thoughts.map(t => t.summary).join('、'), 360),
-    '主动联系范围 ' + (cfg.autonomy.proactiveAllowPrivate ? '号主私聊 ' : '') + clip(cfg.autonomy.proactiveAllowGroups.join('、'), 220),
+    cfg.autonomy.proactiveMode === 'autonomous'
+      ? '主动联系由你决定，限 QQ 通道允许的会话。'
+      : '主动联系遵循联系设置和 QQ 通道范围。' + (cfg.autonomy.proactiveAllowPrivate ? '允许私聊。' : '私聊已关闭。') +
+        '允许的群 ' + (clip(cfg.autonomy.proactiveAllowGroups.join('、'), 220) || '无'),
     '书桌 ' + clip(listWorkspaceFiles(dir).map(f => f.path).join('、'), 420),
     note('threads.md', false), note('journal.md', true),
   ].filter(Boolean).join('\n'), 6144);

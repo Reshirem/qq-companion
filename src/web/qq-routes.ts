@@ -232,17 +232,24 @@ export async function handleQQRoutes(
       return true;
     }
     if (req.method === 'GET' && pathname === '/api/qq/history') {
-      const key = url.searchParams.get('key') || '';
+      const key = (url.searchParams.get('key') || '').trim();
       const reverseParam = url.searchParams.get('reverseOrder');
       const includeSeenParam = url.searchParams.get('includeSeen');
-      const data = await ctx.qqChannel.getHistory({
+      const query = {
         key,
         messageId: url.searchParams.get('messageId') || undefined,
         count: url.searchParams.get('count') ? Number(url.searchParams.get('count')) : undefined,
         reverseOrder: reverseParam === null ? true : reverseParam !== 'false',
         includeSeen: includeSeenParam === 'true',
-      });
-      ctx.sendJson(res, 200, data);
+      };
+      if (actor === 'foreground' && key !== sourceScope) {
+        // Keep foreground paging and seq: anchors without consuming another chat's pending wake.
+        const page = await ctx.qqChannel.prepareHistory({ ...query, staged: true });
+        page.close();
+        ctx.sendJson(res, 200, { ...page.payload, readOnly: true });
+      } else {
+        ctx.sendJson(res, 200, await ctx.qqChannel.getHistory(query));
+      }
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/send') {
@@ -253,6 +260,7 @@ export async function handleQQRoutes(
         ctx.sendJson(res, 400, { error: `不支持的发送参数：${unknownKeys.join(', ')}` });
         return true;
       }
+      const confirm = actor === 'foreground' ? ctx.scheduler?.textReceipt?.(String(body.key ?? '')) : undefined;
       const data = await ctx.qqChannel.sendMessage({
         key: String(body.key ?? ''),
         messages: body.messages,
@@ -261,6 +269,7 @@ export async function handleQQRoutes(
         atUserId: body.atUserId as string | number | null | undefined,
         autoAtReply: typeof body.autoAtReply === 'boolean' ? body.autoAtReply : undefined,
       });
+      confirm?.();
       ctx.sendJson(res, 200, data);
       return true;
     }

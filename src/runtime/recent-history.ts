@@ -63,6 +63,13 @@ function project(turn: Message[], origin: Origin, seen: Set<string>, compact: bo
     const result = results.get(call.id);
     if (!result) return false;
     const scope = String(call.arguments.key || origin.sourceScope);
+    // Deliberate recall belongs to this turn only, never to the next automatic context.
+    if (!isWeb && call.name.startsWith('memory_')) {
+      const { recallScope, scope, target } = call.arguments;
+      if ([recallScope, scope, target].some(key =>
+        typeof key === 'string' && /^(?:private|group):/.test(key) && key !== origin.sourceScope)) return false;
+    }
+    if (!isWeb && call.name === 'qq_get_conversation_history' && scope !== origin.sourceScope) return false;
     const block = result.content[0];
     const raw = block?.type === 'text' ? block.text : '';
     if (call.name === 'qq_get_conversation_history' && !result.isError) {
@@ -78,7 +85,8 @@ function project(turn: Message[], origin: Origin, seen: Set<string>, compact: bo
         const { key, messages, replyToMessageId, title, dueAt, inMinutes, targetKey } = call.arguments;
         const receipt = json(raw);
         if (receipt?.ok !== false && receipt?.started !== false) {
-          actions.push({ action: call.name, key, messages, replyToMessageId, title, dueAt, inMinutes, targetKey,
+          const ack = call.name === 'self_delegate' && receipt?.sentAck === true ? call.arguments.ack : undefined;
+          actions.push({ action: call.name, key, messages, replyToMessageId, title, dueAt, inMinutes, targetKey, ack,
             id: receipt?.id ?? receipt?.taskId });
         }
       }
@@ -91,7 +99,13 @@ function project(turn: Message[], origin: Origin, seen: Set<string>, compact: bo
     if (msg.role === 'assistant') {
       last = msg;
       const content = msg.content.filter(b => b.type === 'toolCall' ? keepCall(b) :
-        (!compact && (isWeb || b.type !== 'text' || msg.content.some(c => c.type === 'toolCall'))));
+        (!compact && (isWeb || b.type !== 'text' || msg.content.some(c => c.type === 'toolCall')))).map(b => {
+          if (b.type !== 'toolCall' || b.name !== 'self_delegate' || !b.arguments.ack) return b;
+          const receipt = kept.get(b.id)?.content[0];
+          if (receipt?.type === 'text' && json(receipt.text)?.sentAck === true) return b;
+          const { ack, ...args } = b.arguments;
+          return { ...b, arguments: args };
+        });
       if (content.some(b => b.type !== 'thinking')) out.push({ ...msg, content });
     } else if (msg.role === 'toolResult') {
       const result = kept.get(msg.toolCallId);
@@ -128,8 +142,8 @@ export function recentHistory(history: Message[], current: Origin, budget = 12 *
   let recent = 0;
   for (const turn of turns.reverse()) {
     const origin = (turn[0] as { origin?: Origin }).origin;
-    if (!origin || (current.trustTier === 'external' &&
-        (origin.trustTier !== 'external' || origin.sourceScope !== current.sourceScope))) continue;
+    if (!origin || ((current.trustTier === 'external' || /^(private|group):/.test(current.sourceScope)) &&
+        (origin.trustTier !== current.trustTier || origin.sourceScope !== current.sourceScope))) continue;
     const compact = recent >= 2;
     const visible = project(turn, origin, seen, compact);
     if (!visible.length) continue;

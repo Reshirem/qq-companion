@@ -206,7 +206,9 @@ export function detectTurnFlags(input: Pick<
     flags.push('error_stop');
   }
 
-  const quietQQ = input.trigger.startsWith('qq-') && stop === 'end_turn' && !input.errorText;
+  const reportedOnQQ = input.trigger === 'delegate' && input.toolCalls.some(t =>
+    t.name.startsWith('qq_send_') && !t.error && ['done', 'completed', 'success'].includes(t.status));
+  const quietQQ = (input.trigger.startsWith('qq-') || reportedOnQQ) && stop === 'end_turn' && !input.errorText;
   if (!quietQQ && input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && !text && !flags.includes('canceled')) {
     flags.push('empty_reply');
   }

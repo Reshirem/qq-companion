@@ -1,3 +1,4 @@
+import { summarizeFailures } from '../failure-review.ts';
 import { foregroundEvent } from '../foreground-event.ts';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -19,7 +20,7 @@ import {
   type TrustTier,
 } from '../brain.ts';
 import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage } from '../eval-store.ts';
-import { buildCarryoverPrompt, stripCompactionWrapper } from '../grok-acp.ts';
+import { buildCarryoverPrompt, shouldCarryOver, stripCompactionWrapper } from '../grok-acp.ts';
 import { ensureAgyBrainBundle, type ExtensionSkillLink, type McpServerEntry, type PluginGuardMode } from '../plugin-bundle.ts';
 
 export type AgyQuotaGroupId = 'gemini' | '3p';
@@ -795,7 +796,7 @@ export class AgyBrain extends EventEmitter implements BrainRuntime {
     const gitCommit = this.opts.getGitCommit?.() || this.opts.gitCommit || '';
     const roleHash = computeRoleHash(this.opts.systemPrompt);
     const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
-    const carryingSummary = trigger !== 'compact' && trustTier === 'trusted' && Boolean(this.pendingCarryover);
+    const carryingSummary = shouldCarryOver(this.pendingCarryover, options);
     const input = trigger === 'webui'
       ? foregroundEvent('webui.message', 'webui', trustTier, Date.now()) + '\n' + text
       : prompt;
@@ -988,7 +989,8 @@ export class AgyBrain extends EventEmitter implements BrainRuntime {
     if (errorText && stopReason === 'error') {
       throw new Error(errorText);
     }
-    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record };
+    const review = trigger === 'delegate' ? summarizeFailures(toolCalls, options.delegateReview) : undefined;
+    return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record, review };
   }
 
   async cancelTurn(): Promise<boolean> {

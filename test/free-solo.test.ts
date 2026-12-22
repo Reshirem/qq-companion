@@ -207,7 +207,9 @@ test('nested delegates inherit scope, join exactly once, resume their session an
           calls.push({ id, prompt, tier: options.trustTier, scope: env.LIFE_TARGET, session: p.sessionId });
           const text = prompt.includes('子任务回报') ? '汇总完成' :
             await new Promise<string>(resolve => release.set(id, resolve));
-          return { text, stopReason: 'end_turn' };
+          if (text === '任务失败') return { text: '', stopReason: 'error' };
+          const review = text === '乙的资料' ? {failedTools: ['read_image']} : undefined;
+          return { text, review, stopReason: 'end_turn' };
         },
       };
     },
@@ -242,6 +244,7 @@ test('nested delegates inherit scope, join exactly once, resume their session an
   assert.equal((await runner.waitForTask(parent))?.summary, '汇总完成');
   assert.match(calls.at(-1)!.prompt, /甲的资料/);
   assert.match(calls.at(-1)!.prompt, /乙的资料/);
+  assert.deepEqual(store.getDelegateTask(parent)?.review?.failedTools, ['read_image']);
   assert.deepEqual(reports, [parent]);
   assert.equal((await runner.startDelegate({ ...input, sourceScope: 'group:99999', resumeId: parent })).started, false);
   const next = await start({ resumeId: parent });
@@ -251,6 +254,12 @@ test('nested delegates inherit scope, join exactly once, resume their session an
   assert.equal((await runner.waitForTask(next))?.status, 'canceled');
   assert.equal((await runner.waitForTask(child))?.status, 'canceled');
   assert.deepEqual(reports, [parent]);
+  const failed = await start();
+  release.get(failed)!('任务失败');
+  const task = await runner.waitForTask(failed);
+  assert.equal(task?.status, 'failed');
+  assert.equal(task?.summary, '');
+  assert.match(task?.errorText ?? '', /error/);
 });
 
 test('external delegate listing, lookup and cancellation respect the original recipient and scope', async t => {

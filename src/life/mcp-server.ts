@@ -132,7 +132,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_delegate',
-    description: '委派后台子任务，可查证资料、读写本机、执行 PowerShell、只读查 QQ。QQ 回合调用前先用 qq_send_message 说明已接下并传 continueTurn=true。结果自动交还发起者，续做传 resumeId。',
+    description: '委派调查或本机操作，可执行 PowerShell、只读查 QQ。结果交还发起者，续做传 resumeId。上报自身缺陷用 evo_propose。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,7 +141,10 @@ const TOOLS: readonly McpToolDef[] = [
         engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
         model: { type: 'string' },
         cwd: { type: 'string' },
-        ...(origin === 'foreground' ? { notifyTargetKey: { type: 'string', description: '受信任回合可指定回报场合' } } : {}),
+        ...(origin === 'foreground' ? {
+          ack: { type: 'string', description: 'QQ 聊天先发给原场合的一句话，本轮已接话可省略' },
+          notifyTargetKey: { type: 'string', description: '控制台可指定回报场合' },
+        } : {}),
         resumeId: { type: 'integer', minimum: 0, description: '新任务填 0，续做才填旧编号' },
       },
       required: ['title', 'prompt'],
@@ -231,7 +234,7 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const result = await callApi('/api/life/delegates', { method: 'POST', body: args, timeoutMs: 30_000 });
     if (!result.started) throw Error(String(result.error));
     const { id, status, replyTarget } = result.task as Record<string, unknown>;
-    return { id, status, replyTarget };
+    return { id, status, replyTarget, acknowledged: result.acknowledged, sentAck: result.sentAck };
   }
   if (name === 'self_delegate_list') {
     if (args.cancel) return callApi('/api/life/delegates/cancel', { method: 'POST', body: { id: args.id } });
@@ -240,8 +243,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     if (args.waitSec) qs.set('waitSec', String(args.waitSec));
     const data = await callApi('/api/life/delegates?' + qs, { timeoutMs: 65_000 });
     const items = data.items as Array<Record<string, unknown>>;
-    return { items: items.map(({ id, title, status, parentTaskId, summary, errorText }) =>
+    return { items: items.map(({ id, title, status, parentTaskId, summary, errorText, review }) =>
       ({ id, title, status, parentTaskId: parentTaskId || undefined,
+        consumed: data.consumed || undefined,
+        review: data.consumed ? review : undefined,
         result: String(summary || errorText || '').slice(0, args.id ? 8000 : 160) })) };
   }
   throw new Error(`未知 life 工具：${name}`);

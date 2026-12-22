@@ -7,7 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createAssistantMessageEventStream, type AssistantMessage, type SystemMessage, type ToolResultMessage } from '@earendil-works/pi-ai';
-import { loadConfig } from '../src/config.ts';
+import { buildSystemPrompt, loadConfig } from '../src/config.ts';
 import type { SystemPromptBundle } from '../src/runtime/brain.ts';
 import { BrainManager, HotReloadCoordinator, mergeHotReloadTarget } from '../src/runtime/brain-manager.ts';
 import { AgyBrain, buildAgyTurnArgs, parseAgyModelsOutput, parseAgyStreamEvent, parseAgyUsageJson } from '../src/runtime/drivers/agy-brain.ts';
@@ -15,27 +15,27 @@ import { NativeApiBrain, pruneOldImages, resolvePiModelAndStream } from '../src/
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import { ensureTrustGuardScript, evaluateToolTrust, writeTurnTrustState } from '../src/runtime/trust-gate.ts';
 
-test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/core-writes in external turns, and always protects fixed boundaries', () => {
+test('Foreground delegates host tools while trusted solo keeps access and all slots protect fixed boundaries', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-trust-'));
   const wsDir = path.join(tmpDir, 'state', 'workspace');
   fs.mkdirSync(wsDir, { recursive: true });
   try {
     // 1. Pure function checks
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'trusted', toolName: 'pwsh' }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, slot: 'life-solo', trustTier: 'trusted', toolName: 'pwsh' }).allowed,
       true,
     );
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'src/app.ts' } }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, slot: 'life-solo', trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'src/app.ts' } }).allowed,
       true,
     );
     // Protected boundary files blocked even in trusted tier
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'src/supervisor.ts' } }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, slot: 'life-solo', trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'src/supervisor.ts' } }).allowed,
       false,
     );
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'state/identity-anchor.json' } }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, slot: 'life-solo', trustTier: 'trusted', toolName: 'write_file', toolInput: { path: 'state/identity-anchor.json' } }).allowed,
       false,
     );
     // External tier blocks shell, core file writes, sys_deploy, and trusted-only extensions, but allows evo_propose and scratch workspace writes
@@ -56,7 +56,7 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
       true,
     );
     assert.equal(
-      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, trustTier: 'external', toolName: 'write_file', toolInput: { path: path.join(wsDir, 'note.md') } }).allowed,
+      evaluateToolTrust({ rootDir: tmpDir, workspaceDir: wsDir, slot: 'life-solo', trustTier: 'external', toolName: 'write_file', toolInput: { path: path.join(wsDir, 'note.md') } }).allowed,
       true,
     );
     assert.equal(
@@ -91,7 +91,7 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
     assert.equal(runHook({ toolCall: { name: 'run_terminal_command', args: {} } }).decision, 'deny');
 
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't1', updatedAt: Date.now() }, 'foreground');
-    assert.deepEqual(runHook({ toolName: 'pwsh', toolInput: { command: 'dir' } }), {});
+    assert.match(runHook({ toolName: 'pwsh', toolInput: { command: 'dir' } }).reason ?? '', /self_delegate/);
     assert.equal(runHook({ toolName: 'write_file', toolInput: { file_path: path.join(tmpDir, 'src', 'supervisor.ts') } }).decision, 'deny');
 
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'external', turnId: 't2', updatedAt: Date.now() }, 'foreground');
@@ -218,21 +218,20 @@ test('TrustTier gate allows whole-machine access in trusted turns, blocks shell/
       }),
       {},
     );
-    // Relative write_file paths resolved against payload.cwd
-    assert.deepEqual(
-      runHook({ toolCall: { name: 'write_file', args: { Path: '../workspace/draft.md' } }, cwd: agyHomeCwd }),
-      {},
+    assert.equal(
+      runHook({ toolCall: { name: 'write_file', args: { Path: '../workspace/draft.md' } }, cwd: agyHomeCwd }).decision,
+      'deny',
     );
     assert.equal(
       runHook({ toolCall: { name: 'write_file', args: { Path: '../../src/app.ts' } }, cwd: agyHomeCwd }).decision,
       'deny',
     );
 
-    // 4b. Trusted tier allows Antigravity host tools & trusted extensions, but STILL protects fixed boundaries (incl. relative via cwd) and blocks built-in schedule
+    // Trusted foreground retains its MCP trust tier and delegates host actions.
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't3', updatedAt: Date.now() }, 'foreground');
-    assert.deepEqual(
-      runHook({ toolCall: { name: 'run_workflow', args: { Script: 'print(1)' } }, cwd: agyHomeCwd }),
-      {},
+    assert.equal(
+      runHook({ toolCall: { name: 'run_workflow', args: { Script: 'print(1)' } }, cwd: agyHomeCwd }).decision,
+      'deny',
     );
     assert.deepEqual(
       runHook({
@@ -619,9 +618,10 @@ rl.on('line', (line) => {
   });
 
   try {
-    const brain = new NativeApiBrain({
+    const makeBrain = (slot: string, noTools = false) => new NativeApiBrain({
       rootDir: tmpDir,
-      slot: 'native-test',
+      slot, noTools,
+      trustedExtensionIds: slot === 'delegate-42' ? ['pic'] : [],
       getProvider: (id) => cfg.llmProviders.providers.find((p) => p.id === id),
       providerId: 'mock',
       model: 'mock-gpt',
@@ -693,6 +693,7 @@ rl.on('line', (line) => {
       },
     });
 
+    const brain = makeBrain('life-solo');
     const streamedText: string[] = [];
     const streamedThinking: string[] = [];
     brain.on('text_delta', (e: { text: string }) => streamedText.push(e.text));
@@ -742,6 +743,28 @@ rl.on('line', (line) => {
     );
 
     brain.stop();
+
+    for (const [slot, tier, noTools] of [
+      ['foreground', 'trusted', false], ['foreground', 'external', false],
+      ['delegate-42', 'external', false], ['delegate-42', 'trusted', true],
+    ] as const) {
+      const next = makeBrain(slot, noTools);
+      fs.rmSync(path.join(tmpDir, 'hello.txt'), { force: true });
+      try {
+        step = 0;
+        seenToolLists.length = 0;
+        await next.start();
+        await next.sendPrompt('写个文件', { trigger: slot === 'foreground' ? 'webui' : 'delegate', trustTier: tier });
+        const canOperate = slot === 'delegate-42' && !noTools;
+        assert.equal(fs.existsSync(path.join(tmpDir, 'hello.txt')), canOperate, slot + '/' + tier);
+        for (const name of ['shell_pwsh', 'file_read', 'file_write', 'file_edit']) {
+          assert.equal(seenToolLists[0]?.includes(name), canOperate, name + ' in ' + slot + '/' + tier);
+        }
+        assert.equal(seenToolLists[0]?.includes('fetch_pic'), slot === 'foreground');
+      } finally {
+        next.stop();
+      }
+    }
   } finally {
     evalStore.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -898,15 +921,17 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const server = path.join(rootDir, 'qq.mjs');
   fs.writeFileSync(server, `
     import readline from 'node:readline';
-    const tools = ['qq_get_conversation_history','qq_send_message','qq_send_image','evo_propose'].map(name => ({
-      name, description: name, inputSchema: { type:'object',properties: {key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
+    const tools = ['qq_get_conversation_history','qq_send_message','qq_send_image','evo_propose','self_delegate','self_delegate_list'].map(name => ({
+      name, description: name, inputSchema: { type:'object',properties: {id:{type:'number'},key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
     }));
     for await (const line of readline.createInterface({input:process.stdin})) {
       if (!line.trim()) continue;
       const {id,method,params} = JSON.parse(line);
       if (id == null) continue;
       const result = method === 'tools/list' ? { tools } : method === 'tools/call'
-        ? { isError: params.arguments.messages === 'bad', content: [{type:'text',text:'receipt'}] }
+        ? { isError: params.arguments.messages === 'bad', content: [{type:'text',text:params.name === 'self_delegate'
+          ? JSON.stringify({id:17,replyTarget:params.arguments.key,acknowledged:true})
+          : params.name === 'self_delegate_list' ? JSON.stringify({items:[{id:17,status:'completed',review:{failedTools:['qq_send_image']}}]}) : 'receipt'}] }
         : {protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'mock-qq',version:'1'}};
       console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
     }
@@ -914,20 +939,43 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const store = new EvalStore(':memory:');
   const inputs: string[] = [];
   let action = 'private';
+  let steps: string[] = [];
+  const toolSets: string[][] = [];
   const scope = 'group:12345';
-  const brain = new NativeApiBrain({
+  const bundle = buildSystemPrompt(rootDir, { ...loadConfig(rootDir), activeRole: '' },
+    { corePromptRootDir: path.resolve(import.meta.dirname, '..') });
+  assert.ok(bundle.coreBytes > 0 && !bundle.coreOverBudget);
+  const options: ConstructorParameters<typeof NativeApiBrain>[0] = {
     rootDir, slot: 'foreground', providerId: 'mock', model: 'm', reasoningEffort: 'none',
-    roleName: '测试', systemPrompt: 'test', coreBytes: 4, roleBytes: 0, coreOverBudget: false,
+    roleName: '测试', systemPrompt: bundle.prompt, coreBytes: bundle.coreBytes, roleBytes: 0, coreOverBudget: false,
     getProvider: () => ({ id: 'mock', name: 'test', preset: 'custom', wireApi: 'openai-responses',
       baseUrl:'http://127.0.0.1:9999/v1', systemOneUrl:'', apiKey:'test-only-key', apiKeyEnv:'' }),
     evalStore: store, mcpServers: { qq: { command: process.execPath, args: [server], env: {} } },
     streamFn: (model, context) => {
       inputs.push(JSON.stringify(context.messages));
+      const available = new Set<string>();
+      for (const m of context.messages) {
+        if (m.role !== 'system') continue;
+        for (const tool of m.toolsRemoved ?? []) available.delete(tool.name);
+        for (const tool of m.toolsAdded ?? []) available.add(tool.name);
+      }
+      toolSets.push([...available]);
       const stream = createAssistantMessageEventStream();
-      const send = ['send','bad','continue','image','fail1','fail2','report','propose'].includes(action);
+      const tools: Record<string,string> = {
+        send:'qq_send_message', bad:'qq_send_message', continue:'qq_send_message', report:'qq_send_message',
+        image:'qq_send_image', fail1:'qq_send_image', fail2:'qq_send_image',
+        propose:'evo_propose', badProposal:'evo_propose', delegate:'self_delegate',
+        shellError:'shell_pwsh', shellOk:'shell_pwsh',
+        list:'self_delegate_list', pull:'self_delegate_list',
+      };
+      const send = tools[action];
       const content: AssistantMessage['content'] = send
-        ? [{type:'toolCall', id:'call_'+inputs.length, name:action === 'propose' ? 'evo_propose' : action === 'image' || action.startsWith('fail') ? 'qq_send_image' : 'qq_send_message',
-            arguments:{key:scope, messages:action.startsWith('fail') ? 'bad' : action, continueTurn:action==='continue'}}]
+        ? [{type:'toolCall', id:'call_'+inputs.length, name:send, arguments:send === 'shell_pwsh' ? {
+            command: action === 'shellError' ? 'Write-Output "anonymous-probe"; exit 7' : 'Write-Output "recovered"',
+          } : {
+            ...(action === 'pull' ? {id:17} : {}), key:scope, continueTurn:action==='continue',
+            messages:action.startsWith('fail') || action === 'badProposal' ? 'bad' : action,
+          }}]
         : [{type:'text',text:action}];
       const message: AssistantMessage = {
         role:'assistant', content, api:model.api, model:model.id, provider:model.provider,
@@ -935,14 +983,15 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
         usage:{input:80,cacheRead:20,cacheWrite:0,output:4,totalTokens:104,
           cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
       };
-      action = ({bad:'send', fail1:'fail2', fail2:'report', report:'propose'} as Record<string,string>)[action] || 'done';
+      action = steps.shift() ?? (({bad:'send', fail1:'fail2', fail2:'report', report:'propose'} as Record<string,string>)[action] || 'done');
       queueMicrotask(() => {
         stream.push({type:'start',partial:message});
         stream.push({type:'done',reason:send?'toolUse':'stop',message});
       });
       return stream;
     },
-  });
+  };
+  const brain = new NativeApiBrain(options);
   t.after(() => { brain.stop(); store.close(); fs.rmSync(rootDir,{ recursive:true, force:true }); });
   await brain.start();
   await brain.sendPrompt('private-marker');
@@ -957,6 +1006,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   assert.equal(result.record?.usage.requests?.calls,1);
   assert.equal(result.record?.usage.requests?.firstInput,100);
   assert.equal(result.record?.usage.requests?.prefetchBytes,16);
+  assert.equal(result.record?.usage.requests?.promptBytes, bundle.coreBytes);
   assert.ok(!result.record?.flags.includes('empty_reply'));
   assert.doesNotMatch(inputs[1],/private-marker/);
   const wire = JSON.parse(inputs[1]);
@@ -1005,6 +1055,63 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   await wake();
   assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
   await brain.start({ resetSession: true });
+  const invoke = async (actions: string[], report?: object) => {
+    [action, ...steps] = actions;
+    const res = report ? await brain.sendPrompt(JSON.stringify({ event:'delegate.result', scope, ...report }), {
+      trigger:'delegate', trustTier:'external', sourceScope:scope, delegateReview:report,
+    }) : await wake();
+    if (report && actions[0] === 'send') assert.ok(!res.record!.flags.includes('empty_reply'));
+    return res.record!.toolCalls.filter(c => c.name !== 'qq_get_conversation_history').map(c => [c.name,c.status]);
+  };
+  await t.test('one unresolved failure allows a private decision and a failed proposal can be corrected', async () => {
+    assert.deepEqual(await invoke(['fail1','send','badProposal','propose']), [
+      ['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','failed'],['evo_propose','done'],
+    ]);
+    assert.deepEqual(toolSets.at(-1), ['evo_propose']);
+    assert.match(inputs.at(-1)!, /内部复盘/);
+    assert.deepEqual(await invoke(['badProposal','send','propose']), [
+      ['evo_propose','failed'],['qq_send_message','done'],['evo_propose','done'],
+    ]);
+    assert.deepEqual(await invoke(['fail1','propose','send']), [
+      ['qq_send_image','failed'],['evo_propose','done'],['qq_send_message','done'],
+    ]);
+    assert.deepEqual(await invoke(['propose','fail1','send','propose']), [
+      ['evo_propose','done'],['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','done'],
+    ]);
+    assert.deepEqual(await invoke(['fail1','image']), [['qq_send_image','failed'],['qq_send_image','done']]);
+    assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
+  });
+  await t.test('defer a decision until the matching delegate report, even after reset', async () => {
+    assert.deepEqual(await invoke(['fail1','delegate','done','propose']), [
+      ['qq_send_image','failed'],['self_delegate','done'],
+    ]);
+    assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
+    await brain.start({resetSession:true});
+    assert.deepEqual(await invoke(['list','done','propose']), [['self_delegate_list','done']]);
+    assert.deepEqual(await invoke(['delegate','pull','done','propose']), [
+      ['self_delegate','done'],['self_delegate_list','done'],['evo_propose','done'],
+    ]);
+    const report = {id:17, status:'completed', failedTools:['qq_send_image'], result:'原图不可用'};
+    assert.deepEqual(await invoke(['send','propose'],report), [
+      ['qq_send_message','done'], ['evo_propose','done'],
+    ]);
+    assert.deepEqual(toolSets.at(-1), ['evo_propose']);
+    assert.match(inputs.at(-1)!, /原图不可用/);
+    assert.match(inputs.at(-1)!, /内部复盘/);
+    assert.deepEqual(await invoke(['pull','done','propose']), [['self_delegate_list','done']]);
+    assert.deepEqual(await invoke(['delegate','fail1','send','propose']), [
+      ['self_delegate','done'],['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','done'],
+    ]);
+    assert.deepEqual(await invoke(['delegate','done','propose'], report), [['self_delegate','done']]);
+    assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
+    assert.deepEqual(await invoke(['done','propose'],{ ...report, proposed:true }), []);
+    assert.deepEqual(await invoke(['done','propose'],{ ...report, failedTools:[] }), []);
+    assert.deepEqual(await invoke(['done','done'],{ ...report, status:'failed' }), []);
+    assert.match(inputs.at(-1)!, /内部复盘/);
+    assert.deepEqual(await invoke(['done','propose']), []);
+    assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
+  });
+  await brain.start({resetSession:true});
   const replay = async (target: string, rows: object[], answer: string) => {
     action = answer;
     await brain.sendPrompt('unavailable', {
@@ -1025,6 +1132,14 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   await replay(scope, [quoted], 'send');
   const otherWire = await replay('group:67890', [msg(1, '别处原话')], '未发送草稿');
   assert.doesNotMatch(otherWire, /外部原话/);
+  await t.test('owner QQ selects its own recent history even with a shared console summary', async () => {
+    brain.setPendingCarryover('全局接续材料');
+    action = 'done';
+    await brain.sendPrompt('号主当前问题', {sourceScope:'private:10101', trigger:'qq-p1', trustTier:'trusted'});
+    assert.doesNotMatch(inputs.at(-1)!,/外部原话|别处原话|全局接续材料/);
+    assert.equal(brain.getPendingCarryover(),'全局接续材料');
+    brain.setPendingCarryover('');
+  });
   const a = await replay(scope, [quoted, msg(2, '下句')], '未发送草稿');
   assert.equal(a.match(/外部原话/g)?.length, 1);
   assert.doesNotMatch(a, /别处原话|独立分享念头/);
@@ -1044,4 +1159,38 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   await brain.compact('');
   const postCompact = await replay(scope, [msg(6, '新开始')], '静默');
   assert.doesNotMatch(postCompact, /各场合已分别整理|自己的近况|外部原话/);
+  await t.test('delegate evidence survives disabled eval and a subsequent retry', async () => {
+    const worker = new NativeApiBrain({...options, slot:'delegate-21', evalStore:undefined});
+    try {
+      await worker.start();
+      const opts = {trigger:'delegate', sourceScope:scope, trustTier:'external'} as const;
+      action = 'fail1';
+      steps = ['done'];
+      const failed = await worker.sendPrompt('查证',opts);
+      assert.equal(failed.record, null);
+      assert.deepEqual(failed.review, {failedTools:['qq_send_image'], proposed:false});
+      action = 'image';
+      const retry = await worker.sendPrompt('重试',{...opts,delegateReview:failed.review});
+      assert.deepEqual(retry.review, {failedTools:[], proposed:false});
+      if (process.platform === 'win32') {
+        let yielded = false;
+        let responsive = false;
+        worker.once('tool_call', () => setImmediate(() => { yielded = true; }));
+        worker.once('tool_update', () => { responsive = yielded; });
+        action = 'shellError';
+        const command = await worker.sendPrompt('检查命令退出状态',opts);
+        assert.deepEqual(command.review?.failedTools, ['shell_pwsh']);
+        const last = JSON.parse(inputs.at(-1)!).at(-1);
+        assert.equal(last.isError, true);
+        assert.deepEqual(JSON.parse(last.content[0].text), {code:7, output:'anonymous-probe'});
+        assert.equal(responsive, true, 'delegate shell execution must leave the event loop available');
+        action = 'shellOk';
+        const success = await worker.sendPrompt('重试命令',{...opts, delegateReview:command.review});
+        assert.deepEqual(success.review?.failedTools, []);
+        assert.equal(JSON.parse(inputs.at(-1)!).at(-1).isError, false);
+      }
+    } finally {
+      worker.stop();
+    }
+  });
 });

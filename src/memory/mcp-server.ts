@@ -10,26 +10,31 @@ const ACTOR = process.env.LIFE_MCP_ACTOR || 'foreground';
 const origin = process.env.LIFE_ORIGIN || ACTOR;
 const callCompanionApi = createCompanionApiClient(ROOT);
 
+const readScopes = {
+  scope: { type: 'string', description: 'QQ 默认本场合，外部跨场合用 recallScope' },
+  ...(origin === 'foreground' ? {
+    recallScope: { type: 'string', description: '主动回想指定会话 group:群号 或 private:QQ号' },
+  } : {}),
+};
+
 const TOOLS: readonly McpToolDef[] = [
   {
     name: 'memory_index',
-    description: '列出长期记忆活页纸目录（self/scopes/people/diary）；传 scope 仅看当前场合可见笔记。',
+    description: '列出长期记忆目录。',
     inputSchema: {
       type: 'object',
-      properties: {
-        scope: { type: 'string', description: '可选：self / group:<群号> / private:<QQ号>' },
-      },
+      properties: readScopes,
       additionalProperties: false,
     },
   },
   {
     name: 'memory_read',
-    description: '读取整页长期记忆；读 person:<QQ号> 时建议带当前 scope 防跨群串台。',
+    description: '读取会话、人物笔记或月记。',
     inputSchema: {
       type: 'object',
       properties: {
         target: { type: 'string', description: 'self / group:<群号> / private:<QQ号> / person:<QQ号> / diary:<YYYY-MM>' },
-        scope: { type: 'string', description: '可选作用域过滤' },
+        ...readScopes,
       },
       required: ['target'],
       additionalProperties: false,
@@ -37,12 +42,12 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'memory_search',
-    description: '关键词检索长期记忆与月记；群聊/私聊建议传 scope 防跨场合串台。',
+    description: '检索长期记忆与月记。',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 400, description: '关键词（空格分词）' },
-        scope: { type: 'string', description: '可选作用域过滤' },
+        ...readScopes,
         kind: { type: 'string', enum: ['self', 'scope', 'person', 'diary'] },
         limit: { type: 'integer', minimum: 1, maximum: 30 },
       },
@@ -85,8 +90,13 @@ async function callApi(apiPath: string, opts: { method?: string; body?: unknown 
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (name === 'memory_index') {
-    const qs = args.scope ? `?scope=${encodeURIComponent(String(args.scope))}` : '';
-    return await callApi(`/api/memory/index${qs}`);
+    const qs = new URLSearchParams();
+    if (args.scope) qs.set('scope', String(args.scope));
+    if (args.recallScope !== undefined) {
+      if (typeof args.recallScope !== 'string') throw new Error('请指定单个回想场合');
+      qs.set('recallScope', args.recallScope);
+    }
+    return await callApi(`/api/memory/index?${qs}`);
   }
   if (name === 'memory_read') {
     return await callApi('/api/memory/read', { method: 'POST', body: args });

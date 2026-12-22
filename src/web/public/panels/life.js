@@ -63,6 +63,48 @@ function MemoryModelPicker({ value, onChange, providerId, brain, available }) {
     refresh=${url ? () => setRevision(r => r + 1) : null} />`;
 }
 
+function contactFields(auto) {
+  return {
+    proactiveMode: auto.proactiveMode || 'rules',
+    proactiveAllowPrivate: auto.proactiveAllowPrivate !== false,
+    proactiveAllowGroups: (auto.proactiveAllowGroups || []).join(', '),
+    proactiveCooldownMin: auto.proactiveCooldownMin ?? 180,
+    maxDailyProactivePerKey: auto.maxDailyProactivePerKey ?? 2,
+    requireReplyBeforeFollowup: auto.requireReplyBeforeFollowup !== false,
+  };
+}
+
+export function ContactSettings({ values, active, onChange }) {
+  const rules = values.proactiveMode === 'rules';
+  return html`
+    <label>联系策略
+      <select value=${values.proactiveMode} onChange=${e => onChange({ proactiveMode: e.target.value })}>
+        <option value="autonomous">自主联系</option>
+        <option value="rules">按规则联系</option>
+      </select>
+    </label>
+    <div class="msg-meta" aria-live="polite">
+      当前${active === 'autonomous' ? '由角色自主联系' : '按规则联系'}${active !== values.proactiveMode && '，保存后切换'}。只在 QQ 通道允许的会话中联系。
+    </div>
+    ${!rules ? html`<div class="msg-meta">由角色自行决定何时联系谁。原有规则会保留，切回后生效。</div>` : html`
+      <label class="msg-meta">
+        <input type="checkbox" checked=${values.proactiveAllowPrivate} onChange=${e => onChange({ proactiveAllowPrivate: e.target.checked })} />
+        允许主动私聊
+      </label>
+      <label>允许主动开话题的群号（逗号分隔）
+        <input value=${values.proactiveAllowGroups} onInput=${e => onChange({ proactiveAllowGroups: e.target.value })} placeholder="留空表示不主动联系群聊" />
+      </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>单会话冷却（分钟）<input type="number" min="5" max="1440" value=${values.proactiveCooldownMin} onInput=${e => onChange({ proactiveCooldownMin: e.target.value })} /></label>
+        <label>单会话每日上限<input type="number" min="1" max="20" value=${values.maxDailyProactivePerKey} onInput=${e => onChange({ maxDailyProactivePerKey: e.target.value })} /></label>
+      </div>
+      <label class="msg-meta">
+        <input type="checkbox" checked=${values.requireReplyBeforeFollowup} onChange=${e => onChange({ requireReplyBeforeFollowup: e.target.checked })} />
+        等待对方回应后再主动联系
+      </label>`}
+  `;
+}
+
 export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
@@ -77,10 +119,7 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const delCfg = statusData?.config?.brain?.delegate || null;
   const memoryBrain = delCfg?.model ? delCfg : fgCfg;
 
-  const [allowPrivate, setAllowPrivate] = useState(auto.proactiveAllowPrivate !== false);
-  const [allowGroups, setAllowGroups] = useState((auto.proactiveAllowGroups || []).join(', '));
-  const [cooldownMin, setCooldownMin] = useState(auto.proactiveCooldownMin ?? 180);
-  const [maxDaily, setMaxDaily] = useState(auto.maxDailyProactivePerKey ?? 2);
+  const [contact, setContact] = useState(() => contactFields(auto));
 
   const [memEnabled, setMemEnabled] = useState(Boolean(memCfg.enabled));
   const [memTime, setMemTime] = useState(memCfg.time || '04:00');
@@ -95,10 +134,7 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [delEffort, setDelEffort] = useState(delCfg?.reasoningEffort || 'medium');
 
   useEffect(() => {
-    setAllowPrivate(auto.proactiveAllowPrivate !== false);
-    setAllowGroups((auto.proactiveAllowGroups || []).join(', '));
-    setCooldownMin(auto.proactiveCooldownMin ?? 180);
-    setMaxDaily(auto.maxDailyProactivePerKey ?? 2);
+    setContact(contactFields(auto));
     setMemEnabled(Boolean(memCfg.enabled));
     setMemTime(memCfg.time || '04:00');
     setMemProviderId(memCfg.providerId || '');
@@ -172,12 +208,7 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
     try {
       await apiFetch('/api/life/config', {
         method: 'POST',
-        body: view === 'rhythm' ? {
-          proactiveAllowPrivate: allowPrivate,
-          proactiveAllowGroups: allowGroups,
-          proactiveCooldownMin: Number(cooldownMin),
-          maxDailyProactivePerKey: Number(maxDaily),
-        } : {
+        body: view === 'rhythm' ? (contact.proactiveMode === 'rules' ? contact : { proactiveMode: 'autonomous' }) : {
           routines: {
             memory_consolidate: {
               enabled: memEnabled,
@@ -313,17 +344,8 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
         <div class="card">
           <h3>主动联系</h3>
           <div style="display:grid;gap:8px">
-            <label class="msg-meta">
-              <input type="checkbox" checked=${allowPrivate} onChange=${(e) => setAllowPrivate(e.target.checked)} />
-              允许主动找号主私聊分享
-            </label>
-            <label>允许主动开话题的群号（逗号分隔）
-              <input value=${allowGroups} onInput=${(e) => setAllowGroups(e.target.value)} placeholder="留空表示仅号主私聊" />
-            </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <label>单会话主动冷却 (分)<input type="number" min="5" max="1440" value=${cooldownMin} onInput=${(e) => setCooldownMin(e.target.value)} /></label>
-              <label>单会话每日上限<input type="number" min="1" max="20" value=${maxDaily} onInput=${(e) => setMaxDaily(e.target.value)} /></label>
-            </div>
+            <${ContactSettings} active=${auto.proactiveMode || 'rules'} values=${contact}
+              onChange=${patch => setContact(prev => ({ ...prev, ...patch }))} />
             <button class="btn primary" disabled=${busy} onClick=${saveLifeConfig}>保存联系设置</button>
           </div>
         </div>`}

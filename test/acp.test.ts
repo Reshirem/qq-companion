@@ -22,7 +22,7 @@ import {
   syncManagedGrokModelConfig,
   syncSessionSummaryModel,
 } from '../src/runtime/grok-acp.ts';
-import { ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
+import { ensureAgyBrainBundle, ensureGrokPluginBundle } from '../src/runtime/plugin-bundle.ts';
 import { writeTurnTrustState } from '../src/runtime/trust-gate.ts';
 
 test('extractAcpUsage reads nested _meta.usage and handles missing fields', () => {
@@ -177,7 +177,7 @@ rl.on('line', (line) => {
   assert.equal(readPrompt(), qq);
 });
 
-test('Plugin trust guard allows whole-machine access in trusted turns and confines external turns to scratch workspace', () => {
+test('Grok foreground sends local operations through self_delegate for either trust tier', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-guard-'));
   try {
     const { workspaceDir } = ensureGrokPluginBundle({ rootDir: tmpDir, slot: 'foreground' });
@@ -191,21 +191,19 @@ test('Plugin trust guard allows whole-machine access in trusted turns and confin
       return JSON.parse(res.stdout.trim()) as { decision?: string; reason?: string };
     };
 
-    // Trusted turn: full host shell & repo writes allowed, fixed boundaries still protected
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'trusted', turnId: 't1', updatedAt: Date.now() }, 'foreground');
-    assert.deepEqual(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }), {});
-    assert.deepEqual(runGuard({ toolName: 'write', toolInput: { file_path: path.join(tmpDir, 'src', 'app.ts') } }), {});
+    assert.match(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).reason ?? '', /self_delegate/);
+    assert.equal(runGuard({ toolName: 'write', toolInput: { file_path: path.join(tmpDir, 'src', 'app.ts') } }).decision, 'deny');
+    assert.equal(runGuard({ toolName: 'read_file', toolInput: { path: 'package.json' } }).decision, 'deny');
+    assert.deepEqual(runGuard({ toolName: 'life__self_delegate' }), {});
     assert.equal(runGuard({ toolName: 'write', toolInput: { file_path: path.join(tmpDir, 'src', 'supervisor.ts') } }).decision, 'deny');
     assert.equal(runGuard({ toolName: 'scheduler_create', toolInput: { interval: '1d', prompt: 'x' } }).decision, 'deny');
 
-    // External turn: shell / monitor / core writes blocked, scratch workspace writes allowed
     writeTurnTrustState(tmpDir, { actor: 'foreground', trustTier: 'external', turnId: 't2', updatedAt: Date.now() }, 'foreground');
     assert.equal(runGuard({ toolName: 'run_terminal_command', toolInput: { command: 'dir' } }).decision, 'deny');
     assert.equal(runGuard({ toolName: 'monitor', toolInput: { command: 'tail -f x' } }).decision, 'deny');
-    assert.deepEqual(
-      runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(workspaceDir, 'draft.txt') } }),
-      {},
-    );
+    assert.equal(runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(workspaceDir, 'draft.txt') } }).decision, 'deny');
+    assert.deepEqual(runGuard({ toolName: 'life__self_delegate' }), {});
     assert.equal(
       runGuard({ toolName: 'search_replace', toolInput: { file_path: path.join(tmpDir, 'config.json') } }).decision,
       'deny',
@@ -213,6 +211,49 @@ test('Plugin trust guard allows whole-machine access in trusted turns and confin
     assert.equal(runGuard({ toolName: 'apply_patch', toolInput: {} }).decision, 'deny');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Agy and Grok use delegate host tools without promoting external MCP calls or disabling fixed boundaries', t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-slot-'));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  for (const engine of ['agy', 'grok']) {
+    const slot = engine === 'agy' ? 'delegate-1' : 'delegate-2';
+    const opts = { rootDir, slot, trustedExtensionIds: ['desktop'] };
+    const config = engine === 'agy'
+      ? path.join(ensureAgyBrainBundle({ ...opts, systemPrompt: '', mcpServers: {} }).pluginDir, 'hooks.json')
+      : path.join(ensureGrokPluginBundle(opts).pluginDir, 'hooks', 'hooks.json');
+    const command = JSON.parse(fs.readFileSync(config, 'utf8')).hooks.PreToolUse[0].hooks[0].command;
+    const script = command.match(/^"[^"]+" "(.+)"$/)?.[1];
+    assert.ok(script);
+    const invoke = (toolName: string, args: Record<string, string> = {}) => {
+      const payload = engine === 'agy' ? { toolCall: { name: toolName, args } } : { toolName, toolInput: args };
+      const result = spawnSync(process.execPath, [script], { cwd: rootDir, encoding: 'utf8', input: JSON.stringify(payload), windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const state = { actor: slot, trustTier: 'external' as const, turnId: 'turn', updatedAt: Date.now() };
+    assert.equal(invoke('run_command').decision, 'deny');
+    writeTurnTrustState(rootDir, { ...state, actor: 'foreground' }, slot);
+    assert.equal(invoke('run_command').decision, 'deny');
+    writeTurnTrustState(rootDir, state, slot);
+    assert.deepEqual(invoke(engine === 'agy' ? 'run_command' : 'run_terminal_command'), {});
+    assert.deepEqual(invoke('write_file', { Path: 'notes.txt' }), {});
+    assert.deepEqual(invoke('system__evo_propose'), {});
+    assert.equal(invoke('system__sys_deploy').decision, 'deny');
+    assert.equal(invoke('call_mcp_tool', { ServerName: 'desktop', ToolName: 'click' }).decision, 'deny');
+    assert.equal(invoke('desktop__write_file', { Path: 'notes.txt' }).decision, 'deny');
+    assert.equal(invoke('write_file', { Path: 'src/supervisor.ts' }).decision, 'deny');
+    assert.equal(invoke('edit_file', { Path: 'state/identity-anchor.json' }).decision, 'deny');
+    assert.equal(invoke('replace_file_content', { TargetFile: 'src/supervisor.ts' }).decision, 'deny');
+    assert.equal(invoke('apply_patch').decision, 'deny');
+    assert.equal(invoke('schedule').decision, 'deny');
+    writeTurnTrustState(rootDir, { ...state, noTools: true }, slot);
+    assert.equal(invoke('run_command').decision, 'deny');
+    assert.equal(invoke('life__self_delegate').decision, 'deny');
+    const invalid = spawnSync(process.execPath, [script], { cwd: rootDir, encoding: 'utf8', input: '{', windowsHide: true });
+    assert.equal(invalid.status, 0);
+    assert.equal(JSON.parse(invalid.stdout).decision, 'deny');
   }
 });
 

@@ -31,6 +31,8 @@ export interface ModelMessageView {
   userId: string;
   sender: string;
   text: string;
+  textTruncated?: boolean;
+  textLength?: number;
   time: number;
   isSelf?: boolean;
   isOwner?: boolean;
@@ -171,14 +173,16 @@ export function formatRawMessageForModel(
   const extracted = extractSegmentsSummary(raw.message);
   const { cards } = extractCardsFromSegments(raw.message);
   const forwardIds = extractForwardIds(raw.message);
-  const limit = opts.maxTextChars ?? 1000;
-  const text = extracted.text.length > limit ? `${extracted.text.slice(0, limit)}…` : extracted.text;
+  const limit = opts.maxTextChars ?? 8_000;
+  const chars = extracted.text.length > limit ? Array.from(extracted.text) : undefined;
+  const clipped = chars && chars.length > limit;
   const time = normalizeEpochMs(raw.time);
   const view: ModelMessageView = {
     messageId: raw.message_id != null ? `id:${String(raw.message_id)}` : '',
     userId,
     sender,
-    text,
+    text: clipped ? chars.slice(0, limit).join('') + '…' : extracted.text,
+    ...(clipped ? { textTruncated: true, textLength: chars.length } : {}),
     time,
     isSelf: Boolean(opts.selfId && userId === opts.selfId),
     isOwner: Boolean(opts.ownerQQ && userId === opts.ownerQQ),
