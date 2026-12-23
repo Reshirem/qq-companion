@@ -224,6 +224,7 @@ const scheduler = new AttentionScheduler({
     if (!DRY_RUN) saveRuntimeState(ROOT, { sleeping });
   },
   onLifeChange: () => lifeRunner.emitStatus(),
+  onDrawingChange: () => lifeRunner.drawingChanged(),
   onActivity: () => evolutionRunner.notifyNewActivity(),
 });
 
@@ -243,6 +244,12 @@ const lifeRunner = new LifeRunner({
   foregroundBusy: () => {
     const s = scheduler.getStatus();
     return runtime.getStatus().state === 'busy' || s.flushing || (!s.sleeping && s.pendingCount > 0);
+  },
+  readDrawingReference: async (task, ref, signal) => {
+    signal.throwIfAborted();
+    return ref.startsWith('qqimg:')
+      ? mediaService.drawingReference(task.sourceScope!, ref, task.drawing!.account)
+      : mediaService.readArtwork(ref);
   },
   onDelegateFinished: (task) => scheduler.enqueueDelegateCompletion(task),
 });

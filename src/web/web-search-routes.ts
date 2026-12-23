@@ -1,12 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { saveConfig, type CompanionConfig, type WebSearchConfig } from '../config.ts';
 import type { WebSearchService } from '../web-search/service.ts';
+import { readPublicImage } from '../media/public-image.ts';
+import { normalizeImageForModel } from '../media/normalize.ts';
 
 export interface WebSearchRouteContext {
   rootDir: string;
   getConfig: () => CompanionConfig;
   setConfig: (next: CompanionConfig) => void;
   webSearch?: WebSearchService;
+  getSecrets?: () => readonly string[];
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 }
@@ -127,6 +130,15 @@ export async function handleWebSearchRoutes(
 
   if (req.method === 'POST' && pathname === '/api/web/fetch') {
     const body = await ctx.readJsonBody(req);
+    if (body.image === true) {
+      const { enabled, timeoutMs } = ctx.getConfig().webSearch;
+      if (!enabled) throw Error('联网查资料未启用');
+      const bytes = await readPublicImage(String(body.url ?? ''), {secrets:ctx.getSecrets?.(),timeoutMs});
+      const image = await normalizeImageForModel(bytes,'image/png');
+      if (!image.ok || !image.buffer) throw Error('网络参考图预览失败');
+      ctx.sendJson(res,200,{ ok:true, image:{data:image.buffer.toString('base64'),mimeType:image.mimeType} });
+      return true;
+    }
     const result = await ctx.webSearch.fetchPage({
       url: String(body.url ?? ''),
       maxChars: body.maxChars != null ? Number(body.maxChars) : undefined,

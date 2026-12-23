@@ -28,6 +28,7 @@ import {
   type LifeStore,
 } from '../life/store.ts';
 import type { QQChannel } from '../qq/channel.ts';
+import type { QQMediaService } from '../qq/media-service.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import type { AttentionScheduler } from '../scheduler/attention.ts';
 
@@ -42,6 +43,7 @@ export interface LifeRouteContext {
   lifeStore?: LifeStore;
   lifeRunner?: LifeRunner;
   qqChannel?: QQChannel;
+  mediaService?: QQMediaService;
   scheduler?: AttentionScheduler;
   onLifeChange?: () => void;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
@@ -164,7 +166,7 @@ export async function handleLifeRoutes(
   const { actor, trustTier, sourceScope: source, parentTaskId, replyTarget } = resolveRequestTrust(req, ctx.scheduler);
   const external = trustTier === 'external';
   if (external && !['/api/life/state', '/api/life/intents', '/api/life/intents/update', '/api/life/thoughts',
-    '/api/life/thoughts/resolve', '/api/life/delegates', '/api/life/delegates/cancel'].includes(pathname)) {
+    '/api/life/thoughts/resolve', '/api/life/drawings', '/api/life/delegates', '/api/life/delegates/cancel'].includes(pathname)) {
     ctx.sendJson(res, 403, { error: '当前场合不可访问私人生活' });
     return true;
   }
@@ -180,7 +182,10 @@ export async function handleLifeRoutes(
   }
   const background = !['foreground', 'webui'].includes(actor);
   const scoped = actor !== 'webui' && (background || external);
-  const canAccess = (task: DelegateTaskRow | null) => task && (!scoped ||
+  const currentAccount = (task: DelegateTaskRow) => actor === 'webui' || !task.drawing ||
+    ((!task.drawing.account || ctx.qqChannel?.getStatus().account === task.drawing.account) &&
+      (!/^(private|group):/.test(source) || (task.sourceScope === source && task.trustOrigin === trustTier)));
+  const canAccess = (task: DelegateTaskRow | null) => task && currentAccount(task) && (!scoped ||
     (task.replyTarget === replyTarget && task.trustOrigin === trustTier && task.sourceScope === source));
   if (external && !source) {
     ctx.sendJson(res, 403, { error: '缺少来源' });
@@ -572,6 +577,20 @@ export async function handleLifeRoutes(
     return true;
   }
 
+  if (req.method === 'GET' && pathname === '/api/life/drawings/preview') {
+    if (actor !== 'webui') {
+      ctx.sendJson(res, 403, { error: '预览接口仅供控制台使用' });
+      return true;
+    }
+    const task = ctx.lifeStore.getDelegateTask(Number(url.searchParams.get('id')));
+    if (task?.status !== 'completed' || !task.drawing?.outputPath || !ctx.mediaService) {
+      ctx.sendJson(res, 404, { error: '未找到绘图成品' });
+      return true;
+    }
+    ctx.sendJson(res, 200, await ctx.mediaService.viewLocalImage(task.drawing.outputPath));
+    return true;
+  }
+
   if (req.method === 'GET' && pathname === '/api/life/delegates') {
     const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
     const withPhase = (task: DelegateTaskRow) => ({ ...task, phase: ctx.lifeRunner?.taskPhase?.(task.id) });
@@ -585,7 +604,13 @@ export async function handleLifeRoutes(
       const wait = clampInt(url.searchParams.get('waitSec'), 0, 0, 60);
       // A queued child needs its caller to finish this turn and yield the slot.
       const queued = background && ctx.lifeRunner?.taskPhase?.(id) === 'queued';
-      const item = wait && !queued && ctx.lifeRunner ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
+      const foregroundDrawing = actor === 'foreground' && task.drawing;
+      const item = wait && !queued && !foregroundDrawing && ctx.lifeRunner
+        ? await ctx.lifeRunner.waitForTask(id, wait * 1000) : task;
+      if (item && !currentAccount(item)) {
+        ctx.sendJson(res, 404, { error: 'QQ 账号已变更' });
+        return true;
+      }
       let consumed = false;
       if (item && item.status !== 'running') {
         if (parentTaskId) ctx.lifeRunner?.collectChild(parentTaskId, item);
@@ -604,30 +629,55 @@ export async function handleLifeRoutes(
         if (task) items.push(task);
       }
     }
-    ctx.sendJson(res, 200, { items: items.map(withPhase), runner });
+    ctx.sendJson(res, 200, { items: items.filter(currentAccount).map(withPhase), runner });
     return true;
   }
 
-  if (req.method === 'POST' && pathname === '/api/life/delegates') {
+  const draw = pathname === '/api/life/drawings';
+  if (req.method === 'POST' && (pathname === '/api/life/delegates' || draw)) {
     if (!ctx.lifeRunner) {
       ctx.sendJson(res, 503, { error: '生活后台委派引擎未初始化' });
       return true;
     }
     const body = await ctx.readJsonBody(req);
-    const requested = typeof body.notifyTargetKey === 'string' ? body.notifyTargetKey.trim() : '';
+    let drawing;
+    // Keep ordinary life calls and offline replay independent of network/media modules.
+    const drawingTools = draw ? await import('../life/drawing.ts') : undefined;
+    if (drawingTools) {
+      try {
+        drawing = drawingTools.prepareDrawing(body, { source, foreground: actor === 'foreground',
+          webEnabled: ctx.getConfig().webSearch.enabled, trustTier,
+          channel: ctx.qqChannel, handoff: ctx.scheduler?.drawingHandoff?.(source),
+          wakeMessageId: ctx.scheduler?.drawingRequestId?.(source),
+          store:ctx.lifeStore, secrets:ctx.getSecrets?.() ?? [] });
+      } catch (err) {
+        ctx.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return true;
+      }
+    }
+    const requested = !draw && typeof body.notifyTargetKey === 'string' ? body.notifyTargetKey.trim() : '';
     const notifyTargetKey = external || background || /^(private|group):/.test(source) ? source : requested || source;
-    const beforeStart = actor === 'foreground' ? ctx.scheduler?.prepareDelegate?.(source, body.ack) : undefined;
+    const acknowledge = actor === 'foreground' ? ctx.scheduler?.prepareDelegate?.(source, body.ack, draw ? 'self_draw' : 'self_delegate') : undefined;
+    if (drawing?.requestMessageId && !acknowledge) {
+      ctx.sendJson(res, 409, { error:'请在原 QQ 会话发起绘图' });
+      return true;
+    }
     const resDel = await ctx.lifeRunner.startDelegate({
-      beforeStart,
-      title: String(body.title ?? ''),
+      drawing,
+      beforeStart: drawing?.requestMessageId && acknowledge ? async () => {
+        const receipt = await acknowledge();
+        drawingTools!.checkDrawingOrigin(ctx.qqChannel!, source, drawing);
+        return receipt;
+      } : acknowledge,
+      title: String(body.title || (draw ? '绘图' : '')),
       prompt: String(body.prompt ?? ''),
       trustOrigin: trustTier,
       engine: !external && body.engine ? normalizeBrainEngineId(body.engine) : undefined,
       model: !external && typeof body.model === 'string' ? body.model.trim() : undefined,
-      cwd: !external && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
+      cwd: !draw && !external && typeof body.cwd === 'string' ? body.cwd.trim() : undefined,
       notifyTargetKey,
       sourceScope: source, parentTaskId, replyTarget: background ? replyTarget : undefined,
-      resumeId: Number(body.resumeId) || undefined,
+      resumeId: draw ? undefined : Number(body.resumeId) || undefined,
       ignoreQuota: !external && body.ignoreQuota === true,
     });
     ctx.onLifeChange?.();

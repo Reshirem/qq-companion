@@ -13,7 +13,7 @@ const callCompanionApi = createCompanionApiClient(ROOT);
 const origin = process.env.LIFE_ORIGIN || process.env.LIFE_MCP_ACTOR || ACTOR;
 const TOOLS: readonly McpToolDef[] = [
   ...(origin === 'foreground' ? [{
-    name: 'self_workspace', description: '只读工作区和交付物。path 相对工作区。read 按行，search 递归搜文本，start 从 1 或 next 续查。',
+    name: 'self_workspace', description: '只读工作区相对路径。按行读，递归搜，start 从 1 或 next 续查。',
     inputSchema: { type: 'object' as const, properties: {
       action: { type: 'string', enum: ['list','stat','read','search'] },
       path: { type: 'string' }, query: { type: 'string' }, start: { type: 'integer' }, end: { type: 'integer' },
@@ -51,12 +51,12 @@ const TOOLS: readonly McpToolDef[] = [
   }] : []),
   {
     name: 'self_state_get',
-    description: '回想近况、关注点和上次独处，查看待办数量与联系范围。外部仅返回本会话可分享的经历。',
+    description: '近况、独处、待办和联系范围。外部仅见本场合可分享经历。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'self_state_update',
-    description: '更新生活状态或关注点。外部场合仅提交候选。',
+    description: '更新近况。外部只提候选。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -68,16 +68,16 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_schedule_create',
-    description: '创建内部预约提醒（reminder 承诺提醒 / followup 事后关心 / activity 活动 / solo 后台定时；dueAt 与 inMinutes 二选一）。',
+    description: '预约提醒、跟进、活动或后台定时。dueAt 与 inMinutes 二选一。',
     inputSchema: {
       type: 'object',
       properties: {
         kind: { type: 'string', enum: ['reminder', 'followup', 'activity', 'solo'] },
         title: { type: 'string', minLength: 1, maxLength: 100 },
         reason: { type: 'string', maxLength: 1200 },
-        targetKey: { type: 'string', description: '目标会话：private:QQ号 / group:群号 / webui' },
-        dueAt: { type: 'string', description: 'ISO 8601 触发时间（带时区）' },
-        inMinutes: { type: 'number', minimum: 0, maximum: 525600, description: '多少分钟后触发（0 立即）' },
+        targetKey: { type: 'string', description: 'private:QQ号、group:群号或 webui' },
+        dueAt: { type: 'string', description: '带时区 ISO 时间' },
+        inMinutes: { type: 'number', minimum: 0, maximum: 525600 },
       },
       required: ['title'],
       additionalProperties: false,
@@ -85,7 +85,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_schedule_list',
-    description: '列出预约提醒（默认 pending）。',
+    description: '查预约，默认 pending。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -98,7 +98,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_schedule_cancel',
-    description: '将预约标记为已完成（done）或取消（canceled）。',
+    description: '完成或取消预约。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -111,13 +111,13 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_thought_push',
-    description: '提交一条简短念头卡片（≤400 字）交前台择机分享。',
+    description: '留念头给前台择机分享。',
     inputSchema: {
       type: 'object',
       properties: {
         summary: { type: 'string', minLength: 1, maxLength: 400 },
-        targetKey: { type: 'string', description: '可选目标会话（留空默认号主私聊）' },
-        mood: { type: 'string', maxLength: 40, description: '语气提示' },
+        targetKey: { type: 'string', description: '默认号主私聊' },
+        mood: { type: 'string', maxLength: 40 },
         kind: { type: 'string', enum: ['share', 'activity', 'checkin'] },
         ttlHours: { type: 'number', minimum: 0.25, maximum: 168 },
       },
@@ -127,7 +127,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_thought_resolve',
-    description: '将念头卡片标记为已发送（sent）或略过（dismissed）。',
+    description: '标记念头已发或略过。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,21 +139,39 @@ const TOOLS: readonly McpToolDef[] = [
     },
   },
   {
+    name: 'self_draw',
+    description: 'agy 后台绘图。参考图传公网图片直链、本会话 qqimg: 或成品路径。另用 qq_send_image 发图。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' }, prompt: { type: 'string' }, aspectRatio: { type: 'string' },
+        referencePaths: { type: 'array', items: { type: 'string' } },
+        baseId: { type: 'integer', description: '续画任务号，默认沿用参考图，[] 清空' },
+        ...(origin === 'foreground' ? {
+          requestMessageId: { type: 'string', description: '委托原消息 id: 或 seq:' },
+          ack: { type: 'string', description: 'QQ 先接一句，本轮已接可省' },
+          continueTurn: { type: 'boolean', description: 'QQ 接单即结束，另有操作时设 true' },
+        } : {}),
+      },
+      required: ['prompt'], additionalProperties: false,
+    },
+  },
+  {
     name: 'self_delegate',
-    description: '委派调查或本机操作，可执行 PowerShell、只读查 QQ。结果交还发起者，续做传 resumeId。上报自身缺陷用 evo_propose。',
+    description: '委派调查、本机操作、PowerShell、只读查 QQ。向发起者回报。自身缺陷用 evo_propose。',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 120 },
-        prompt: { type: 'string', minLength: 1, maxLength: 24000, description: '问题、必要线索和需要核实的证据' },
+        prompt: { type: 'string', minLength: 1, maxLength: 24000 },
         engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
         model: { type: 'string' },
         cwd: { type: 'string' },
         ...(origin === 'foreground' ? {
-          ack: { type: 'string', description: 'QQ 聊天先发给原场合的一句话，本轮已接话可省略' },
+          ack: { type: 'string', description: 'QQ 先接一句，本轮已接可省' },
           notifyTargetKey: { type: 'string', description: '控制台可指定回报场合' },
         } : {}),
-        resumeId: { type: 'integer', minimum: 0, description: '新任务填 0，续做才填旧编号' },
+        resumeId: { type: 'integer', minimum: 0, description: '续做填旧编号，否则 0' },
       },
       required: ['title', 'prompt'],
       additionalProperties: false,
@@ -161,7 +179,7 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'self_delegate_list',
-    description: '查委派进度。传 id 取结果，可等待 waitSec 秒或用 cancel 取消任务及其子任务。',
+    description: '按 id 查结果、等待或取消委派。前台查绘图立即返回进度，完成后另行回报。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -185,6 +203,15 @@ async function callApi(
     headers: { 'x-mcp-actor': origin, 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-life-target': process.env.LIFE_TARGET || '' },
     timeoutMs: opts.timeoutMs ?? 20_000,
   });
+}
+
+function drawingReceipt(raw: unknown, prompt?: unknown) {
+  if (!raw) return;
+  const { requestMessageId, requesterId, requestText, referencePaths, referenceCheck, originalId, previousId, aspectRatio,
+    outputPath, width, height, deliveryStatus, sentMessageId, deliveryError } =
+    raw as Record<string, unknown>;
+  return { requestMessageId, requesterId, previousId, originalId, referenceCheck, outputPath, width, height, deliveryStatus, sentMessageId, deliveryError,
+    ...(typeof prompt === 'string' && {requestText,referencePaths,aspectRatio,prompt:prompt.slice(0,8000)}) };
 }
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -241,11 +268,11 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
       body: args,
     });
   }
-  if (name === 'self_delegate') {
-    const result = await callApi('/api/life/delegates', { method: 'POST', body: args, timeoutMs: 30_000 });
+  if (name === 'self_delegate' || name === 'self_draw') {
+    const result = await callApi(name === 'self_draw' ? '/api/life/drawings' : '/api/life/delegates', { method: 'POST', body: args, timeoutMs: 30_000 });
     if (!result.started) throw Error(String(result.error));
-    const { id, status, replyTarget } = result.task as Record<string, unknown>;
-    return { id, status, phase: result.phase, reused: result.reused, replyTarget, acknowledged: result.acknowledged, sentAck: result.sentAck };
+    const { id, status, replyTarget, drawing } = result.task as Record<string, unknown>;
+    return { id, status, phase: result.phase, reused: result.reused, replyTarget, drawing: drawingReceipt(drawing), acknowledged: result.acknowledged, sentAck: result.sentAck };
   }
   if (name === 'self_delegate_list') {
     if (args.cancel) return callApi('/api/life/delegates/cancel', { method: 'POST', body: { id: args.id } });
@@ -254,8 +281,9 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     if (args.waitSec) qs.set('waitSec', String(args.waitSec));
     const data = await callApi('/api/life/delegates?' + qs, { timeoutMs: 65_000 });
     const items = data.items as Array<Record<string, unknown>>;
-    return { items: items.map(({ id, title, status, phase, parentTaskId, summary, errorText, review }) =>
+    return { items: items.map(({ id, title, status, phase, parentTaskId, summary, errorText, review, drawing, prompt }) =>
       ({ id, title, status, phase, parentTaskId: parentTaskId || undefined,
+        drawing: args.id ? drawingReceipt(drawing,prompt) : undefined,
         consumed: data.consumed || undefined,
         review: data.consumed ? review : undefined,
         result: String(summary || errorText || '').slice(0, args.id ? 8000 : 160) })) };

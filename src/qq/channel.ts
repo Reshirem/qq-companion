@@ -8,6 +8,7 @@ import { normalizeAtUserIds, normalizeSendBubbles, parseQQKey, resolveReferenceM
 export { parseQQKey };
 import {
   classifyIncomingWake,
+  AUTO_HISTORY_MAX_BYTES,
   compactModelMessage,
   describeAge,
   extractSegmentsSummary,
@@ -20,6 +21,7 @@ import {
   type RawQQMessage,
 } from './model-view.ts';
 import { parseQQCard } from './card.ts';
+import { matchesQQSource } from './drawing-origin.ts';
 import {
   NativeQQ,
   type NativeQQHealth,
@@ -133,6 +135,7 @@ export interface RecallEvent {
 }
 
 interface ConvState {
+  account: string;
   recalled: Map<string, number>;
   key: string;
   kind: QQChatKind;
@@ -178,7 +181,6 @@ const MAX_CACHED_GROUPS = 50;
 const MAX_SEEN_IN_CONTEXT_IDS = 120;
 const MAX_READ_REFERENCES = 500;
 const AUTO_HISTORY_MAX_COUNT = 40;
-const AUTO_HISTORY_MAX_BYTES = 14_000;
 
 // Take whole messages in transport order, keeping even a large first message intact.
 function historyPrefix<T>(rows: T[], budget: number, size: (row: T) => number): T[] {
@@ -260,6 +262,10 @@ interface DeliveryProgress {
   confirmed: number;
   unknown: boolean;
   inFlight: boolean;
+}
+
+export function isDeliveryUnknown(error: unknown) {
+  return /未知|超时|断开|连接已关闭|timeout|ECONNRESET|EPIPE/i.test(String(error));
 }
 
 export class QQChannel extends EventEmitter {
@@ -392,6 +398,7 @@ export class QQChannel extends EventEmitter {
   private openAccountReminders(account: string): void {
     this.reminders?.close();
     this.clearRecallViews();
+    this.stagedReads.clear();
     this.conversations.clear();
     this.friendNames.clear();
     this.groupMemberNames.clear();
@@ -415,7 +422,7 @@ export class QQChannel extends EventEmitter {
             ? Math.min(loadedLastUnreadSeq, Math.floor(rawLastReadSeq))
             : Math.max(0, loadedLastUnreadSeq - loadedUnreadCount);
         this.conversations.set(key, {
-          key,
+          key, account,
           kind: parsed[1] as QQChatKind,
           peerId: parsed[2],
           name: typeof data.name === 'string' ? data.name : '',
@@ -827,6 +834,7 @@ export class QQChannel extends EventEmitter {
     if (!conv) {
       conv = {
         key,
+        account: this.transport?.account || '',
         kind,
         peerId,
         name: '',
@@ -1016,9 +1024,33 @@ export class QQChannel extends EventEmitter {
 
   // Only the foreground holds a recall cursor. It can never be confirmed into live state.
   private recallViews = new Map<string, ConvState>();
+  // Keep the displayed sender and words together, separate from new arrivals and cross-chat recall.
+  private displayed = new Map<string, ModelMessageView[]>();
+
+  resolveDrawingRequest(key: string, messageId?: string | number) {
+    const { kind, peerId } = parseQQKey(key);
+    const account = this.transport?.account;
+    if (!account || !this.isAllowed(kind, peerId)) throw Error('QQ 未连接或来源会话未获允许');
+    const live = this.conversations.get(key);
+    if (live && live.account !== account) throw Error('QQ 账号已切换，请重新读取绘图请求');
+    const conv = this.stagedReads.get(key)?.view ?? live;
+    if (typeof messageId === 'number' && !Number.isSafeInteger(messageId)) throw Error('长消息编号请使用 id: 字符串');
+    const id = resolveReferenceMessageId({
+      bufferId: this.bufferId, unread: conv?.unread, readReferences: conv?.readReferences,
+    }, messageId, '绘图请求');
+    if (id && live?.recalled.has(id)) throw Error('绘图请求已撤回');
+    const messages = this.displayed.get(key) ?? live?.recentMessages;
+    const request = messages?.findLast(m =>
+      (!id || m.messageId === 'id:' + id) && /^id:-?[1-9]\d*$/.test(m.messageId) &&
+      !m.isSelf && m.userId && m.userId !== account && (kind === 'group' || m.userId === peerId) &&
+      !live?.recalled.has(m.messageId.slice(3)));
+    if (!request) throw Error('未找到当前会话的绘图请求，请读取消息并指定他人的消息编号');
+    return { account, requesterId: request.userId, requestMessageId: request.messageId, requestText: request.text };
+  }
 
   clearRecallViews(): void {
     this.recallViews.clear();
+    this.displayed.clear();
   }
 
   private stagedReads = new Map<string, { view: ConvState; commits: Array<() => void> }>();
@@ -1137,6 +1169,7 @@ export class QQChannel extends EventEmitter {
         ? (continuationPending ?? jumpInsidePending)!.priorHandledAt
         : conv.previousHandledAt;
     if (recall) this.recallViews.set(key, recall);
+    const account = this.transport.account;
     const rawRows = await this.transport.getHistory({
       kind,
       peerId,
@@ -1169,7 +1202,7 @@ export class QQChannel extends EventEmitter {
       }
       const msg = formatRawMessageForModel(row, { selfId, ownerQQ: cfg.qq.ownerQQ, seq: knownSeq });
       this.applySenderNames(kind, peerId, msg, peerNames);
-      return { idx, rawId: mid, msg };
+      return { idx, rawId: mid, msg, row };
     });
 
     let candidateEntries = formattedEntries;
@@ -1511,6 +1544,13 @@ export class QQChannel extends EventEmitter {
       apply(recall);
       return { payload: { ...selected.payload, readOnly: true }, confirm() {}, close() {} };
     }
+    if (this.transport?.account === account && this.conversations.get(key) === live) {
+      const previous = this.displayed.get(key) ?? [];
+      const shown = keptEntries.filter(({ row }) => matchesQQSource(row, account, kind, peerId)).map(({ msg }) => msg);
+      if (params.reverseOrder !== false) shown.reverse();
+      const messages = anchorId ? [...shown, ...previous] : [...previous, ...shown];
+      this.displayed.set(key, messages.slice(-MAX_READ_REFERENCES));
+    }
     let confirmed = false;
     const close = () => {
       if (params.staged && this.stagedReads.get(key) === stage) this.stagedReads.delete(key);
@@ -1757,7 +1797,7 @@ export class QQChannel extends EventEmitter {
       }
       deliveries?.delete(fingerprint);
     } catch (error) {
-      progress.unknown = /未知|超时|断开|连接已关闭|timeout|ECONNRESET|EPIPE/i.test(String(error));
+      progress.unknown = isDeliveryUnknown(error);
       const n = progress.confirmed;
       if (n === prepared.length) {
         deliveries?.delete(fingerprint);

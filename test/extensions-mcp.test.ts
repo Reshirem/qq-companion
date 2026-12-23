@@ -145,6 +145,10 @@ test('system MCP server scopes foreground to 3 core tools and keeps all 5 foregr
   ]);
   const ack = (tools: typeof life) => tools.find(t => t.name === 'self_delegate')?.inputSchema?.properties?.ack;
   assert.ok(ack(life));
+  const draw = (tools: typeof life) => tools.find(t => t.name === 'self_draw')?.inputSchema?.properties;
+  assert.ok(draw(life)?.ack && draw(life)?.requestMessageId && draw(life)?.referencePaths);
+  assert.equal(draw(life)?.notifyTargetKey, undefined);
+  assert.equal(draw(await queryTools('src/life/mcp-server.ts',{LIFE_ORIGIN:'free_solo'}))?.ack, undefined);
   assert.equal(ack(await queryTools('src/life/mcp-server.ts',{LIFE_MCP_ACTOR:'solo', LIFE_ORIGIN:'delegate'})),undefined);
   const totalBytes = Buffer.byteLength(JSON.stringify([...qq, ...mem, ...web, ...life, ...fgSystem]), 'utf8');
   const all = [...qq, ...mem, ...web, ...life, ...fgSystem];

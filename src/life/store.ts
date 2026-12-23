@@ -11,7 +11,30 @@ export type IntentStatus = 'pending' | 'triggered' | 'done' | 'canceled' | 'expi
 export type LifeActor = 'foreground' | 'solo' | 'webui' | 'system';
 export type DelegateTaskStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
+export interface Drawing {
+  previousId?: number;
+  originalId?: number;
+  account: string;
+  requesterId: string;
+  requestMessageId: string;
+  requestText: string;
+  requestRecalled?: boolean;
+  referencePaths: string[];
+  referenceCheck?: 'passed' | 'missing' | 'unknown';
+  aspectRatio?: string;
+  inputKey?: string;
+  outputPath?: string;
+  width?: number;
+  height?: number;
+  deliveryStatus: 'private' | 'pending' | 'sending' | 'sent' | 'failed' | 'unknown' | 'withdrawn';
+  deliveryError?: string;
+  sentImageMd5?: string;
+  sentMessageId?: string;
+  reported?: boolean;
+}
+
 export interface DelegateTaskRow {
+  drawing?: Drawing;
   review?: FailureReview;
   parentTaskId?: number;
   sourceScope?: string;
@@ -289,6 +312,7 @@ function mapProactiveLog(row: Record<string, unknown>): ProactiveLogRecord {
 
 function mapDelegate(row: Record<string, unknown>): DelegateTaskRow {
   return {
+    drawing: row.drawing_json ? JSON.parse(String(row.drawing_json)) : undefined,
     review: row.review_json ? JSON.parse(String(row.review_json)) : undefined,
     parentTaskId: Number(row.parent_task_id || 0),
     sourceScope: String(row.source_scope || row.notify_target_key || 'webui'),
@@ -487,12 +511,22 @@ export class LifeStore {
       source_scope: "TEXT NOT NULL DEFAULT ''",
       reply_target: "TEXT NOT NULL DEFAULT ''",
       review_json: "TEXT NOT NULL DEFAULT ''",
+      drawing_json: 'TEXT',
     })) {
       if (!delCols.some(c => c.name === name)) this.db.exec('ALTER TABLE delegate_tasks ADD COLUMN ' + name + ' ' + definition);
     }
     if (!delCols.some((c) => c.name === 'trust_origin')) {
       this.db.exec("ALTER TABLE delegate_tasks ADD COLUMN trust_origin TEXT NOT NULL DEFAULT 'trusted'");
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_drawing_input ON delegate_tasks(json_extract(drawing_json,'$.inputKey') COLLATE NOCASE) WHERE drawing_json IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_drawing_file ON delegate_tasks(json_extract(drawing_json,'$.outputPath') COLLATE NOCASE) WHERE drawing_json IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_drawing_context ON delegate_tasks(source_scope,json_extract(drawing_json,'$.account'),
+        json_extract(drawing_json,'$.requesterId'),id DESC) WHERE drawing_json IS NOT NULL;
+      UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,'$.deliveryStatus','unknown',
+        '$.deliveryError','发送过程中重启，请核对历史','$.reported',0)
+        WHERE drawing_json IS NOT NULL AND json_extract(drawing_json,'$.deliveryStatus')='sending';
+    `);
     this.markInterruptedDelegates();
   }
 
@@ -1063,7 +1097,104 @@ export class LifeStore {
     return this.db.prepare('SELECT * FROM delegate_tasks WHERE parent_task_id = ? ORDER BY id').all(parentTaskId).map(mapDelegate);
   }
 
+  findDrawing(field: 'inputKey' | 'outputPath', value: string): DelegateTaskRow | null {
+    const row = this.db.prepare(`SELECT * FROM delegate_tasks WHERE drawing_json IS NOT NULL
+      AND json_extract(drawing_json,'$.${field}') COLLATE NOCASE = ?
+      AND status IN ('running','completed') ORDER BY id DESC LIMIT 1`).get(value);
+    return row ? mapDelegate(row) : null;
+  }
+
+  private requestedDrawings(scope: string, account: string, requester: string, tier: TrustTier, messageId?: string) {
+    if (!account || !requester || !/^(private|group):/.test(scope)) return [];
+    return this.db.prepare(`SELECT * FROM delegate_tasks WHERE drawing_json IS NOT NULL
+      AND source_scope=? AND reply_target=source_scope AND trust_origin=? AND parent_task_id=0
+      AND json_extract(drawing_json,'$.account')=? AND json_extract(drawing_json,'$.requesterId')=?
+      AND json_extract(drawing_json,'$.deliveryStatus') NOT IN ('withdrawn','private')
+      AND NOT COALESCE(json_extract(drawing_json,'$.requestRecalled'),0)
+      AND json_extract(drawing_json,'$.requestMessageId') <> '' AND status <> 'canceled'
+      AND started_at >= ? AND (? IS NULL OR json_extract(drawing_json,'$.requestMessageId')=?)
+      ORDER BY id DESC LIMIT 4`).all(scope,tier,account,requester,this.nowFn()-86400_000,
+        messageId ?? null,messageId ?? null).map(mapDelegate);
+  }
+
+  failedDrawing(scope: string, account: string, requester: string, tier: TrustTier, messageId: string, prompt: string) {
+    const [latest,...others] = this.requestedDrawings(scope,account,requester,tier,messageId);
+    if (latest?.status === 'failed') return latest;
+    // An identical submission after a retry must resolve to the same inputs and deduplication key.
+    if (latest?.prompt === prompt.trim()) {
+      return others.find(task => task.id === latest.drawing?.previousId && task.status === 'failed');
+    }
+  }
+
+  recentDrawings(scope: string, account: string, requester: string, tier: TrustTier) {
+    const rows = this.requestedDrawings(scope,account,requester,tier);
+    const rootId = rows[0]?.drawing?.originalId;
+    if (rootId && !rows.some(task=>task.id === rootId)) {
+      const root = this.getDelegateTask(rootId);
+      if (root?.drawing && root.sourceScope === scope && root.replyTarget === scope &&
+          root.drawing.account === account && root.drawing.requesterId === requester && root.trustOrigin === tier &&
+          !root.drawing.requestRecalled && root.drawing.deliveryStatus !== 'withdrawn') {
+        rows.splice(3,1,root);
+      }
+    }
+    return rows.reverse().map(({id,status,drawing}) => ({
+      id, status, previousId:drawing!.previousId, request:[...drawing!.requestText.replace(/\s+/g,' ')].slice(0,78).join(''),
+      referenceCount:drawing!.referencePaths.length, delivery:drawing!.deliveryStatus,
+    }));
+  }
+
+  interruptedDrawings(): DelegateTaskRow[] {
+    return this.db.prepare(`SELECT * FROM delegate_tasks WHERE drawing_json IS NOT NULL
+      AND status = 'failed' AND error_text = '进程重启中断'`).all().map(mapDelegate);
+  }
+
+  drawingReports(): DelegateTaskRow[] {
+    return this.db.prepare(`SELECT * FROM delegate_tasks WHERE drawing_json IS NOT NULL
+      AND notify_target_key <> '' AND parent_task_id = 0 AND status IN ('completed','failed')
+      AND json_extract(drawing_json,'$.deliveryStatus') IN ('pending','failed','unknown')
+      AND NOT COALESCE(json_extract(drawing_json,'$.requestRecalled'),0)
+      AND NOT COALESCE(json_extract(drawing_json,'$.reported'),0)
+      ORDER BY id`).all().map(mapDelegate);
+  }
+
+  withdrawDrawings(account: string, source: string, messageId: string) {
+    // Withdrawing a request does not undo a send that already happened.
+    return this.db.prepare(`UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,
+      '$.deliveryStatus',CASE WHEN json_extract(drawing_json,'$.deliveryStatus') IN ('pending','failed')
+        THEN 'withdrawn' ELSE json_extract(drawing_json,'$.deliveryStatus') END,
+      '$.requestRecalled',json('true'),'$.reported',json('true'))
+      WHERE drawing_json IS NOT NULL AND source_scope=? AND json_extract(drawing_json,'$.account')=?
+      AND json_extract(drawing_json,'$.requestMessageId')=?
+      AND NOT COALESCE(json_extract(drawing_json,'$.requestRecalled'),0)`).run(source,account,messageId).changes;
+  }
+
+  recordDrawingReferences(id: number, paths: string[]) {
+    this.db.prepare("UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,'$.referencePaths',json(?)) " +
+      "WHERE id=? AND status='running' AND drawing_json IS NOT NULL").run(JSON.stringify(paths),id);
+  }
+
+  markDrawingReported(id: number) {
+    this.db.prepare("UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,'$.reported',json('true')) WHERE id=? AND drawing_json IS NOT NULL").run(id);
+  }
+
+  recordDrawingImage(id: number, md5: string) {
+    const result = this.db.prepare("UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,'$.sentImageMd5',?) " +
+      "WHERE id=? AND json_extract(drawing_json,'$.deliveryStatus')='sending'").run(md5, id);
+    if (!result.changes) throw Error('绘图投递状态已变化，未发送');
+  }
+
+  setDelivery(id: number, status: 'sending' | 'sent' | 'failed' | 'unknown', messageId = '', error = ''): boolean {
+    if (status === 'sent' && !messageId) return false;
+    const allowed = status === 'sending' ? ['pending','failed'] : ['sending', status === 'sent' ? 'unknown' : 'sending'];
+    const result = this.db.prepare(`UPDATE delegate_tasks SET drawing_json=json_set(drawing_json,'$.deliveryStatus',?,
+      '$.sentMessageId',?,'$.deliveryError',?) WHERE id=? AND drawing_json IS NOT NULL AND status='completed'
+      AND json_extract(drawing_json,'$.deliveryStatus') IN (?,?)`)
+      .run(status, messageId, error.slice(0,300), id, ...allowed);
+    return result.changes === 1;
+  }
+
   createDelegateTask(input: {
+    drawing?: Drawing;
     review?: FailureReview;
     parentTaskId?: number;
     sourceScope?: string;
@@ -1079,10 +1210,17 @@ export class LifeStore {
   }): DelegateTaskRow {
     const now = this.nowFn();
     const trustOrigin: TrustTier = input.trustOrigin === 'external' ? 'external' : 'trusted';
+    if (input.drawing?.previousId) {
+      const prior = this.getDelegateTask(input.drawing.previousId);
+      if (prior?.drawing && prior.sourceScope === input.sourceScope && prior.trustOrigin === trustOrigin &&
+          prior.drawing.account === input.drawing.account && prior.drawing.requesterId === input.drawing.requesterId) {
+        input.drawing.originalId = prior.drawing.originalId || prior.id;
+      }
+    }
     const info = this.db
       .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target, review_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target, review_json, drawing_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.title.slice(0, 120),
@@ -1095,6 +1233,7 @@ export class LifeStore {
         String(input.conversationId ?? '').trim().slice(0, 120),
         now, input.parentTaskId || 0, input.sourceScope || '', input.replyTarget || '',
         input.review ? JSON.stringify(input.review) : '',
+        input.drawing ? JSON.stringify(input.drawing) : null,
       );
     return this.getDelegateTask(Number(info.lastInsertRowid))!;
   }
@@ -1106,13 +1245,16 @@ export class LifeStore {
 
   finishDelegateTask(
     id: number,
-    patch: { status: Exclude<DelegateTaskStatus, 'running'>; review?: FailureReview; summary?: string; errorText?: string; conversationId?: string },
+    patch: { drawing?: Drawing; status: Exclude<DelegateTaskStatus, 'running'>; review?: FailureReview; summary?: string; errorText?: string; conversationId?: string },
   ): DelegateTaskRow | null {
     const cur = this.getDelegateTask(id);
     if (!cur) return null;
+    if (cur.drawing?.deliveryStatus === 'withdrawn' && patch.drawing) {
+      patch.drawing = { ...patch.drawing, deliveryStatus:'withdrawn', requestRecalled:true, reported:true };
+    }
     this.db
       .prepare(
-        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ?, review_json = COALESCE(?, review_json) WHERE id = ?`,
+        `UPDATE delegate_tasks SET status = ?, summary = ?, error_text = ?, conversation_id = ?, finished_at = ?, review_json = COALESCE(?, review_json), drawing_json = COALESCE(?, drawing_json) WHERE id = ?`,
       )
       .run(
         patch.status,
@@ -1121,6 +1263,7 @@ export class LifeStore {
         patch.conversationId !== undefined ? patch.conversationId : cur.conversationId,
         this.nowFn(),
         patch.review ? JSON.stringify(patch.review) : null,
+        patch.drawing ? JSON.stringify(patch.drawing) : null,
         id,
       );
     return this.getDelegateTask(id);

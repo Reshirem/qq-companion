@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { cachedVoice, readVoice, transcribeVoice, voiceCommand } from './voice.ts';
 import path from 'node:path';
 import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
@@ -9,8 +10,9 @@ import type { DecisionGateImage } from '../scheduler/decision-gate.ts';
 import type { QQChannel } from './channel.ts';
 import { formatForwardResponse, segmentToMediaDescriptor, type MediaDescriptor } from './forward.ts';
 import type { MarketStickerStore } from './market-stickers.ts';
-import { createMediaReferences, type MediaReferenceStore } from './media-refs.ts';
+import { createMediaReferences, type MediaRefEntry, type MediaReferenceStore } from './media-refs.ts';
 import { parseQQKey } from './message-reference.ts';
+import { matchesQQSource } from './drawing-origin.ts';
 import type { QQSegment, RawQQMessage } from './model-view.ts';
 import { NativeMediaBridge } from './native-media.ts';
 
@@ -86,8 +88,12 @@ export class QQMediaService {
     if (!host.isAllowed(kind, peerId)) throw new Error(`会话 ${key} 不在允许名单内`);
     const realId = host.resolveRef(key, messageId);
     if (!realId) throw new Error('请提供有效的消息定位（id: 或 seq:）');
+    const account = host.getAccount();
     const rows = await transport.getHistory({ kind, peerId, count: 1, anchorId: realId, reverseOrder: true });
-    const matched = rows.find((r) => String(r.message_id) === realId) ?? rows[0];
+    if (host.getAccount() !== account || host.getTransport() !== transport || !host.isAllowed(kind, peerId)) {
+      throw Error('读取期间 QQ 账号、连接或权限已变化');
+    }
+    const matched = rows.find(r => String(r.message_id) === realId && matchesQQSource(r, account, kind, peerId));
     if (!matched) throw new Error(`找不到消息 ${messageId}`);
     return { raw: matched, realId };
   }
@@ -277,15 +283,76 @@ export class QQMediaService {
     return info;
   }
 
-  async viewLocalImage(file: string) {
+  async readArtwork(file: string): Promise<Buffer> {
     const bytes = await this.localImage(file);
     this.validateImage(bytes);
+    return bytes;
+  }
+
+  async viewLocalImage(file: string) {
+    const bytes = await this.readArtwork(file);
     const image = await normalizeImageForModel(bytes, '', {});
     if (!image.ok || !image.buffer) throw Error(image.error || '图片预览失败');
     return { images: [{ kind: 'image', index: 1, data: image.buffer.toString('base64'), mimeType: image.mimeType }] };
   }
 
-  async sendImage(params: { key: string; path?: string; imageRef?: string; quality?: string; replyToMessageId?: string | number }) {
+  private imageReference(key: string, ref: string, account: string) {
+    const entry = this.imageRefs.resolve(ref, { account, key });
+    if (!entry || !['image', 'sticker'].includes(entry.media.kind)) throw Error('请重新获取本会话有效的图片引用');
+    return entry;
+  }
+
+  private async referencedImage(entry: MediaRefEntry, quality: 'original' | 'preview') {
+    const result = await this.nativeMedia.getImage({
+      key: entry.context.key, file: entry.media.file, emojiId: entry.media.emojiId, emojiPackageId: entry.media.emojiPackageId,
+      messageId: entry.media.nativeMessageId || entry.context.messageId,
+      forwardId: entry.media.nativeForwardId || entry.context.forwardId,
+      quality,
+    });
+    if (!result.file) throw Error('没有可发送的本地 QQ 图片缓存');
+    return { file: result.file, representation: result.representation || quality };
+  }
+
+  async drawingReference(key: string, ref: string, account: string): Promise<Buffer> {
+    const host = this.channel.getMediaHost();
+    const { kind, peerId } = parseQQKey(key);
+    const transport = host.getTransport();
+    const verify = () => {
+      if (!transport || host.getTransport() !== transport || host.getAccount() !== account || !host.isAllowed(kind, peerId)) {
+        throw Error('QQ 账号、连接或权限变化，请重新获取参考图');
+      }
+      const entry = this.imageReference(key, ref, account);
+      if (entry.context.messageId && !entry.context.forward && this.channel.isRecalled(key, entry.context.messageId)) {
+        throw Error('参考图已撤回');
+      }
+      return entry;
+    };
+    const { file } = await this.referencedImage(verify(), 'preview');
+    const bytes = await this.localImage(file);
+    verify();
+    this.validateImage(bytes);
+    return bytes;
+  }
+
+  async findDrawingReceipt(key: string, account: string, requestMessageId: string, md5: string) {
+    const host = this.channel.getMediaHost();
+    const { kind, peerId } = parseQQKey(key);
+    const transport = host.getTransport();
+    const current = () => host.getAccount() === account && host.getTransport() === transport && host.isAllowed(kind, peerId);
+    if (!transport || !current()) return;
+    // Look at one page without acknowledging unread messages. No match cannot prove non-delivery.
+    const rows = await transport.getHistory({ kind, peerId, count: 40, reverseOrder: true });
+    if (!current()) return;
+    const matches = rows.filter(row => matchesQQSource(row, account, kind, peerId) &&
+      String(row.sender_id ?? row.user_id ?? row.sender?.user_id) === account &&
+      /^-?[1-9]\d*$/.test(String(row.message_id)) && !this.channel.isRecalled(key, String(row.message_id)) &&
+      row.message?.some(s => s.type === 'reply' && 'id:' + s.data?.id === requestMessageId) &&
+      row.message.some(s => s.type === 'image' && String(s.data?.file).toLowerCase() === md5));
+    if (matches.length === 1) return String(matches[0].message_id);
+  }
+
+  async sendImage(params: { key: string; path?: string; imageRef?: string; quality?: string; replyToMessageId?: string | number },
+    recordImage?: (md5: string) => void) {
     const host = this.channel.getMediaHost();
     const { key, kind, peerId } = parseQQKey(params.key);
     const transport = host.getTransport();
@@ -300,16 +367,9 @@ export class QQMediaService {
     let bytes: Buffer;
     let representation = 'local';
     if (ref) {
-      const entry = this.imageRefs.resolve(ref, { account, key });
-      if (!entry || !['image', 'sticker'].includes(entry.media.kind)) throw Error('请重新获取本会话有效的图片引用');
-      const result = await this.nativeMedia.getImage({
-        key, file: entry.media.file, emojiId: entry.media.emojiId, emojiPackageId: entry.media.emojiPackageId,
-        messageId: entry.media.nativeMessageId || entry.context.messageId,
-        forwardId: entry.media.nativeForwardId || entry.context.forwardId,
-        quality: quality === 'preview' ? 'preview' : 'original',
-      });
-      if (!result.file) throw Error('没有可发送的本地 QQ 图片缓存');
-      representation = result.representation || quality;
+      const entry = this.imageReference(key, ref, account);
+      const result = await this.referencedImage(entry, quality === 'preview' ? 'preview' : 'original');
+      representation = result.representation;
       bytes = await fs.promises.readFile(result.file);
     } else {
       bytes = await this.localImage(file!);
@@ -318,11 +378,15 @@ export class QQMediaService {
     if (host.getAccount() !== account || host.getTransport() !== transport || !host.isAllowed(kind, peerId)) {
       throw Error('账号、连接或权限变化，未发送');
     }
+    if (reply && this.channel.isRecalled?.(key, reply)) throw Error('引用目标已撤回');
     const segments: QQSegment[] = [];
     if (reply) segments.push({ type: 'reply', data: { id: reply } });
     segments.push({ type: 'image', data: { file: 'base64://' + bytes.toString('base64'), picSubType: 0, summary: '[图片]' } });
+    // NTQQ records the image's MD5. Save it before crossing the transport boundary.
+    recordImage?.(createHash('md5').update(bytes).digest('hex'));
     const receipt = await transport.sendMessage({ kind, peerId, segments });
-    host.recordAiReply(key);
+    try { host.recordAiReply(key); }
+    catch { throw Error('图片已发送，回执记录失败，请核对历史，勿重发（记录结果未知）'); }
     return { ok: true, key, representation, bytes: bytes.length, mimeType: mimeForFormat(info.format), messageId: receipt.message_id };
   }
 

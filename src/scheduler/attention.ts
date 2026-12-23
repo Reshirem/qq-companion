@@ -9,7 +9,7 @@ import {
 import type { RecallEvent, IncomingQQEvent, QQChannel, SocialRequestEvent } from '../qq/channel.ts';
 import { summarizeFailures } from '../runtime/failure-review.ts';
 import { foregroundEvent, localTime } from '../runtime/foreground-event.ts';
-import { describeAge, serializeModelData } from '../qq/model-view.ts';
+import { AUTO_HISTORY_MAX_BYTES, describeAge, serializeModelData } from '../qq/model-view.ts';
 import type { BrainTurnOptions, TrustTier } from '../runtime/brain.ts';
 import type { EvalTrigger } from '../runtime/eval-store.ts';
 import type { AcpStatusSnapshot } from '../runtime/grok-acp.ts';
@@ -62,6 +62,7 @@ export interface AttentionChannelLike {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
   getLastAiReplyAt(key: string): number;
+  getStatus?: QQChannel['getStatus'];
   getUnreadCount?(key: string): number;
   isRecalled?(key: string, id: string): boolean;
   isKeyAllowed?(key: string): boolean;
@@ -85,6 +86,7 @@ export interface AttentionSchedulerOptions {
   retryMaxMs?: number;
   onSleepChange?: (sleeping: boolean) => void;
   onLifeChange?: () => void;
+  onDrawingChange?: () => void;
   onActivity?: () => void;
   now?: () => number;
 }
@@ -174,19 +176,24 @@ export class AttentionScheduler extends EventEmitter {
   private readonly retryMaxMs: number;
   private readonly onSleepChange?: (sleeping: boolean) => void;
   private readonly onLifeChange?: () => void;
+  private readonly onDrawingChange?: () => void;
   private readonly onActivity?: () => void;
   private readonly nowFn: () => number;
 
   private sleeping: boolean;
   private pending = new Map<string, QueuedWake>();
   private pendingDelegateReports: DelegateTaskRow[] = [];
+  private reportingDrawingId = 0;
   private activeTurnTrustTier: TrustTier = 'trusted';
   private activeTurnSourceScope = 'webui';
   private handingOffThought = false;
   private chatTurn?: {
     scope: string;
+    wakeMessageId?: string;
+    drawingContext?: { account: string; requester: string };
     receipt?: Promise<unknown>;
     handoff?: BrainTurnOptions['delegateReview'];
+    drawing?: DelegateTaskRow['drawing'];
   };
   private hotDebounces = new Map<string, PendingDebounce>();
   private coldDebounces = new Map<string, PendingDebounce>();
@@ -226,6 +233,7 @@ export class AttentionScheduler extends EventEmitter {
     this.retryMaxMs = Math.max(this.retryBaseMs, options.retryMaxMs ?? 30 * 60_000);
     this.onSleepChange = options.onSleepChange;
     this.onLifeChange = options.onLifeChange;
+    this.onDrawingChange = options.onDrawingChange ?? options.onLifeChange;
     this.onActivity = options.onActivity;
     this.nowFn = options.now ?? (() => Date.now());
     this.sleeping = options.initialSleeping === true;
@@ -268,6 +276,8 @@ export class AttentionScheduler extends EventEmitter {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.channel.on('status', this.onDrawingReady);
+    this.runtime.on('status', this.onDrawingReady);
     this.channel.on('recall', this.onRecall as (...args: unknown[]) => void);
     this.channel.on('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.channel.on('social_request', this.onSocialRequestBound as (...args: unknown[]) => void);
@@ -279,6 +289,8 @@ export class AttentionScheduler extends EventEmitter {
   stop(): void {
     this.channel.clearRecallViews?.();
     this.started = false;
+    this.channel.off('status', this.onDrawingReady);
+    this.runtime.off('status', this.onDrawingReady);
     this.channel.off('recall', this.onRecall as (...args: unknown[]) => void);
     this.channel.off('incoming', this.onIncomingBound as (...args: unknown[]) => void);
     this.channel.off('social_request', this.onSocialRequestBound as (...args: unknown[]) => void);
@@ -334,19 +346,47 @@ export class AttentionScheduler extends EventEmitter {
 
   getSendTurn(): object | undefined { return this.chatTurn; }
 
+  drawingHandoff(scope: string) {
+    return this.chatTurn?.scope === scope ? this.chatTurn.drawing : undefined;
+  }
+
+  drawingRequestId(scope: string) {
+    return this.chatTurn?.scope === scope ? this.chatTurn.wakeMessageId : undefined;
+  }
+
+  /** The first current history page gets the same context with or without Native prefetch. */
+  withDrawingContext(scope: string, turn: object | undefined, page: Record<string, unknown>, maxChars?: number) {
+    const current = this.chatTurn;
+    if (!current?.drawingContext || current !== turn || current.scope !== scope || !page.count) return page;
+    const { account, requester } = current.drawingContext;
+    current.drawingContext = undefined;
+    if (!account || this.channel.getStatus?.().account !== account) return page;
+    const rows = this.lifeStore?.recentDrawings(scope, account, requester, this.activeTurnTrustTier);
+    if (!rows?.length) return page;
+    // History has already selected whole messages and computed its unread cursor.
+    // Fit only optional hints into the remaining space, newest first.
+    const size = (s: string) => maxChars ? s.length : Buffer.byteLength(s);
+    const room = (maxChars ?? AUTO_HISTORY_MAX_BYTES) - size(serializeModelData(page,this.nowFn()));
+    while (rows.length) {
+      if (size(',"recentDrawings":' + JSON.stringify(rows)) <= room) return { ...page, recentDrawings:rows };
+      rows.shift();
+    }
+    return page;
+  }
+
   /** Capture the turn before awaiting QQ so a late receipt can't acknowledge the next chat. */
   textReceipt(scope: string) {
     const turn = this.chatTurn;
     if (turn?.scope === scope && !turn.handoff) return () => { turn.receipt = Promise.resolve(); };
   }
 
-  prepareDelegate(scope: string, ack: unknown) {
+  prepareDelegate(scope: string, ack: unknown, name = 'self_delegate') {
     const turn = this.chatTurn;
     if (!turn) return;
     const evidence = () => {
       const calls = this.runtime.getActiveTurn?.()?.tools ?? [];
       // A successful start supersedes previous failed delegation attempts.
-      return summarizeFailures([...calls, { name:'self_delegate', status:'done' }], turn.handoff);
+      return summarizeFailures([...calls, { name, status:'done' }], turn.handoff);
     };
     return async () => {
       if (turn !== this.chatTurn || turn.scope !== scope) throw Error('发起委派的聊天已结束');
@@ -354,7 +394,7 @@ export class AttentionScheduler extends EventEmitter {
       const sentAck = !turn.receipt;
       if (!turn.receipt) {
         const text = typeof ack === 'string' ? ack.trim() : '';
-        if (!text) throw Error('请在 self_delegate 的 ack 里写一句给当前会话的接话，再次调用。任务尚未启动。');
+        if (!text) throw Error('请在 ' + name + ' 的 ack 里写一句给当前会话的接话，再次调用。任务尚未启动。');
         if (!this.channel.sendMessage) throw Error('QQ 通道未就绪');
         turn.receipt = this.channel.sendMessage({key:scope, messages:[text]});
       }
@@ -371,7 +411,8 @@ export class AttentionScheduler extends EventEmitter {
 
   enqueueDelegateCompletion(task: DelegateTaskRow): void {
     const target = String(task.notifyTargetKey ?? '').trim().toLowerCase();
-    if (!target || task.parentTaskId) return;
+    if (!target || task.parentTaskId || task.id === this.reportingDrawingId) return;
+    if (task.drawing && this.lifeStore?.getDelegateTask(task.id)?.drawing?.reported) return;
     if (!this.pendingDelegateReports.some((t) => t.id === task.id)) {
       this.pendingDelegateReports.push(task);
     }
@@ -379,7 +420,8 @@ export class AttentionScheduler extends EventEmitter {
   }
 
   consumeDelegateReport(id: number, scope: string): boolean {
-    const index = this.pendingDelegateReports.findIndex(t => t.id === id && t.notifyTargetKey === scope);
+    // Reading a drawing's progress never replaces its delivery turn.
+    const index = this.pendingDelegateReports.findIndex(t => !t.drawing && t.id === id && t.notifyTargetKey === scope);
     if (index < 0) return false;
     this.pendingDelegateReports.splice(index, 1);
     return true;
@@ -394,8 +436,20 @@ export class AttentionScheduler extends EventEmitter {
     return (st.context?.tokens ?? 0) >= limit;
   }
 
+  private readonly onDrawingReady = () => {
+    if (this.pendingDelegateReports.some(t => t.drawing && this.canReport(t))) this.notifyProactiveReady();
+  };
+
+  private canReport(task: DelegateTaskRow): boolean {
+    if (this.sleeping && task.notifyTargetKey && task.notifyTargetKey !== 'webui') return false;
+    if (!task.drawing?.requestMessageId) return true;
+    const qq = this.channel.getStatus?.();
+    return this.runtime.getStatus().state === 'ready' && Boolean(qq?.connected) &&
+      qq?.account === task.drawing.account && this.channel.isKeyAllowed?.(task.notifyTargetKey) !== false;
+  }
+
   private hasEligibleDevReport(): boolean {
-    return this.pendingDelegateReports.some((t) => !this.sleeping || !t.notifyTargetKey || t.notifyTargetKey === 'webui');
+    return this.pendingDelegateReports.some(t => this.canReport(t));
   }
 
   notifyProactiveReady(): void {
@@ -547,6 +601,8 @@ export class AttentionScheduler extends EventEmitter {
   }
 
   private readonly onRecall = ({ key, messageId, unreadCount, replacement }: RecallEvent) => {
+    const account = String(this.channel.getStatus?.().account || '');
+    if (account && this.lifeStore?.withdrawDrawings(account, key, 'id:' + messageId)) this.onDrawingChange?.();
     const active = this.evaluatingPassive.get(key);
     if (active) active.stale = true;
     this.groupSummaries.delete(key);
@@ -855,13 +911,14 @@ export class AttentionScheduler extends EventEmitter {
     const prompt = formatMetadataWakePrompt(next, trustTier, now);
     const chat = !next.key.startsWith('social:');
     const prepareQQ = chat && this.channel.prepareHistory ? async () => {
+      const turn = this.chatTurn;
       const page = await this.channel.prepareHistory!({ key: next.key, includeSeen: next.needsConfirm, staged: true });
       if (!page.payload.count) { page.close(); throw new Error('暂未取得 QQ 正文'); }
       const { key, ...payload } = page.payload;
       const hasContext = (payload.messages as Array<{ new?: boolean }>).some(m => !m.new);
       const modelSummary = !hasContext || payload.hasMoreUnread ? next.topicNote : undefined;
       return {
-        text: serializeModelData({ ...payload, modelSummary }, now),
+        text: serializeModelData(this.withDrawingContext(next.key,turn,{ ...payload, modelSummary }), now),
         prompt: formatMetadataWakePrompt(next, trustTier, now, true),
         confirm: page.confirm, close: page.close,
       };
@@ -869,7 +926,10 @@ export class AttentionScheduler extends EventEmitter {
 
     this.activeTurnTrustTier = trustTier;
     this.activeTurnSourceScope = batch[0]?.key || '';
-    if (chat) this.chatTurn = { scope: next.key };
+    if (chat) this.chatTurn = {
+      scope: next.key, wakeMessageId: next.messageId ? 'id:' + next.messageId : undefined,
+      drawingContext: { account: String(this.channel.getStatus?.().account || ''), requester: next.userId },
+    };
     this.onActivity?.();
 
     let failed = false;
@@ -972,25 +1032,48 @@ export class AttentionScheduler extends EventEmitter {
       }
     }
 
-    const delIdx = this.pendingDelegateReports.findIndex((t) => !this.sleeping || !t.notifyTargetKey || t.notifyTargetKey === 'webui');
-    if (delIdx >= 0) {
-      const [task] = this.pendingDelegateReports.splice(delIdx, 1);
+    while (this.pendingDelegateReports.length) {
+      const index = this.pendingDelegateReports.findIndex(t => this.canReport(t));
+      if (index < 0) break;
+      const [pending] = this.pendingDelegateReports.splice(index, 1);
+      const task = pending.drawing ? this.lifeStore?.getDelegateTask(pending.id) ?? pending : pending;
+      const art = task.drawing;
+      if (art?.reported || art?.deliveryStatus === 'sent' || art?.deliveryStatus === 'withdrawn') continue;
+      if (art?.requestMessageId && this.channel.isRecalled?.(task.notifyTargetKey, art.requestMessageId.slice(3))) {
+        if (this.lifeStore?.withdrawDrawings(art.account, task.notifyTargetKey, art.requestMessageId)) this.onDrawingChange?.();
+        continue;
+      }
+      if (art) this.reportingDrawingId = task.id;
       const ownerQQ = this.getConfig().qq.ownerQQ.trim();
       const targetKey = String(task.notifyTargetKey ?? '').trim();
       const ok = await this.runProactiveTurn({
         trigger: 'delegate',
         event: 'delegate.result', now,
-        delegateReview: { ...task.review, status: task.status },
+        delegateReview: { ...task.review, status: task.status }, drawing: art,
         data: { id: task.id, title: task.title, status: task.status,
+          drawing: art && {
+            requestMessageId: art.requestMessageId, requesterId: art.requesterId, requestText: art.requestText,
+            previousId: art.previousId, originalId: art.originalId, referenceCount: art.referencePaths.length,
+            referenceCheck: art.referenceCheck,
+            outputPath: art.outputPath, width: art.width, height: art.height,
+            deliveryStatus: art.deliveryStatus, deliveryError: art.deliveryError,
+            next: art.deliveryStatus === 'unknown' ? '先核对原会话历史，勿直接重发'
+              : !art.outputPath ? '尚未发图，按错误判断换参考图、补充资料或说明情况。重试可用 baseId 沿用原输入'
+              : art.referenceCheck === 'missing' ? '绘图工具遗漏了指定参考图，可用 qq_view_local_image 核对成品后决定是否交付'
+              : art.requestMessageId ? '还原形象或改图时可用 qq_view_local_image 对照委托检查。决定交付后用 qq_send_image 将 outputPath 发回原会话'
+              : '私人作品，按需查看',
+          },
           failedTools: task.review?.failedTools?.length ? task.review.failedTools : undefined,
           proposed: task.review?.proposed || undefined,
           result: (task.summary || task.errorText).slice(0, 1400), origin: task.trustOrigin },
         trustTier: task.trustOrigin === 'external' ? 'external' : classifyProactiveTargetTrust(targetKey, ownerQQ, { emptyIsWebui: true }),
         sourceScope: targetKey || 'webui',
       });
-      if (!ok) {
-        this.pendingDelegateReports.unshift(task);
+      if (art) {
+        this.reportingDrawingId = 0;
+        if (ok && this.started) this.lifeStore?.markDrawingReported(task.id);
       }
+      if (!ok) this.pendingDelegateReports.unshift(task);
       return ok;
     }
 
@@ -1071,6 +1154,7 @@ export class AttentionScheduler extends EventEmitter {
     trigger: EvalTrigger;
     event: string;
     delegateReview?: BrainTurnOptions['delegateReview'];
+    drawing?: DelegateTaskRow['drawing'];
     now: number;
     data: object;
     trustTier?: TrustTier;
@@ -1082,7 +1166,7 @@ export class AttentionScheduler extends EventEmitter {
     this.activeTurnSourceScope = params.sourceScope || 'proactive';
     this.handingOffThought = params.trigger === 'self-thought';
     if (params.delegateReview && /^(?:private|group):/.test(this.activeTurnSourceScope)) {
-      this.chatTurn = { scope: this.activeTurnSourceScope, handoff: params.delegateReview };
+      this.chatTurn = { scope: this.activeTurnSourceScope, handoff: params.delegateReview, drawing: params.drawing };
     }
     this.emit('status', this.getStatus());
     this.onLifeChange?.();
@@ -1098,6 +1182,7 @@ export class AttentionScheduler extends EventEmitter {
       if (stopReason === 'error') {
         throw new Error(res?.errorText || '模型请求返回 error');
       }
+      if (params.drawing && /^(cancel|max_|timeout)/.test(stopReason)) return false;
       if (
         stopReason !== 'canceled' &&
         stopReason !== 'cancelled' &&

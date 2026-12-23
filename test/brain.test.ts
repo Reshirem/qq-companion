@@ -928,16 +928,17 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const server = path.join(rootDir, 'qq.mjs');
   fs.writeFileSync(server, `
     import readline from 'node:readline';
-    const tools = ['qq_get_conversation_history','qq_send_message','qq_send_image','evo_propose','self_delegate','self_delegate_list'].map(name => ({
-      name, description: name, inputSchema: { type:'object',properties: {id:{type:'number'},key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
+    const tools = ['qq_get_conversation_history','qq_send_message','qq_send_image','evo_propose','self_delegate','self_draw','self_delegate_list'].map(name => ({
+      name, description: name, inputSchema: { type:'object',properties: {id:{type:'number'},waitSec:{type:'number'},key:{type:'string'},messages:{type:'string'},continueTurn:{type:'boolean'}} }
     }));
     for await (const line of readline.createInterface({input:process.stdin})) {
       if (!line.trim()) continue;
       const {id,method,params} = JSON.parse(line);
       if (id == null) continue;
       const result = method === 'tools/list' ? { tools } : method === 'tools/call'
-        ? { isError: params.arguments.messages === 'bad', content: [{type:'text',text:params.name === 'self_delegate'
-          ? JSON.stringify({id:17,replyTarget:params.arguments.key,acknowledged:true})
+        ? { isError: params.arguments.messages === 'bad', content: [{type:'text',text:['self_delegate','self_draw'].includes(params.name)
+          ? JSON.stringify({id:17,replyTarget:params.arguments.key,acknowledged:params.arguments.messages !== 'unackedDraw',
+              status:params.arguments.messages === 'reuseDraw' ? 'completed' : 'running',reused:params.arguments.messages === 'reuseDraw'})
           : params.name === 'self_delegate_list' ? JSON.stringify({items:[{id:17,status:'completed',review:{failedTools:['qq_send_image']}}]}) : 'receipt'}] }
         : {protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'mock-qq',version:'1'}};
       console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
@@ -972,7 +973,8 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
       const tools: Record<string,string> = {
         send:'qq_send_message', bad:'qq_send_message', continue:'qq_send_message', report:'qq_send_message',
         image:'qq_send_image', fail1:'qq_send_image', fail2:'qq_send_image',
-        propose:'evo_propose', badProposal:'evo_propose', delegate:'self_delegate',
+        propose:'evo_propose', badProposal:'evo_propose', delegate:'self_delegate', draw:'self_draw',
+        continueDraw:'self_draw', reuseDraw:'self_draw', unackedDraw:'self_draw', failDraw:'self_draw', mixedDraw:'self_draw',
         shellError:'shell_pwsh', shellOk:'shell_pwsh',
         list:'self_delegate_list', pull:'self_delegate_list',
       };
@@ -981,10 +983,13 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
         ? [{type:'toolCall', id:'call_'+inputs.length, name:send, arguments:send === 'shell_pwsh' ? {
             command: action === 'shellError' ? 'Write-Output "anonymous-probe"; exit 7' : 'Write-Output "recovered"',
           } : {
-            ...(action === 'pull' ? {id:17} : {}), key:scope, continueTurn:action==='continue',
+            ...(action === 'pull' ? {id:17,waitSec:60} : {}), key:scope, continueTurn:action==='continue' || action==='continueDraw',
             messages:action.startsWith('fail') || action === 'badProposal' ? 'bad' : action,
           }}]
         : [{type:'text',text:action}];
+      if (action === 'mixedDraw') {
+        content.push({type:'toolCall', id:'list_'+inputs.length, name:'self_delegate_list', arguments:{}});
+      }
       const message: AssistantMessage = {
         role:'assistant', content, api:model.api, model:model.id, provider:model.provider,
         timestamp:Date.now(), stopReason: send ? 'toolUse' : 'stop',
@@ -1093,7 +1098,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     const res = report ? await brain.sendPrompt(JSON.stringify({ event:'delegate.result', scope, ...report }), {
       trigger:'delegate', trustTier:'external', sourceScope:scope, delegateReview:report,
     }) : await wake();
-    if (report && actions[0] === 'send') assert.ok(!res.record!.flags.includes('empty_reply'));
+    if (report && ['send','unackedDraw'].includes(actions[0])) assert.ok(!res.record!.flags.includes('empty_reply'));
     await brain.waitForReflections();
     const reviews = store.listTurns({trigger:'reflection',afterId:res.record!.id}).items;
     assert.ok(reviews.length <= 1);
@@ -1119,6 +1124,18 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     assert.deepEqual(await invoke(['fail1','image']), [['qq_send_image','failed'],['qq_send_image','done']]);
     assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
   });
+  await t.test('an acknowledged QQ drawing yields the foreground before the model can poll it', async () => {
+    assert.deepEqual(await invoke(['draw','pull','done']), [['self_draw','done']]);
+    assert.equal(brain.getStatus().state,'ready');
+    assert.deepEqual(await invoke(['continueDraw','send']), [['self_draw','done'],['qq_send_message','done']]);
+    assert.deepEqual(await invoke(['mixedDraw','send']), [
+      ['self_draw','done'],['self_delegate_list','done'],['qq_send_message','done'],
+    ]);
+    assert.deepEqual(await invoke(['unackedDraw','send']), [['self_draw','done'],['qq_send_message','done']]);
+    assert.deepEqual(await invoke(['unackedDraw','pull','done'],{id:16,status:'failed'}), [['self_draw','done']]);
+    assert.deepEqual(await invoke(['reuseDraw','image']), [['self_draw','done'],['qq_send_image','done']]);
+    assert.deepEqual(await invoke(['failDraw','draw','pull','done']), [['self_draw','failed'],['self_draw','done']]);
+  });
   await t.test('defer a decision until the matching delegate report, even after reset', async () => {
     assert.deepEqual(await invoke(['fail1','delegate','done','propose']), [
       ['qq_send_image','failed'],['self_delegate','done'],
@@ -1140,6 +1157,7 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     assert.deepEqual(await invoke(['delegate','fail1','send','propose']), [
       ['self_delegate','done'],['qq_send_image','failed'],['qq_send_message','done'],['evo_propose','done'],
     ]);
+    assert.deepEqual(await invoke(['draw','done','propose'], report), [['self_draw','done']]);
     assert.deepEqual(await invoke(['delegate','done','propose'], report), [['self_delegate','done']]);
     assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
     assert.deepEqual(await invoke(['done','propose'],{ ...report, proposed:true }), []);

@@ -252,6 +252,31 @@ test('WebSearchService.fetchPage blocks local/private targets, extracts direct H
   assert.ok(blocked.content.includes('Tavily Extract'));
 });
 
+test('web_fetch exposes bounded public image candidates in page order without downloading them', async () => {
+  const cfg = makeWebConfig({tavilyApiKey:''});
+  const html = '<meta property="og:image" content="/cover.jpg"><body>' +
+    '<img src="https://localhost/local.png"><img src="./other.png?a=1&amp;b=2">' +
+    '<img src="/cover.jpg"><img src="data:image/png;base64,noise">' + 'content '.repeat(40) + '</body>';
+  let hits = 0;
+  const svc = new WebSearchService({ getConfig:()=>cfg, fetchImpl:async()=>{
+    hits++;
+    return new Response(html,{headers:{'content-type':'text/html'}});
+  } });
+  const page = await svc.fetchPage({url:'https://app.example/official/index'});
+  assert.deepEqual(page.imageUrls, ['https://app.example/cover.jpg','https://app.example/official/other.png?a=1&b=2']);
+  assert.equal(hits,1);
+});
+
+test('picture elements provide an actual source instead of a tracking pixel or placeholder', async () => {
+  const cfg = makeWebConfig({tavilyApiKey:''});
+  const html = '<picture><source srcset="/photo-small.webp 100w, /photo.webp 400w" type="image/webp">' +
+    '<img src="/assets/artwork/1x1.gif"></picture><img srcset="tiny.png 1x, large.png 2x">' +
+    '<img src="/tracker.jpg" width="1" height="1">' + 'content '.repeat(40);
+  const svc = new WebSearchService({ getConfig:()=>cfg, fetchImpl:async()=>new Response(html,{headers:{'content-type':'text/html'}}) });
+  const page = await svc.fetchPage({url:'https://app.example/official/index'});
+  assert.deepEqual(page.imageUrls, ['https://app.example/photo.webp','https://app.example/official/large.png']);
+});
+
 test('web stdio MCP server responds to initialize and exposes strictly web_search and web_fetch', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'web-search', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],

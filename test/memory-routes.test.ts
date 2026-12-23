@@ -235,25 +235,29 @@ test('recent history drops cross-scope lookups while retaining same-scope tool p
     content: calls.map(call => ({ type: 'toolCall' as const, ...call })),
   }, ...calls.map(({ id, name }) => ({
     role: 'toolResult' as const, timestamp: 2, toolName: name, toolCallId: id, isError: false,
-    content: [{ type: 'text' as const, text: JSON.stringify({ messages: [{ text: id }] }) }],
+    content: [{ type: 'text' as const, text: JSON.stringify({ messages: [{ text: id }],
+      ...(name === 'qq_get_conversation_history' && {recentDrawings:[{request:'上一位委托人的绘图摘要'}]}) }) }],
   }))], origin);
   assert.deepEqual(view.flatMap(m => m.role === 'toolResult' ? [m.toolCallId] : []), ['a', 'd']);
   assert.doesNotMatch(JSON.stringify(view), /private:30003/);
-  const delegated = (id: string, ack: string, sentAck: boolean) => [user, {
+  assert.doesNotMatch(JSON.stringify(view), /上一位委托人/);
+  const delegated = (id: string, ack: string, sentAck: boolean, name = 'self_delegate') => [user, {
     role: 'assistant' as const, timestamp: 1, stopReason: 'toolUse' as const,
     api:'openai-completions' as const, provider:'mock', model:'mock',
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    content: [{type:'toolCall' as const,id,name:'self_delegate',arguments:{title:'查证',ack}}],
+    content: [{type:'toolCall' as const,id,name,arguments:{title:'查证',ack}}],
   }, {
-    role:'toolResult' as const, timestamp:2, toolName:'self_delegate', toolCallId:id, isError:false,
+    role:'toolResult' as const, timestamp:2, toolName:name, toolCallId:id, isError:false,
     content:[{type:'text' as const,text:JSON.stringify({id:1, acknowledged:true, sentAck})}],
   }];
-  const turns = [...delegated('1','已接话',true), ...delegated('2','未采用的措辞',false)];
+  const turns = [...delegated('1','已接话',true), ...delegated('2','未采用的措辞',false),
+    ...delegated('3','我来画',true,'self_draw'), ...delegated('4','未采用的措辞',false,'self_draw')];
   const recent = JSON.stringify(recentHistory(turns, origin));
   assert.match(recent, /已接话/);
   assert.doesNotMatch(recent, /未采用的措辞/);
   const older = JSON.stringify(recentHistory([...turns, ...view, ...view], origin));
   assert.match(older, /已接话/);
+  assert.match(older, /我来画/);
   assert.doesNotMatch(older, /未采用的措辞/);
 });

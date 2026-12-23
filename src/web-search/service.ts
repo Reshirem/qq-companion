@@ -1,4 +1,5 @@
 import { resolveWebSearchKeys, type CompanionConfig, type WebSearchConfig, type WebSearchPriority } from '../config.ts';
+import { publicImageUrl } from '../media/public-image.ts';
 
 export type WebSearchProviderId = 'tavily' | 'deepseek' | 'bing';
 
@@ -19,6 +20,7 @@ export interface WebSearchResponse {
 
 export interface WebFetchResponse {
   url: string;
+  imageUrls?: string[];
   finalUrl?: string;
   title?: string;
   via: 'direct' | 'tavily-extract';
@@ -112,6 +114,31 @@ export function decodeHtmlEntities(text: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&');
+}
+
+function publicImageLinks(html: string, base: string) {
+  const urls = new Set<string>();
+  let budget = 2400;
+  for (const match of html.matchAll(/<(meta|img|source)\b[^>]{1,4096}>/gi)) {
+    const fields = new Map([...match[0].matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)]
+      .map(m=>[m[1].toLowerCase(),m[2] ?? m[3] ?? m[4]]));
+    const meta = match[1].toLowerCase() === 'meta';
+    if (meta && !/^(?:og:image(?::(?:url|secure_url))?|twitter:image(?::src)?)$/i.test(fields.get('property') || fields.get('name') || '')) continue;
+    if (fields.get('width') === '1' && fields.get('height') === '1') continue;
+    const variants = fields.get('srcset')?.split(',').map(value=>value.trim().split(/\s+/));
+    const largest = variants?.sort((a,b)=>(parseFloat(b[1]) || 1) - (parseFloat(a[1]) || 1))[0]?.[0];
+    const raw = meta ? fields.get('content') : largest || fields.get('data-src') ||
+      (match[1].toLowerCase() === 'img' ? fields.get('src') : undefined);
+    if (!raw || /(?:^|\/)1x1\.(?:png|gif)(?:[?#]|$)/i.test(raw)) continue;
+    try {
+      const url = publicImageUrl(new URL(decodeHtmlEntities(raw),base).href);
+      if (urls.has(url) || url.length > budget) continue;
+      urls.add(url);
+      budget -= url.length;
+      if (urls.size === 5) break;
+    } catch { /* Not a public image candidate. */ }
+  }
+  return urls.size ? [...urls] : undefined;
 }
 
 export function extractReadableHtml(html: string): { title: string; text: string } {
@@ -472,7 +499,7 @@ export class WebSearchService {
     return { title: first?.title ? String(first.title).trim().slice(0, 180) : undefined, content };
   }
 
-  private async fetchDirectPage(startUrl: string, timeoutMs: number): Promise<{ finalUrl: string; title: string; text: string; isHtml: boolean }> {
+  private async fetchDirectPage(startUrl: string, timeoutMs: number): Promise<{ finalUrl: string; title: string; text: string; isHtml: boolean; imageUrls?: string[] }> {
     let currentUrl = startUrl;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const res = await this.fetchImpl(currentUrl, {
@@ -502,7 +529,7 @@ export class WebSearchService {
       const isHtml = ctype.includes('html') || /^\s*<!doctype\s+html|<html\b/i.test(body.slice(0, 400));
       if (isHtml) {
         const extracted = extractReadableHtml(body);
-        return { finalUrl: currentUrl, title: extracted.title, text: extracted.text, isHtml: true };
+        return { finalUrl: currentUrl, title: extracted.title, text: extracted.text, isHtml: true, imageUrls:publicImageLinks(body,currentUrl) };
       }
       return { finalUrl: currentUrl, title: '', text: body.trim(), isHtml: false };
     }
@@ -518,7 +545,7 @@ export class WebSearchService {
     const maxChars = Math.min(12_000, Math.max(500, Math.round(Number(params.maxChars) || ws.maxFetchChars || 5_000)));
     const tavilyKey = resolveWebSearchKeys(ws).tavily.key;
 
-    let directResult: { finalUrl: string; title: string; text: string; isHtml: boolean } | null = null;
+    let directResult: Awaited<ReturnType<WebSearchService['fetchDirectPage']>> | null = null;
     let directError = '';
     try {
       directResult = await this.fetchDirectPage(url, ws.timeoutMs);
@@ -538,6 +565,7 @@ export class WebSearchService {
           ...(directResult?.finalUrl && directResult.finalUrl !== url ? { finalUrl: directResult.finalUrl } : {}),
           ...(extracted.title || directResult?.title ? { title: extracted.title || directResult?.title } : {}),
           via: 'tavily-extract',
+          imageUrls: directResult?.imageUrls,
           truncated,
           chars: content.length,
           content,
@@ -559,6 +587,7 @@ export class WebSearchService {
       ...(directResult.finalUrl !== url ? { finalUrl: directResult.finalUrl } : {}),
       ...(directResult.title ? { title: directResult.title } : {}),
       via: 'direct',
+      imageUrls: directResult.imageUrls,
       truncated,
       chars: content.length,
       content: content || '（页面未提取到可读文本，可能是纯前端渲染页面；配置 Tavily Key 后可自动深度提取）',

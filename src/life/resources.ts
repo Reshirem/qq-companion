@@ -1,6 +1,6 @@
 import os from 'node:os';
 
-export type BackgroundKind = 'delegate' | 'solo' | 'memory' | 'reflection' | 'evolution';
+export type BackgroundKind = 'delegate' | 'drawing' | 'solo' | 'memory' | 'reflection' | 'evolution';
 type Ticket = {
   kind: BackgroundKind;
   grant: (release: () => void) => void;

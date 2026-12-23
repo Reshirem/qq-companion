@@ -217,7 +217,7 @@ test('workspace file preview lists safe files and blocks path traversal', () => 
   }
 });
 
-test('life stdio MCP server responds to initialize and exposes the 9 self-life & delegate tools', async () => {
+test('life stdio MCP server responds to initialize and exposes life, drawing and delegate tools', async () => {
   const child = spawn(process.execPath, [path.join(ROOT, 'src', 'life', 'mcp-server.ts')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, QQ_COMPANION_ROOT: ROOT, LIFE_MCP_ACTOR: 'solo' },
@@ -256,6 +256,7 @@ test('life stdio MCP server responds to initialize and exposes the 9 self-life &
       'self_schedule_cancel',
       'self_thought_push',
       'self_thought_resolve',
+      'self_draw',
       'self_delegate',
       'self_delegate_list',
     ],

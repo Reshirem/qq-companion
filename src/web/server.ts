@@ -594,6 +594,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           lifeStore: deps.lifeStore,
           lifeRunner: deps.lifeRunner,
           qqChannel: deps.qqChannel,
+          mediaService: deps.mediaService,
           scheduler: deps.scheduler,
           onLifeChange: broadcastLife,
           readJsonBody,
@@ -609,6 +610,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           getConfig: deps.getConfig,
           setConfig: deps.setConfig,
           webSearch: deps.webSearch,
+          getSecrets: () => collectConfigSecrets(deps.getConfig(), deps.consoleToken),
           readJsonBody,
           sendJson,
         })
@@ -651,6 +653,9 @@ export function createWebServer(deps: WebServerDeps): http.Server {
       if (
         await handleMediaRoutes(req, res, url, {
           scheduler: deps.scheduler,
+          lifeStore: deps.lifeStore,
+          lifeRunner: deps.lifeRunner,
+          qqChannel: deps.qqChannel,
           getConfig: deps.getConfig,
           mediaService: deps.mediaService,
           cardService: deps.cardService,

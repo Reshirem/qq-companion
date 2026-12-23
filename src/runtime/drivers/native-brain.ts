@@ -961,6 +961,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     let page: Awaited<ReturnType<NonNullable<BrainTurnOptions['prepareQQ']>>> | undefined;
     let sent = false;
     let failedSend = false;
+    let drawingHandedOff = false;
     let stoppedAtLimit = false;
 
     let modelCalls = 0;
@@ -1004,19 +1005,27 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         }
         if ((ordinary || handoff) && message.role === 'assistant') {
           const calls = message.content.filter(c => c.type === 'toolCall');
+          const handedOffDraws = new Set<string>();
           for (const call of calls) {
             const result = toolResults.find(r => r.toolCallId === call.id);
             if (result) {
               review = summarizeFailures([{ name: call.name, status: result.isError ? 'failed' : 'done' }], review);
             }
-            if ((call.name === 'self_delegate' || call.name === 'self_delegate_list') && result && !result.isError) {
+            const startsTask = call.name === 'self_delegate' || call.name === 'self_draw';
+            if ((startsTask || call.name === 'self_delegate_list') && result && !result.isError) {
               const block = result.content[0];
               if (block?.type !== 'text') continue;
               let receipt;
               try { receipt = JSON.parse(block.text); } catch { continue; }
-              if (call.name === 'self_delegate' && receipt?.replyTarget === sourceScope && Number.isSafeInteger(receipt.id)) {
+              if (startsTask && receipt?.replyTarget === sourceScope && Number.isSafeInteger(receipt.id) &&
+                  !(receipt.reused && receipt.status === 'completed')) {
                 // Earlier failures now belong to this task. Later ones still need a decision.
-                pendingTasks.add(receipt.id);
+                if (call.name === 'self_delegate') {
+                  pendingTasks.add(receipt.id);
+                } else if (receipt.status === 'running' && (receipt.acknowledged === true || handoff)) {
+                  // A retry during a QQ handoff already has the original acknowledgement.
+                  handedOffDraws.add(call.id);
+                }
                 review = {};
                 failedTask = false;
                 if (receipt.acknowledged === true) { sent = true; failedSend = false; }
@@ -1034,9 +1043,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
             failedSend = !result || result.isError;
             if (!failedSend) sent = true;
           }
-          if (sent && calls.length && calls.every(c => c.name.startsWith('qq_send_') &&
-              c.arguments.key === sourceScope && !c.arguments.continueTurn) &&
-              toolResults.length === calls.length && toolResults.every(r => !r.isError)) return { action: 'end' };
+          if (calls.length && calls.every(c => !c.arguments.continueTurn &&
+              (handedOffDraws.has(c.id) || (sent && c.name.startsWith('qq_send_') && c.arguments.key === sourceScope))) &&
+              toolResults.length === calls.length && toolResults.every(r => !r.isError)) {
+            drawingHandedOff = handedOffDraws.size > 0;
+            return { action: 'end' };
+          }
         }
         if (modelCalls >= maxSteps && toolResults.length) {
           stoppedAtLimit = true;
@@ -1247,6 +1259,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           assistantText,
           thinkingText,
           toolCalls,
+          drawingHandedOff,
           stopReason,
           errorText,
           durationMs,

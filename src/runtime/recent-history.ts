@@ -44,7 +44,7 @@ function readPage(text: string, scope: string, seen: Set<string>, compact: boole
   }
   if (!messages.length) return null;
   return JSON.stringify(compact ? { messages: messages.slice(-4) } :
-    { ...page, count: messages.length, messages, modelSummary: undefined, topic: undefined });
+    { ...page, count: messages.length, messages, modelSummary: undefined, topic: undefined, recentDrawings: undefined });
 }
 
 // Keep external text in paired tool results, even for an older silent exchange.
@@ -81,11 +81,11 @@ function project(turn: Message[], origin: Origin, seen: Set<string>, compact: bo
     // A prior lookup or queued thought is not a standing reminder.
     if (call.name === 'self_state_get' || call.name === 'self_thought_push' || call.name === 'self_thought_resolve') return false;
     if (compact) {
-      if (!result.isError && /^(qq_send_|self_schedule_create$|self_delegate$|evo_propose$)/.test(call.name)) {
+      if (!result.isError && /^(qq_send_|self_schedule_create$|self_delegate$|self_draw$|evo_propose$)/.test(call.name)) {
         const { key, messages, replyToMessageId, title, dueAt, inMinutes, targetKey } = call.arguments;
         const receipt = json(raw);
         if (receipt?.ok !== false && receipt?.started !== false) {
-          const ack = call.name === 'self_delegate' && receipt?.sentAck === true ? call.arguments.ack : undefined;
+          const ack = (call.name === 'self_delegate' || call.name === 'self_draw') && receipt?.sentAck === true ? call.arguments.ack : undefined;
           actions.push({ action: call.name, key, messages, replyToMessageId, title, dueAt, inMinutes, targetKey, ack,
             id: receipt?.id ?? receipt?.taskId });
         }
@@ -100,7 +100,7 @@ function project(turn: Message[], origin: Origin, seen: Set<string>, compact: bo
       last = msg;
       const content = msg.content.filter(b => b.type === 'toolCall' ? keepCall(b) :
         (!compact && (isWeb || b.type !== 'text' || msg.content.some(c => c.type === 'toolCall')))).map(b => {
-          if (b.type !== 'toolCall' || b.name !== 'self_delegate' || !b.arguments.ack) return b;
+          if (b.type !== 'toolCall' || (b.name !== 'self_delegate' && b.name !== 'self_draw') || !b.arguments.ack) return b;
           const receipt = kept.get(b.id)?.content[0];
           if (receipt?.type === 'text' && json(receipt.text)?.sentAck === true) return b;
           const { ack, ...args } = b.arguments;

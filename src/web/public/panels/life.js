@@ -1,6 +1,6 @@
 import { PersonalLife } from './personal-life.js';
 import { h } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
 import { apiFetch } from '../api.js';
 
@@ -18,7 +18,57 @@ function fmtTime(ms) {
   try { return new Date(ms).toLocaleString('zh-CN', { hour12: false }); } catch { return String(ms); }
 }
 
-export function DelegateTree({ delegates, runner, busy, cancelDelegate }) {
+const deliveryLabels = {
+  private: '私人作品', pending: '待发送', sending: '发送中', sent: '已发送',
+  failed: '发送失败', unknown: '投递结果未知，请核对原会话', withdrawn: '原请求已撤回',
+};
+
+export async function loadDrawingPreview(id) {
+  const data = await apiFetch('/api/life/drawings/preview?id=' + encodeURIComponent(id));
+  const image = data.images?.[0];
+  if (!image?.data || !/^image\/(png|jpeg|gif|webp)$/.test(image.mimeType)) throw new Error('预览图片不可用');
+  return 'data:' + image.mimeType + ';base64,' + image.data;
+}
+
+function DrawingDetails({ task, preview, selectDrawing }) {
+  const art = task.drawing;
+  const ready = task.status === 'completed' && art.outputPath;
+  const delivery = art.deliveryStatus;
+  const tone = delivery === 'sent' ? 'ok' : delivery === 'failed' ? 'danger' : delivery === 'unknown' ? 'warn' : '';
+  return html`
+    <div class="msg-meta">
+      <span class="pill">绘图</span>
+      ${art.requestRecalled && delivery !== 'withdrawn' && html`<span class="pill">原请求已撤回</span>`}
+      ${art.requesterId && html`<span>委托人 ${art.requesterId} · ${task.sourceScope}</span>`}
+      <span>${ready ? '生成于 ' + fmtTime(task.finishedAt) : '创建于 ' + fmtTime(task.startedAt)}</span>
+      ${ready && html`
+        ${art.width && art.height && html`<span>${art.width} × ${art.height}</span>`}
+        <span class=${'pill ' + tone}>${deliveryLabels[delivery] || delivery}</span>
+        ${art.sentMessageId && html`<span>回执 ${art.sentMessageId}</span>`}
+        <button type="button" class="btn sm" aria-expanded=${!!preview?.url} disabled=${preview?.loading}
+          onClick=${() => selectDrawing(preview?.url ? null : task.id)}>
+          ${preview?.url ? '收起预览' : preview?.loading ? '加载中…' : '预览作品'}
+        </button>`}
+    </div>
+    ${art.deliveryError && html`<div class="error-banner">${art.deliveryError}</div>`}
+    ${preview?.error && html`<div class="error-banner" role="alert">${preview.error}</div>`}
+    ${preview?.url && html`<img alt=${task.title} src=${preview.url}
+      style="display:block;max-width:100%;max-height:320px;border-radius:8px;margin:8px 0" />`}
+    <details class="msg-details">
+      <summary>绘图详情</summary>
+      ${art.previousId && html`<div>续画自 #${art.previousId}</div>`}
+      ${art.originalId && art.originalId !== art.previousId && html`<div>初稿 #${art.originalId}</div>`}
+      ${art.referencePaths?.length > 0 && html`<div>参考图 ${art.referencePaths.length} 张　${ready || art.referenceCheck ?
+        ({ passed:'已传给绘图工具', missing:'绘图工具有遗漏', unknown:'传入情况未核实' }[art.referenceCheck] || '传入情况未核实') : ''}</div>`}
+      ${art.requestMessageId && html`<div>原消息 ${art.requestMessageId}　${art.requestText}</div>`}
+      <div class="body-text">${task.prompt}</div>
+      ${art.aspectRatio && html`<div>期望比例 ${art.aspectRatio}</div>`}
+      ${art.outputPath && html`<div>保存位置　<code>${art.outputPath}</code></div>`}
+    </details>`;
+}
+
+export function DelegateTree({ delegates, runner, busy, cancelDelegate, drawingView = {} }) {
+  const { preview, selectDrawing } = drawingView;
   const resources = runner?.resources;
   const active = new Map((runner?.delegateTasks || []).map(item => [item.id, item]));
   const children = new Map();
@@ -42,7 +92,9 @@ export function DelegateTree({ delegates, runner, busy, cancelDelegate }) {
           <div class="msg-meta">#${d.id} · ${labels[state] || state} · ${d.parentTaskId ? '交还任务 #' + d.parentTaskId : d.replyTarget || d.notifyTargetKey || 'webui'} · ${d.trustOrigin} · ${d.engine}/${d.model}</div>
           ${info && html`<div class="msg-meta">${info.queueReason} 已用 ${Math.floor(info.elapsedMs / 1000)} 秒 · 最近进展 ${fmtTime(info.lastProgressAt)}</div>`}
           ${d.errorText && html`<div class="error-banner">${d.errorText}</div>`}
-          ${d.summary && html`<details><summary>查看结果</summary><div class="body-text">${d.summary}</div></details>`}
+          ${d.drawing
+            ? html`<${DrawingDetails} task=${d} preview=${preview?.id === d.id ? preview : null} selectDrawing=${selectDrawing} />`
+            : d.summary && html`<details><summary>查看结果</summary><div class="body-text">${d.summary}</div></details>`}
         </article>`);
       visit(d.id, depth + 1);
     }
@@ -146,6 +198,8 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [intents, setIntents] = useState([]);
   const [thoughts, setThoughts] = useState([]);
   const [delegates, setDelegates] = useState([]);
+  const [preview, setPreview] = useState(null);
+  const delegateLoad = useRef(0);
   const [agyModels, setAgyModels] = useState([]);
   const [busy, setBusy] = useState(false);
 
@@ -187,11 +241,27 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
     setDelEffort(delCfg?.reasoningEffort || 'medium');
   }, [delCfg?.engine, delCfg?.providerId, delCfg?.model, delCfg?.reasoningEffort]);
 
+  async function selectDrawing(id) {
+    if (!id) return setPreview(null);
+    const request = { id, loading: true };
+    setPreview(request);
+    try {
+      const url = await loadDrawingPreview(id);
+      setPreview(current => current === request ? { id, url } : current);
+    } catch (err) {
+      setPreview(current => current === request ? { id, error: err.message } : current);
+    }
+  }
+
   async function loadLists() {
     try {
       if (view === 'plans') setIntents((await apiFetch('/api/life/intents?status=all&limit=30')).items);
       if (view === 'thoughts') setThoughts((await apiFetch('/api/life/thoughts?status=all&limit=25')).items);
-      if (view === 'delegates') setDelegates((await apiFetch('/api/life/delegates?limit=25')).items);
+      if (view === 'delegates') {
+        const revision = ++delegateLoad.current;
+        const { items } = await apiFetch('/api/life/delegates?limit=25');
+        if (revision === delegateLoad.current) setDelegates(items);
+      }
       if (view === 'rhythm' && delEngine === 'agy') {
         const agy = await apiFetch('/api/brain/agy-catalog').catch(() => null);
         setAgyModels(agy?.models?.items || []);
@@ -200,7 +270,9 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   }
   const life = statusData?.life || {};
   const count = { plans: life.counts?.pendingIntents, thoughts: life.counts?.readyThoughts, delegates: life.counts?.runningDelegates }[view];
-  useEffect(() => { loadLists(); }, [view, count, delEngine]);
+  const drawingRevision = view === 'delegates' ? life.runner?.drawingRevision : null;
+  useEffect(() => { loadLists(); }, [view, count, delEngine, drawingRevision]);
+  useEffect(() => { setPreview(null); }, [view]);
 
   async function saveDelegateBrain() {
     setBusy(true);
@@ -431,7 +503,8 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
             <h3 style="margin:0">后台委派（${delegates.length} 条）</h3>
             <button class="btn sm" disabled=${busy} onClick=${loadLists}>刷新</button>
           </div>
-          <${DelegateTree} delegates=${delegates} runner=${life.runner} busy=${busy} cancelDelegate=${cancelDelegate} />
+          <${DelegateTree} delegates=${delegates} runner=${life.runner} busy=${busy} cancelDelegate=${cancelDelegate}
+            drawingView=${{ preview, selectDrawing }} />
         </div>`}
         ${view === 'thoughts' && html`
         <div class="card">

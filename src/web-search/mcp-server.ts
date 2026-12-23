@@ -26,11 +26,12 @@ const TOOLS: readonly McpToolDef[] = [
   },
   {
     name: 'web_fetch',
-    description: '读取指定公网 http/https 网页的精简正文。',
+    description: '读取公网正文和图片链接。看图片直链设 image=true。',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', minLength: 8, description: '网页 URL' },
+        image: { type: 'boolean' },
         maxChars: { type: 'integer', minimum: 500, maximum: 12000 },
       },
       required: ['url'],
@@ -52,8 +53,9 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     const data = await callCompanionApi<Record<string, unknown>>('/api/web/fetch', {
       method: 'POST',
       body: args,
-      timeoutMs: 45_000,
+      timeoutMs: args.image ? 90_000 : 45_000,
     });
+    if (args.image && data.image) return { content:[{type:'image', ...data.image}] };
     return data.result ?? data;
   }
   throw new Error(`未知联网工具：${name}`);

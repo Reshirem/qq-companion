@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { CompanionConfig } from '../config.ts';
+import type { LifeStore } from '../life/store.ts';
+import type { LifeRunner } from '../life/runner.ts';
+import { isDeliveryUnknown, type QQChannel } from '../qq/channel.ts';
 import type { NormalizedCropRect } from '../media/detail.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQCardService, SendQQCardParams } from '../qq/card-service.ts';
@@ -12,11 +15,61 @@ export interface MediaRouteContext {
   scheduler?: Parameters<typeof resolveRequestTrust>[1];
   getConfig: () => CompanionConfig;
   mediaService?: QQMediaService;
+  lifeStore?: LifeStore;
+  lifeRunner?: LifeRunner;
+  qqChannel?: QQChannel;
   cardService?: QQCardService;
   marketStickers?: MarketStickerStore;
   getMediaRoot?: () => string;
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+}
+
+async function sendImage(ctx: MediaRouteContext, req: IncomingMessage, params: Parameters<QQMediaService['sendImage']>[0]) {
+  const { mediaService, lifeStore, lifeRunner, qqChannel } = ctx;
+  const file = params.path?.trim();
+  const task = file && !file.startsWith('qqimg:') ? lifeStore?.findDrawing('outputPath', path.resolve(file)) : null;
+  const art = task?.drawing;
+  if (!task || !art?.requestMessageId || !lifeStore) return mediaService!.sendImage(params);
+
+  const { actor, sourceScope } = resolveRequestTrust(req, ctx.scheduler);
+  const handoff = ctx.scheduler?.drawingHandoff?.(sourceScope);
+  const share = art.deliveryStatus === 'sent' && !handoff;
+  if (share && params.key !== task.sourceScope) return mediaService!.sendImage(params);
+  if (!qqChannel || qqChannel.getStatus().account !== art.account || task.sourceScope !== params.key ||
+      (actor !== 'webui' && (actor !== 'foreground' || sourceScope !== task.sourceScope)) ||
+      (handoff?.requestMessageId && handoff.requestMessageId !== art.requestMessageId)) {
+    throw Error('请在原账号、原会话交付这张绘图');
+  }
+  const reply = qqChannel.getMediaHost().resolveRef(params.key, params.replyToMessageId);
+  if (reply && 'id:' + reply !== art.requestMessageId) {
+    if (share) return mediaService!.sendImage(params);
+    throw Error('请引用原绘图请求');
+  }
+  if (art.deliveryStatus === 'sent') return {ok:true, key:params.key, messageId:art.sentMessageId, reused:true};
+  if (art.requestRecalled || art.deliveryStatus === 'withdrawn' || qqChannel.isRecalled(params.key, art.requestMessageId.slice(3))) throw Error('绘图请求已撤回，未发送');
+  if (art.deliveryStatus === 'unknown') {
+    const messageId = art.sentImageMd5 && await mediaService!.findDrawingReceipt(
+      params.key, art.account, art.requestMessageId, art.sentImageMd5).catch(() => undefined);
+    if (!messageId) throw Error('投递结果未知，请先核对原会话历史，勿直接重发');
+    if (lifeStore.setDelivery(task.id, 'sent', messageId)) lifeRunner?.drawingChanged();
+    return { ok: true, key: params.key, messageId, reused: true };
+  }
+  if (!lifeStore.setDelivery(task.id,'sending')) throw Error('图片正在发送，请等待回执');
+  lifeRunner?.drawingChanged();
+  try {
+    const receipt = await mediaService!.sendImage({ ...params, path:art.outputPath, replyToMessageId:art.requestMessageId },
+      md5 => lifeStore.recordDrawingImage(task.id, md5));
+    if (!receipt.messageId) throw Error('投递结果未知，QQ 未返回图片消息号，请先核对历史');
+    lifeStore.setDelivery(task.id,'sent',String(receipt.messageId));
+    return receipt;
+  } catch (error) {
+    const unknown = isDeliveryUnknown(error);
+    lifeStore.setDelivery(task.id,unknown ? 'unknown' : 'failed','',unknown ? '请核对原会话历史，勿直接重发' : '可使用原图重试');
+    throw error;
+  } finally {
+    lifeRunner?.drawingChanged();
+  }
 }
 
 export async function handleMediaRoutes(
@@ -172,7 +225,7 @@ export async function handleMediaRoutes(
         ctx.sendJson(res, 400, { error: '不支持的图片发送参数' });
         return true;
       }
-      ctx.sendJson(res, 200, await ctx.mediaService.sendImage({
+      ctx.sendJson(res, 200, await sendImage(ctx, req, {
         key: String(body.key ?? ''), path: String(body.path ?? ''), imageRef: String(body.imageRef ?? ''),
         quality: String(body.quality ?? ''),
         replyToMessageId: body.replyToMessageId != null ? (body.replyToMessageId as string | number) : undefined,

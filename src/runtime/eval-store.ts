@@ -67,6 +67,7 @@ export interface TurnUsage {
 
 export interface EvalTurnInput {
   turnId: string;
+  drawingHandedOff?: boolean;
   createdAt?: string;
   sessionId: string;
   trigger: EvalTrigger;
@@ -185,7 +186,7 @@ const REFUSAL_PATTERNS: readonly RegExp[] = [
 
 export function detectTurnFlags(input: Pick<
   EvalTurnInput,
-  'trigger' | 'assistantText' | 'stopReason' | 'errorText' | 'toolCalls' | 'durationMs'
+  'trigger' | 'assistantText' | 'stopReason' | 'errorText' | 'toolCalls' | 'durationMs' | 'drawingHandedOff'
 >): EvalFlag[] {
   const flags: EvalFlag[] = [];
   const stop = String(input.stopReason ?? '').toLowerCase();
@@ -207,9 +208,9 @@ export function detectTurnFlags(input: Pick<
     flags.push('error_stop');
   }
 
-  const reportedOnQQ = input.trigger === 'delegate' && input.toolCalls.some(t =>
-    t.name.startsWith('qq_send_') && !t.error && ['done', 'completed', 'success'].includes(t.status));
-  const quietQQ = (input.trigger.startsWith('qq-') || reportedOnQQ) && stop === 'end_turn' && !input.errorText;
+  const handledDelegate = input.trigger === 'delegate' && (input.drawingHandedOff || input.toolCalls.some(t =>
+    t.name.startsWith('qq_send_') && !t.error && ['done', 'completed', 'success'].includes(t.status)));
+  const quietQQ = (input.trigger.startsWith('qq-') || handledDelegate) && stop === 'end_turn' && !input.errorText;
   if (!quietQQ && input.trigger !== 'compact' && input.trigger !== 'decision-gate' && input.trigger !== 'free-solo' && input.trigger !== 'reflection' && !text && !flags.includes('canceled')) {
     flags.push('empty_reply');
   }
@@ -357,6 +358,7 @@ export class EvalStore {
     // Compute flags on the COMPLETE un-truncated toolCalls array so 41st+ tool failures are never dropped.
     const flags = detectTurnFlags({
       trigger: input.trigger,
+      drawingHandedOff: input.drawingHandedOff,
       assistantText,
       stopReason: input.stopReason,
       errorText,

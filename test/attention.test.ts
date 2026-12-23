@@ -1353,3 +1353,79 @@ test('isolated A/B/A replay keeps life and external text out of the event, even 
     assert.doesNotMatch(prompt + text, /星图进度|星座|独立念头/);
   }
 });
+
+test('recovered drawings wait for the right account and hand off once, without replaying a recalled request',async t=>{
+  const cfg=loadConfig(ROOT);
+  const store=new LifeStore(':memory:');
+  const account='10001';
+  const key='group:88888';
+  const state={connected:false,account};
+  const channel=Object.assign(new FakeChannel(),{
+    getStatus:()=>state,
+    isRecalled:(_:string,id:string)=>id==='101',
+    isKeyAllowed:()=>true,
+  });
+  const runtime=new FakeRuntime();
+  const scheduler=new AttentionScheduler({getConfig:()=>cfg,channel,runtime,lifeStore:store,
+    decisionGate:new DecisionGate({getConfig:()=>cfg})});
+  scheduler.start();
+  t.after(()=>{scheduler.stop();store.close();});
+  const draw=(id:string) => {
+    const task=store.createDelegateTask({title:'绘图',prompt:'moon',engine:'agy',model:'image-generator',cwd:'.',
+      notifyTargetKey:key,sourceScope:key,replyTarget:key,trustOrigin:'external',drawing:{
+        requestMessageId:'id:'+id,requesterId:'20002',account,requestText:'画月亮',referencePaths:[],deliveryStatus:'pending'}});
+    return store.finishDelegateTask(task.id,{status:'failed',errorText:'agy 绘图额度不足'})!;
+  };
+  const recalled=draw('101'), active=draw('102');
+  scheduler.enqueueDelegateCompletion(recalled);
+  scheduler.enqueueDelegateCompletion(active);
+  assert.equal(runtime.prompts.length,0);
+  state.connected=true;
+  state.account='10003';
+  channel.emit('status',state);
+  await scheduler.flushProactive();
+  assert.equal(runtime.prompts.length,0);
+  state.account=account;
+  channel.emit('status',state);
+  await waitForWake(()=>runtime.prompts.length>0 && !scheduler.getStatus().flushing);
+  assert.equal(runtime.prompts.length,1);
+  const event=JSON.parse(runtime.prompts[0].text);
+  assert.equal(event.drawing.requestMessageId,'id:102');
+  assert.match(event.result,/额度/);
+  assert.equal(event.scope,key);
+  assert.equal(event.trust,'external');
+  assert.deepEqual(store.drawingReports(),[]);
+  scheduler.enqueueDelegateCompletion(active);
+  await scheduler.flushProactive();
+  assert.equal(runtime.prompts.length,1);
+});
+
+test('an interrupted drawing handoff stays pending until the foreground actually completes it', async t => {
+  const cfg = loadConfig(ROOT);
+  const store = new LifeStore(':memory:');
+  const key = 'group:88888';
+  const channel = Object.assign(new FakeChannel(), {
+    getStatus: () => ({ account: '10001', connected: true }), isKeyAllowed: () => true,
+  });
+  let deliveries = 0;
+  const runtime = Object.assign(new FakeRuntime(), {
+    async sendPrompt() { return { stopReason: ++deliveries === 1 ? 'canceled' : 'end_turn' }; },
+  });
+  const scheduler = new AttentionScheduler({getConfig:()=>cfg,channel,runtime,lifeStore:store,
+    decisionGate:new DecisionGate({getConfig:()=>cfg}), initialSleeping: true});
+  scheduler.start();
+  t.after(() => { scheduler.stop(); store.close(); });
+  const task = store.createDelegateTask({ title:'绘图', prompt:'otter', engine:'agy',model:'image-generator',cwd:'.',
+    notifyTargetKey:key,sourceScope:key,replyTarget:key,trustOrigin:'external',drawing:{
+      requestMessageId:'id:300',requesterId:'20002',account:'10001',requestText:'画水獭',referencePaths:[],deliveryStatus:'pending'}});
+  const done = store.finishDelegateTask(task.id, { status:'completed' })!;
+  scheduler.enqueueDelegateCompletion(done);
+  assert.equal(scheduler.consumeDelegateReport(task.id, key), false, 'reading drawing progress must leave the handoff pending');
+  scheduler.setSleeping(false);
+  await waitForWake(() => deliveries > 0 && !scheduler.getStatus().flushing);
+  assert.equal(deliveries, 1);
+  assert.deepEqual(store.drawingReports().map(row => row.id), [task.id]);
+  await scheduler.flushProactive();
+  assert.equal(deliveries, 2);
+  assert.deepEqual(store.drawingReports(), []);
+});

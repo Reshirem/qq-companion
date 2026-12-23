@@ -29,11 +29,12 @@ export function runFfmpeg(
   ffmpeg: string,
   args: readonly string[],
   timeoutMs = 25_000,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; error: string }> {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(ffmpeg, [...args], { windowsHide: true, stdio: 'ignore' });
+      child = spawn(ffmpeg, [...args], { windowsHide: true, stdio: 'ignore', signal });
     } catch (error) {
       resolve({ ok: false, error: `ffmpeg 启动失败：${error instanceof Error ? error.message : String(error)}` });
       return;

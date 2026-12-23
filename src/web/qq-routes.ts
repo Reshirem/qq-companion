@@ -1,4 +1,5 @@
 import { resolveRequestTrust } from './mcp-context.ts';
+import { MAX_TOOL_TEXT_CHARS } from '../runtime/mcp-client.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   normalizeProviderWireApi,
@@ -243,7 +244,11 @@ export async function handleQQRoutes(
         includeSeen: includeSeenParam === 'true',
       };
       const recall = actor === 'foreground' && key !== sourceScope;
-      ctx.sendJson(res, 200, await ctx.qqChannel.getHistory({ ...query, recall }));
+      const turn = actor === 'foreground' && !recall && !query.messageId ? ctx.scheduler?.getSendTurn?.() : undefined;
+      const page = await ctx.qqChannel.getHistory({ ...query, recall });
+      const explicit = Number.isFinite(query.count) && Number(query.count) > 0;
+      const current = turn && ctx.scheduler?.withDrawingContext?.(key, turn, page, explicit ? MAX_TOOL_TEXT_CHARS : undefined);
+      ctx.sendJson(res, 200, current ?? page);
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/send') {

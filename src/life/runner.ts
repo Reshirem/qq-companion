@@ -1,4 +1,5 @@
 import { backgroundResources, type BackgroundResources } from './resources.ts';
+import { generateAgyImage, recoverAgyImage, type AgyImageOptions } from '../media/agy-image.ts';
 import { SOLO_CORE, soloContext } from './solo.ts';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -32,6 +33,7 @@ import {
   formatLocalDateKey,
   listWorkspaceFiles,
   type DelegateTaskRow,
+  type Drawing,
   type LifeStore,
   type RoutineRunStatus,
   type SelfIntentRow,
@@ -50,6 +52,8 @@ export interface LifeRunnerOptions {
   evalStore?: EvalStore;
   fetchImpl?: typeof fetch;
   fetchUsageImpl?: typeof fetchAgyUsage;
+  generateImage?: (options: AgyImageOptions) => ReturnType<typeof generateAgyImage>;
+  readDrawingReference?: (task: DelegateTaskRow, ref: string, signal: AbortSignal) => Promise<Buffer>;
   onThoughtsReady?: (count: number) => void;
   onDelegateFinished?: (task: DelegateTaskRow) => void;
   now?: () => number;
@@ -77,6 +81,7 @@ interface ActiveDelegate {
 }
 
 export interface LifeRunnerStatusSnapshot {
+  drawingRevision: number;
   runningRoutine: boolean;
   solo: ReturnType<LifeStore['getSolo']>;
   live?: { text: string; tools: string[] };
@@ -119,6 +124,7 @@ export class LifeRunner extends EventEmitter {
   private readonly tickMs: number;
   private readonly fetchUsageFn: typeof fetchAgyUsage;
 
+  private drawingRevision = 0;
   private started = false;
   private stopped = false;
   private routineRunning = false;
@@ -162,6 +168,7 @@ export class LifeRunner extends EventEmitter {
     const now = this.nowFn();
     return {
       resources,
+      drawingRevision: this.drawingRevision,
       delegateTasks: tasks.map(({task, phase, startedAt, lastProgressAt}) => ({
         id: task.id, parentTaskId: task.parentTaskId || 0, phase, lastProgressAt,
         elapsedMs: Math.max(0, now - startedAt),
@@ -197,6 +204,31 @@ export class LifeRunner extends EventEmitter {
       tools: active.tools.slice(-20).map(t => t.name + ' · ' + t.status) };
   }
 
+  private artDirectory(id: number) {
+    return path.join(this.opts.rootDir, 'state', 'workspace', 'art', String(id));
+  }
+
+  async recoverDrawings() {
+    const store = this.opts.lifeStore;
+    for (const task of store.interruptedDrawings()) {
+      const image = await recoverAgyImage(this.artDirectory(task.id)).catch(() => null);
+      if (this.stopped) return;
+      store.finishDelegateTask(task.id, image ? {
+        status:'completed', drawing:{ ...task.drawing!, outputPath:image.path, width:image.width, height:image.height },
+        summary:'重启后恢复绘图成品 ' + image.path,
+      } : { status:'failed', errorText:'绘图被重启中断，未找到完整成品。未自动重画。' });
+      this.drawingRevision++;
+    }
+    if (!this.stopped) {
+      for (const task of store.drawingReports()) this.opts.onDelegateFinished?.(task);
+    }
+  }
+
+  drawingChanged(): void {
+    this.drawingRevision++;
+    this.emitStatus();
+  }
+
   emitStatus(): void {
     this.emit('status', this.getStatus());
   }
@@ -206,6 +238,7 @@ export class LifeRunner extends EventEmitter {
     this.started = true;
     this.resources.foregroundBusy = this.opts.foregroundBusy;
     this.stopped = false;
+    void this.recoverDrawings();
     ensureWorkspaceScaffold(path.join(this.opts.rootDir, 'state', 'workspace'));
     const solo = this.opts.lifeStore.getSolo();
     if (!solo.nextAt) this.resetNaturalWake();
@@ -368,6 +401,7 @@ export class LifeRunner extends EventEmitter {
   }
 
   async startDelegate(input: {
+    drawing?: Drawing;
     beforeStart?: () => Promise<{ review: FailureReview; acknowledged?: boolean; sentAck?: boolean }>;
     parentTaskId?: number;
     sourceScope?: string;
@@ -405,7 +439,13 @@ export class LifeRunner extends EventEmitter {
       resumeWarning = `续做任务 #${requestedResumeId} 不可用，已改为新任务。`;
       previous = null;
     }
-    const resolved = await this.resolveDelegateBrain({
+    const drawing = input.drawing;
+    if (drawing && !checkKnownSecretLeak(prompt, this.opts.getSecrets?.() ?? []).ok) {
+      return { started:false, error:'绘图描述含敏感凭据，请去掉后再试' };
+    }
+    const resolved = drawing ? { ok: true as const, profile: {
+      ...this.getDefaultDelegateProfile(), engine: 'agy' as const, model: 'image-generator',
+    }} : await this.resolveDelegateBrain({
       override: {
         engine: previous?.engine ?? (trustOrigin === 'trusted' ? input.engine : undefined),
         model: previous?.model ?? (trustOrigin === 'trusted' ? input.model : undefined),
@@ -426,6 +466,14 @@ export class LifeRunner extends EventEmitter {
       : previous?.cwd || parent?.cwd || this.opts.rootDir;
     fs.mkdirSync(cwd, { recursive: true });
 
+    // Keep separate QQ requests distinct, including identical prompts in the same group.
+    if (drawing?.requestMessageId) {
+      drawing.inputKey = crypto.createHash('sha256').update(JSON.stringify([drawing.account, sourceScope,
+        trustOrigin, replyTarget, drawing.requestMessageId, drawing.requesterId, prompt, drawing.aspectRatio, drawing.referencePaths,
+        ...(drawing.previousId ? [drawing.previousId] : [])])).digest('hex');
+      const prior = store.findDrawing('inputKey', drawing.inputKey);
+      if (prior) return { started:true, task:prior, reused:true };
+    }
     let receipt;
     if (input.beforeStart) {
       try {
@@ -439,8 +487,12 @@ export class LifeRunner extends EventEmitter {
         return { started: false, error: '委派已停止或已有任务运行中' };
       }
     }
+    if (drawing?.inputKey) {
+      const prior = store.findDrawing('inputKey', drawing.inputKey);
+      if (prior) return { started:true, task:prior, reused:true, ...receipt };
+    }
     // Never share work across recipients, parent tasks, trust tiers or resumed sessions.
-    const signature = JSON.stringify([trustOrigin, sourceScope, replyTarget, parent?.id, cwd, resolved.profile, title, prompt, requestedResumeId || 0]);
+    const signature = JSON.stringify([trustOrigin, sourceScope, replyTarget, parent?.id, cwd, resolved.profile, title, prompt, requestedResumeId || 0, drawing]);
     for (let ancestor = parent; ancestor; ancestor = ancestor.parentTaskId ? this.activeDelegates.get(ancestor.parentTaskId)?.task ?? null : null) {
       if (ancestor.prompt === prompt && ancestor.cwd === cwd && ancestor.engine === resolved.profile.engine &&
           ancestor.model === resolved.profile.model) {
@@ -457,7 +509,7 @@ export class LifeRunner extends EventEmitter {
       }
     }
     const task = this.opts.lifeStore.createDelegateTask({
-      review: receipt?.review, title,
+      review: receipt?.review, title, drawing,
       prompt: resumeWarning ? `${resumeWarning}\n${prompt}` : prompt,
       trustOrigin,
       engine: resolved.profile.engine,
@@ -509,7 +561,6 @@ export class LifeRunner extends EventEmitter {
 
   private async executeDelegateTask(entry: ActiveDelegate, profile: BrainProfileConfig): Promise<void> {
     const { task, abort: { signal } } = entry;
-    const cfg = this.opts.getConfig();
     let release: (() => void) | undefined;
     const progress = () => { entry.lastProgressAt = this.nowFn(); };
     const events = ['text_delta', 'thought_delta', 'tool_call', 'tool_update'];
@@ -534,8 +585,54 @@ export class LifeRunner extends EventEmitter {
     let review = task.review;
     let status: 'completed' | 'failed' | 'canceled' = 'completed';
     try {
-      release = await this.resources.acquire('delegate', signal);
+      release = await this.resources.acquire(task.drawing ? 'drawing' : 'delegate', signal);
       signal.throwIfAborted();
+      const cfg = this.opts.getConfig();
+      if (task.drawing) {
+        if (this.opts.lifeStore.getDelegateTask(task.id)?.drawing?.deliveryStatus === 'withdrawn') {
+          status = 'canceled';
+          errorText = '原绘图请求已撤回';
+          return;
+        }
+        entry.phase = 'running';
+        progress();
+        this.emitStatus();
+        const art = task.drawing;
+        const secrets = this.opts.getSecrets?.() ?? [];
+        const brief = (id?: number) => {
+          const prior = id && this.opts.lifeStore.getDelegateTask(id);
+          if (!prior || !prior.drawing || prior.sourceScope !== task.sourceScope || prior.trustOrigin !== task.trustOrigin ||
+              prior.drawing.account !== art.account || prior.drawing.requesterId !== art.requesterId ||
+              prior.drawing.requestRecalled || prior.drawing.deliveryStatus === 'withdrawn' ||
+              !checkKnownSecretLeak(prior.prompt,secrets).ok) return;
+          // Only forward the prior visual brief, never the raw conversation.
+          return prior.prompt.slice(0,1200);
+        };
+        const image = await (this.opts.generateImage ?? generateAgyImage)({
+          previousBrief: brief(art.previousId),
+          originalBrief: art.originalId !== art.previousId ? brief(art.originalId) : undefined,
+          cli: cfg.brain.agyCli, prompt: task.prompt, aspectRatio: task.drawing.aspectRatio,
+          referencePaths: task.drawing.referencePaths,
+          webEnabled: cfg.webSearch.enabled,
+          secrets,
+          onReferences: paths => {
+            task.drawing!.referencePaths = paths;
+            this.opts.lifeStore.recordDrawingReferences(task.id,paths);
+            this.drawingChanged();
+          },
+          onReferenceCheck: status => { task.drawing!.referenceCheck = status; },
+          readReference: async (ref, abort) => {
+            if (!this.opts.readDrawingReference) throw Error('参考图读取服务未启动');
+            return this.opts.readDrawingReference(task, ref, abort);
+          },
+          outputDir: this.artDirectory(task.id),
+          signal, timeoutMs: cfg.evolution.timeoutMs, onProgress: progress,
+        });
+        signal.throwIfAborted();
+        Object.assign(task.drawing, {outputPath:image.path, width:image.width, height:image.height});
+        summary = '绘图完成 ' + image.width + '×' + image.height + ' ' + image.path;
+        return;
+      }
       const brain = entry.brain = this.createDelegateBrain(task, profile);
       for (const event of events) brain.on?.(event, progress);
       entry.phase = 'running';
@@ -606,12 +703,14 @@ export class LifeRunner extends EventEmitter {
       if (!this.stopped) {
         const children = this.opts.lifeStore.children(task.id);
         const doneTask = this.opts.lifeStore.finishDelegateTask(task.id, {
+          drawing: task.drawing,
           review: summarizeFailures([], review, ...children.map(c => c.review)),
           status,
           summary,
           errorText,
           conversationId: convId,
         });
+        if (task.drawing) this.drawingRevision++;
         this.emit('delegate_done', doneTask);
         this.emitStatus();
         if (doneTask?.notifyTargetKey && status !== 'canceled') this.opts.onDelegateFinished?.(doneTask);

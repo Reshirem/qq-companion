@@ -2,6 +2,8 @@ import type { QQRemindersConfig } from '../config.ts';
 import { extractCardsFromSegments, formatQQCardText, parseQQSegmentCard, type CompactQQCard } from './card.ts';
 import { extractForwardIds } from './forward.ts';
 
+export const AUTO_HISTORY_MAX_BYTES = 14_000;
+
 export interface QQSegment {
   type: string;
   data?: Record<string, unknown>;
