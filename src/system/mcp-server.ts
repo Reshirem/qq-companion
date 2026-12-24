@@ -207,7 +207,7 @@ async function executeTool(name: string, args: Record<string, unknown>, meta?: R
   }
   if (name === 'qq_get_message_audio' && delegateAudio) {
     return await callApi('/api/qq/media/audio', {
-      method:'POST', body:{key:args.key,messageId:args.messageId}, timeoutMs:120_000,
+      method:'POST', body:{key:args.key,messageId:args.messageId,transcribe:args.transcribe===true}, timeoutMs:120_000,
       headers:{...actorHeaders,'x-qq-audio':typeof meta?.qqAudio === 'string' ? meta.qqAudio : ''},
     });
   }

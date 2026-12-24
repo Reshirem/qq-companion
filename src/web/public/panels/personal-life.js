@@ -1,3 +1,4 @@
+import { profileLabel } from './channels.js';
 import { h } from 'preact';
 import { useEffect, useState, useRef } from 'preact/hooks';
 import htm from 'htm';
@@ -162,7 +163,7 @@ function CandidatePanel({ onError, onRefresh, revision }) {
   </section>`;
 }
 
-export function PersonalLife({ view, life, providers, fallback, openEval, onRefresh, onError }) {
+export function PersonalLife({ view, life, fallback, openEval, onRefresh, onError }) {
   const running = life.runner?.routineKind === 'free_solo';
   const solo = life.runner?.solo || {};
   const cfg = life.freeSolo || {};
@@ -172,7 +173,6 @@ export function PersonalLife({ view, life, providers, fallback, openEval, onRefr
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const update = patch => setForm(f => ({ ...f, ...patch }));
-  const brain = form.brain;
   useEffect(() => setForm(cfg), [JSON.stringify(cfg)]);
   async function post(action, body = {}) {
     setBusy(true);
@@ -208,16 +208,12 @@ export function PersonalLife({ view, life, providers, fallback, openEval, onRefr
           ${[['minIntervalMin','最短间隔'],['maxIntervalMin','最长间隔'],['timeoutMin','单次超时']].map(([key,label]) =>
             html`<label>${label}（分钟）<input type="number" min=${key === 'timeoutMin' ? 1 : 15} max=${key === 'timeoutMin' ? 240 : 1440}
               value=${form[key]} onInput=${e => update({ [key]: Number(e.target.value) })} /></label>`)}
-          <label>主脑<select value=${brain?.engine || ''} onChange=${e => update({ brain: e.target.value ? { ...fallback, engine: e.target.value, model: '', providerId: '' } : null })}>
-            <option value="">跟随日常委派</option><option>native</option><option>agy</option><option>grok</option></select></label>
-          ${brain && html`
-            <label>供应商<select value=${brain.providerId} onChange=${e => update({ brain: { ...brain, providerId: e.target.value } })}>
-              <option value="">默认</option>${providers.map(p => html`<option value=${p.id}>${p.name || p.id}</option>`)}</select></label>
-            <label>模型<input value=${brain.model} onInput=${e => update({ brain: { ...brain, model: e.target.value } })}/></label>
-            <label>思考档<select value=${brain.reasoningEffort} onChange=${e => update({ brain: { ...brain, reasoningEffort: e.target.value } })}>
-              ${['none','minimal','low','medium','high','xhigh','max'].map(x => html`<option>${x}</option>`)}</select></label>`}
         </div>
-        <button class="btn" disabled=${busy || (brain && !brain.model.trim()) || form.minIntervalMin > form.maxIntervalMin} onClick=${() => post('config', {freeSolo: { brain, minIntervalMin: form.minIntervalMin, maxIntervalMin: form.maxIntervalMin, timeoutMin: form.timeoutMin }})}>保存独处设置</button>
+        <div class="spread">
+          <small>${form.brain ? '主选' : '跟随日常委派'}　${profileLabel(form.brain || fallback)}</small>
+          <a href="#/settings/routing/solo">配置独处模型和额度 ›</a>
+        </div>
+        <button class="btn" disabled=${busy || form.minIntervalMin > form.maxIntervalMin} onClick=${() => post('config', {freeSolo: { minIntervalMin: form.minIntervalMin, maxIntervalMin: form.maxIntervalMin, timeoutMin: form.timeoutMin }})}>保存独处设置</button>
       ${notice && html`<span class="ok-banner">${notice}</span>`}
     </section>`;
   return html`

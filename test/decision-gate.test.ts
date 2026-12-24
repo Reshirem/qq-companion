@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, type CompanionConfig } from '../src/config.ts';
 import { EvalStore } from '../src/runtime/eval-store.ts';
 import { clearProviderModelsCache, fetchProviderModels, resolveProviderModelMeta, resolveProviderUrls } from '../src/runtime/llm-providers.ts';
+import { withRouting } from '../src/runtime/routing-config.ts';
+import { ChannelRouter } from '../src/runtime/channel-router.ts';
 import { DecisionGate } from '../src/scheduler/decision-gate.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,7 +19,7 @@ function makeConfig(
   overrides: Partial<CompanionConfig['decisionGate']> = {},
   providerOverrides?: Partial<CompanionConfig['llmProviders']['providers'][0]>,
 ): CompanionConfig {
-  const base = loadConfig(ROOT);
+  const base = loadConfig(path.join(ROOT,'test','absent-fixture'));
   const provider = {
     ...base.llmProviders.providers[0],
     apiKey: 'test-decision-key-123456',
@@ -737,4 +739,38 @@ test('cold gate skips only live failures and preserves the last group summary', 
     assert.equal(r.shouldSuppress,skip);
     assert.equal(r.summaryUpdated,false);
   }
+});
+
+test('门禁按场景切换不同供应商和协议，备用省略旧摘要，记录实际渠道及全部用量', async () => {
+  const initial = makeConfig({ model:'same', fallbackModel:'' }, {
+    id:'primary',preset:'custom', baseUrl:'https://primary.test/v1',wireApi:'openai-completions',
+  });
+  initial.llmProviders.providers.push({...initial.llmProviders.providers[0], id:'backup', apiKey:'fallback-key',
+    baseUrl:'https://backup.test/v1',wireApi:'openai-responses'});
+  const profile = {engine:'native', providerId:'backup', model:'same', reasoningEffort:'low'};
+  const cfg = withRouting(initial, {scenes:{gate:{fallbacks:[{profile}]}}});
+  const router = new ChannelRouter(()=>cfg);
+  const calls: Array<{url:string;auth:string|null;body:string}> = [];
+  const store = new EvalStore(':memory:');
+  const gate = new DecisionGate({getConfig:()=>cfg, router, evalStore:store, fetchImpl: async (url,init) => {
+    calls.push({url:String(url), auth:new Headers(init?.headers).get('authorization'),body:String(init?.body)});
+    return calls.length === 1 ? chatJsonResponse('??',{prompt_tokens:9, completion_tokens:1})
+      : jsonResponse({output_text:'{"action":"wake","summary":"新摘要"}',usage:{input_tokens:7, output_tokens:2}});
+  }});
+  try {
+    const res = await gate.evaluateGroupWake({scopeKey:'group:12345', mode:'hot',unreadCount:1,messages:[],
+      priorSummary:'旧摘要正文',roleName:'测试',lastAiReplyAgo:'2m'});
+    assert.equal(res.action,'wake');
+    assert.equal(res.summaryUpdated,true);
+    assert.equal(res.usedFallback,true);
+    assert.equal(calls[1].url,'https://backup.test/v1/responses');
+    assert.equal(calls[1].auth,'Bearer fallback-key');
+    assert.match(calls[0].body,/旧摘要正文/);
+    assert.doesNotMatch(calls[1].body,/旧摘要正文/);
+    assert.equal(JSON.parse(calls[1].body).reasoning.effort,'low');
+    assert.equal(router.last('gate')?.profile.providerId,'backup');
+    assert.equal(store.listTurns().items[0].usage.inputTokens,16);
+    const explicit = await gate.testConnectivity({ providerId:'backup', model:'same' });
+    assert.equal(explicit.protocol,'openai-responses');
+  } finally { store.close(); }
 });

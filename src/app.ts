@@ -124,7 +124,8 @@ const evolutionStore = new EvolutionStore(dbPath, ROOT);
 const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
 const cardTemplateStore = new CardTemplateStore(dbPath);
 
-const audioInput = new AudioInput({
+const audioInput: AudioInput = new AudioInput({
+  getActiveProfile: () => runtime.activeProfile(),
   rootDir: ROOT, getConfig: () => config, getAccount: () => qqChannel.getMediaHost().getAccount(),
 });
 const runtime = new BrainManager({
@@ -162,7 +163,7 @@ const cardService = new QQCardService({
   templates: cardTemplateStore,
   getConfig: () => config,
 });
-const decisionGate = new DecisionGate({ rootDir: ROOT, resolveModel: resolveProviderModelMeta, getConfig: () => config, evalStore });
+const decisionGate = new DecisionGate({ rootDir: ROOT, router: runtime.router, resolveModel: resolveProviderModelMeta, getConfig: () => config, evalStore });
 
 const hotReloader = new HotReloadCoordinator({
   runtime,

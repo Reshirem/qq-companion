@@ -11,7 +11,7 @@ import type {
   RuntimeConnectionState,
 } from './grok-acp.ts';
 
-export type BrainEngineId = 'grok' | 'agy' | 'native';
+export type BrainEngineId = 'grok' | 'agy' | 'agy-acp' | 'native';
 export type TrustTier = 'trusted' | 'external';
 
 /** Repeating this turn could repeat a completed external action. */
@@ -96,6 +96,6 @@ export function computeRoleHash(systemPrompt: string): string {
 
 export function normalizeBrainEngine(raw: unknown, fallback: BrainEngineId = 'grok'): BrainEngineId {
   const s = String(raw ?? '').trim().toLowerCase();
-  if (s === 'grok' || s === 'agy' || s === 'native') return s;
+  if (s === 'grok' || s === 'agy' || s === 'agy-acp' || s === 'native') return s;
   return fallback;
 }

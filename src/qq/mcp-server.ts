@@ -503,7 +503,7 @@ async function executeTool(name: string, args: Record<string, unknown>, meta?: R
   if (name === 'qq_get_message_audio') {
     const id = typeof meta?.qqAudio === 'string' ? meta.qqAudio : undefined;
     const data = await callApi('/api/qq/media/audio', { method:'POST', body:JSON.stringify({
-      key:args.key, messageId:args.messageId,
+      key:args.key, messageId:args.messageId, transcribe:args.transcribe===true,
     }) }, 120_000, id);
     return { content: [{ type:'text', text:JSON.stringify(data) }] };
   }

@@ -1,6 +1,8 @@
 import { summarizeFailures } from './failure-review.ts';
 import { foregroundEvent } from './foreground-event.ts';
-import { spawn, spawnSync } from 'node:child_process';
+import { AcpRpc, killChildTree } from './acp-rpc.ts';
+export { formatAcpRpcError } from './acp-rpc.ts';
+import { spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -87,13 +89,6 @@ export interface ParsedAcpUpdate {
   models?: AvailableModelOption[];
 }
 
-interface PendingRpc {
-  resolve: (value: unknown) => void;
-  reject: (err: Error) => void;
-  timer: NodeJS.Timeout | null;
-  touch?: () => void;
-}
-
 const DEFAULT_MODELS: AvailableModelOption[] = [
   { id: 'grok-4.7', name: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'grok-4.6', name: 'Grok 4.6', efforts: ['low', 'medium', 'high', 'xhigh'] },
@@ -104,12 +99,13 @@ const DEFAULT_MODELS: AvailableModelOption[] = [
 export function extractAcpUsage(result: unknown): TurnUsage {
   const root = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
   const meta = (root._meta && typeof root._meta === 'object' ? root._meta : {}) as Record<string, unknown>;
-  const usage = (meta.usage && typeof meta.usage === 'object' ? meta.usage : meta) as Record<string, unknown>;
+  const fields = root.usage ?? meta.usage;
+  const usage = (fields && typeof fields === 'object' ? fields : meta) as Record<string, unknown>;
   return {
     inputTokens: Number(usage.inputTokens ?? meta.inputTokens ?? 0) || 0,
     cachedReadTokens: Number(usage.cachedReadTokens ?? meta.cachedReadTokens ?? 0) || 0,
     outputTokens: Number(usage.outputTokens ?? meta.outputTokens ?? 0) || 0,
-    reasoningTokens: Number(usage.reasoningTokens ?? meta.reasoningTokens ?? 0) || 0,
+    reasoningTokens: Number(usage.reasoningTokens ?? usage.thoughtTokens ?? meta.reasoningTokens ?? 0) || 0,
     costUsdTicks: Number(usage.costUsdTicks ?? 0) || 0,
     apiDurationMs: Number(usage.apiDurationMs ?? 0) || 0,
   };
@@ -165,9 +161,11 @@ export function parseAcpSessionUpdate(update: unknown): ParsedAcpUpdate {
   }
   if (type === 'tool_call' || type === 'tool_call_update') {
     const id = String(u.toolCallId ?? u.id ?? '');
-    const name = String(u.title ?? u.toolName ?? u.kind ?? 'tool');
+    const input = (u.rawInput ?? u.args) as Record<string, unknown> | undefined;
+    const proxy = u.name === 'call_mcp_tool' && !!input?.ToolName;
+    const name = String(proxy ? input.ToolName : u.name ?? u.title ?? u.toolName ?? u.kind ?? 'tool');
     const status = String(u.status ?? (type === 'tool_call' ? 'running' : 'done'));
-    const rawInput = u.rawInput !== undefined ? JSON.stringify(u.rawInput).slice(0, 1200) : undefined;
+    const rawInput = JSON.stringify(proxy ? input.Arguments : input)?.slice(0, 1200);
     const errText = status === 'failed' || status === 'error'
       ? String((u.rawOutput as Record<string, unknown> | undefined)?.error ?? u.error ?? 'tool failed').slice(0, 300)
       : undefined;
@@ -199,18 +197,7 @@ function parseModelsFromList(rawModels: unknown): AvailableModelOption[] {
   return list;
 }
 
-function killChildTree(child: ChildProcess | null): void {
-  if (!child) return;
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
-    } else {
-      child.kill('SIGKILL');
-    }
-  } catch {}
-}
-
-function emptyContextUsage(): ContextUsageSnapshot {
+export function emptyContextUsage(): ContextUsageSnapshot {
   return {
     tokens: 0,
     modelCalls: 0,
@@ -359,21 +346,6 @@ export function buildGrokAgentArgs(opts: {
     '--reasoning-effort', opts.reasoningEffort,
     'stdio',
   ];
-}
-
-export function formatAcpRpcError(errObj: Record<string, unknown>, fallbackDetail = ''): string {
-  const base = String(errObj.message ?? '').trim();
-  const data = errObj.data;
-  let detail = '';
-  if (typeof data === 'string') {
-    detail = data.trim();
-  } else if (data && typeof data === 'object') {
-    const d = data as Record<string, unknown>;
-    detail = String(d.message ?? d.detail ?? d.error ?? '').trim();
-  }
-  if (!detail && fallbackDetail.trim()) detail = fallbackDetail.trim();
-  if (base && detail && !base.includes(detail)) return `${base}: ${detail}`;
-  return detail || base || JSON.stringify(errObj);
 }
 
 /**
@@ -589,8 +561,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
   readonly engine = 'grok' as const;
   private opts: GrokAcpOptions;
   private child: ChildProcess | null = null;
-  private nextRpcId = 1;
-  private pending = new Map<number, PendingRpc>();
+  private rpc = new AcpRpc(payload => this.sendRaw(payload));
   private state: RuntimeConnectionState = 'stopped';
   private sessionId: string;
   private availableModels: AvailableModelOption[] = [...DEFAULT_MODELS];
@@ -741,51 +712,6 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     this.child.stdin.write(JSON.stringify(payload) + '\n');
   }
 
-  private callRpc(
-    method: string,
-    params: Record<string, unknown>,
-    timeoutMs = 30_000,
-    options: { resetOnActivity?: boolean; onTimeout?: () => void } = {},
-  ): Promise<unknown> {
-    const id = this.nextRpcId++;
-    return new Promise((resolve, reject) => {
-      const slot: PendingRpc = { resolve, reject, timer: null };
-      const armTimer = () => {
-        if (slot.timer) clearTimeout(slot.timer);
-        if (timeoutMs <= 0) {
-          slot.timer = null;
-          return;
-        }
-        slot.timer = setTimeout(() => {
-          this.pending.delete(id);
-          try { options.onTimeout?.(); } catch {}
-          const label = options.resetOnActivity
-            ? `ACP RPC ${method} 静默超时（连续 ${Math.round(timeoutMs / 1000)}s 无进展）`
-            : `ACP RPC ${method} 超时（${Math.round(timeoutMs / 1000)}s）`;
-          reject(new Error(label));
-        }, timeoutMs);
-      };
-      if (options.resetOnActivity && timeoutMs > 0) {
-        slot.touch = armTimer;
-      }
-      armTimer();
-      this.pending.set(id, slot);
-      try {
-        this.sendRaw({ jsonrpc: '2.0', id, method, params });
-      } catch (err) {
-        if (slot.timer) clearTimeout(slot.timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-  }
-
-  private touchPendingRpc(): void {
-    for (const slot of this.pending.values()) {
-      slot.touch?.();
-    }
-  }
-
   private handleLine(line: string): void {
     const trimmed = line.trim();
     if (!trimmed.startsWith('{')) return;
@@ -796,18 +722,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       return;
     }
 
-    if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
-      const slot = this.pending.get(msg.id)!;
-      this.pending.delete(msg.id);
-      if (slot.timer) clearTimeout(slot.timer);
-      if (msg.error) {
-        const errObj = msg.error as Record<string, unknown>;
-        slot.reject(new Error(formatAcpRpcError(errObj, this.lastTurnErrorDetail)));
-      } else {
-        slot.resolve(msg.result);
-      }
-      return;
-    }
+    if (this.rpc.receive(msg, this.lastTurnErrorDetail)) return;
 
     const method = String(msg.method ?? '');
     const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
@@ -822,7 +737,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     }
 
     if (method === '_x.ai/session/update') {
-      this.touchPendingRpc();
+      this.rpc.touch();
       const rawUpdate = (params.update && typeof params.update === 'object' ? params.update : {}) as Record<string, unknown>;
       if (rawUpdate.sessionUpdate === 'turn_completed' && String(rawUpdate.stop_reason ?? '').toLowerCase() === 'error') {
         const errData = (rawUpdate.error as Record<string, unknown> | undefined)?.data as Record<string, unknown> | undefined;
@@ -869,7 +784,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     }
 
     if (method === 'session/update') {
-      this.touchPendingRpc();
+      this.rpc.touch();
       const meta = params._meta as Record<string, unknown> | undefined;
       const metaTotal = Number(meta?.totalTokens);
       if (Number.isFinite(metaTotal) && metaTotal > 0) {
@@ -937,21 +852,21 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       this.stderrTail = (this.stderrTail + chunk.toString()).slice(-4000);
     });
     child.on('error', (err) => {
-      this.rejectAllPending(new Error(`无法启动 grok CLI：${err.message}`));
+      this.rpc.rejectAll(new Error(`无法启动 grok CLI：${err.message}`));
       this.setState('error', `无法启动 grok CLI：${err.message}`);
     });
     child.on('close', (code) => {
       if (this.child !== child) return;
       this.child = null;
       const reason = `grok ACP 进程退出（code=${code ?? 'null'}）${this.stderrTail ? `：${this.stderrTail.trim().slice(-240)}` : ''}`;
-      this.rejectAllPending(new Error(reason));
+      this.rpc.rejectAll(new Error(reason));
       if (this.state !== 'stopped') {
         this.setState('error', reason);
       }
     });
 
     try {
-      const initResult = (await this.callRpc('initialize', {
+      const initResult = (await this.rpc.call('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: 'qq-companion', version: '0.1.0' },
@@ -966,7 +881,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       const parsedModels = parseModelsFromList(modelState.availableModels);
       if (parsedModels.length) this.availableModels = parsedModels;
 
-      await this.callRpc('authenticate', {
+      await this.rpc.call('authenticate', {
         methodId: 'cached_token',
         _meta: { headless: true },
       });
@@ -975,7 +890,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       if (this.sessionId) {
         try {
           syncSessionSummaryModel(this.opts.cwd, this.sessionId, this.opts.model);
-          const resumed = (await this.callRpc('session/resume', {
+          const resumed = (await this.rpc.call('session/resume', {
             sessionId: this.sessionId,
             cwd: this.opts.cwd,
             mcpServers: [],
@@ -988,7 +903,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
       }
 
       if (!sid) {
-        const created = (await this.callRpc('session/new', {
+        const created = (await this.rpc.call('session/new', {
           cwd: this.opts.cwd,
           mcpServers: [],
           _meta: {
@@ -1027,7 +942,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
   private async applyReasoningEffort(effort: ReasoningEffort): Promise<void> {
     if (!this.sessionId) return;
     try {
-      await this.callRpc('session/set_config_option', {
+      await this.rpc.call('session/set_config_option', {
         sessionId: this.sessionId,
         configId: 'reasoning_effort',
         value: effort,
@@ -1153,7 +1068,7 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     };
 
     try {
-      const res = (await this.callRpc(
+      const res = (await this.rpc.call(
         'session/prompt',
         {
           sessionId: this.sessionId,
@@ -1299,20 +1214,12 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     }
   }
 
-  private rejectAllPending(err: Error): void {
-    for (const [id, slot] of this.pending) {
-      if (slot.timer) clearTimeout(slot.timer);
-      slot.reject(err);
-      this.pending.delete(id);
-    }
-  }
-
   stop(): void {
     const child = this.child;
     this.child = null;
     this.activeTurnId = '';
     this.currentTurnBuffer = null;
-    this.rejectAllPending(new Error('Grok ACP 运行时已停止'));
+    this.rpc.rejectAll(new Error('Grok ACP 运行时已停止'));
     if (child) killChildTree(child);
     this.setState('stopped');
   }

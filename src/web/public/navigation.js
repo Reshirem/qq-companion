@@ -14,16 +14,16 @@ export const pages = {
     { goals:'进展与目标', runs:'发布记录', extensions:'扩展模块', engine:'演进设置' }],
   eval: ['记录', 'M3 5h18 M3 12h10 M3 19h8 M20 17a3 3 0 1 0-6 0 3 3 0 1 0 6 0 M20 19l2 2'],
   settings: ['设置', 'M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 0-6 0 3 3 0 1 0 6 0M18 17a3 3 0 1 0-6 0 3 3 0 1 0 6 0',
-    { runtime:'角色与主脑', providers:'供应商', gate:'决策', web:'联网搜索', qq:'QQ 通道', stickers:'商城表情' }],
+    { runtime:'角色与主脑', providers:'渠道中心', routing:'模型分配', routes:'运行状态', gate:'决策', web:'联网搜索', qq:'QQ 通道', stickers:'商城表情' }],
 };
 
 export function parseRoute(hash) {
-  const [key, section] = hash.replace(/^#\/?/, '').split('/');
+  const [key, section, scene] = hash.replace(/^#\/?/, '').split('/');
   const tab = Object.hasOwn(pages, key) ? key : 'home';
   const sections = pages[tab][2] || {};
   const view = Object.hasOwn(sections, section) ? section : Object.keys(sections)[0];
   const evalId = tab === 'eval' && /^[1-9]\d*$/.test(section) ? Number(section) : null;
-  return { tab, view, evalId };
+  return { tab, view, evalId, scene:view === 'routing' ? scene : undefined };
 }
 
 export function Navigation({ tab, view, statusData }) {

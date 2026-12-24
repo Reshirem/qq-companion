@@ -8,13 +8,14 @@ import { resolvePiModelAndStream } from './drivers/native-brain.ts';
 import { resolveProviderApiKey } from './llm-providers.ts';
 import { probeAudio, speak } from './audio-probe.ts';
 import { AudioTurn, type Observation } from './audio-turn.ts';
-import type { TrustTier } from './brain.ts';
+import type { BrainProfileConfig, TrustTier } from './brain.ts';
 
 type TestTarget = { provider: LlmProviderConfig; model: string; effort: ReasoningEffort; route:'chat'|'responses-attachment' };
 type AudioOptions = {
   rootDir: string;
   getConfig: () => CompanionConfig;
   getAccount: () => string;
+  getActiveProfile?: () => BrainProfileConfig;
   runProbe?: (target: TestTarget) => Promise<string>;
 };
 const results = {
@@ -53,8 +54,9 @@ export class AudioInput {
   private verified?: Verification;
   private testing?: { id:string; controller:AbortController };
   private last?: Observation;
-  private readonly active = new Map<string,{turn:AudioTurn; slot:string; valid:()=>boolean}>();
+  private readonly active = new Map<string,{turn:AudioTurn; slot:string; valid:()=>boolean; signal?:AbortSignal}>();
   private readonly rejected = new Set<string>();
+  private readonly accepted = new Set<string>();
 
   constructor(opts: AudioOptions) {
     this.opts = opts;
@@ -94,10 +96,9 @@ export class AudioInput {
     const initial = this.profile(taskId)?.fingerprint;
     const valid = () => {
       if (this.mode !== mode) return false;
-      if (!taskId) return this.profile()?.fingerprint === signature;
       if (this.profile(taskId)?.fingerprint !== initial) return false;
       const current = this.opts.getConfig().llmProviders.providers.find(p=>p.id===provider.id);
-      return !!current && fingerprint(current,model,resolveProviderApiKey(current)) === signature;
+      return !!current && current.enabled !== false && fingerprint(current,model,resolveProviderApiKey(current)) === signature;
     };
     const supported = !!audioRoute(provider,model);
     const turn = new AudioTurn({
@@ -115,6 +116,7 @@ export class AudioInput {
         }
       },
       observe:value=>{this.last={...value,actor:taskId?'delegate':'foreground',provider:provider.name || provider.id};},
+      accepted:()=>{ if (valid()) this.accepted.add(signature); },
       unsupported:()=>{
         if (!valid()) return;
         this.rejected.add(signature);
@@ -125,8 +127,50 @@ export class AudioInput {
     return turn;
   }
 
-  receive(...args:Parameters<AudioTurn['receive']>) {
-    for (const {turn} of this.active.values()) if (turn.awaits(args[0])) return turn.receive(...args);
+  openAcpTurn(origin: {
+    turnId:string; slot:string; model:string; sourceScope:string; trustTier:TrustTier; signal:AbortSignal; supported:boolean;
+  }) {
+    const mode = this.mode;
+    const { slot, model, signal } = origin;
+    const taskId = Number(/^delegate-([1-9]\d*)$/.exec(slot)?.[1] || 0);
+    if (mode === 'local' || (slot !== 'foreground' && !taskId)) return;
+    const id = 'acp:' + origin.turnId;
+    for (const [other, entry] of this.active) if (entry.slot === slot) this.end(other);
+    const account = this.opts.getAccount();
+    const configKey = () => {
+      const cfg = this.opts.getConfig();
+      const base = taskId ? cfg.brain.delegate ?? cfg.brain.foreground : cfg.brain.foreground;
+      return JSON.stringify([cfg.brain.agyCli, cfg.brain.agyEnabled !== false, base]);
+    };
+    const initial = configKey();
+    const signature = JSON.stringify(['agy-acp', this.opts.getConfig().brain.agyCli, model]);
+    const valid = () => mode === this.mode && !signal.aborted && configKey() === initial &&
+      this.opts.getConfig().brain.agyEnabled !== false;
+    const supported = () => origin.supported && !this.rejected.has(signature);
+    const turn = new AudioTurn({
+      ...origin, account, taskId, auto:mode === 'auto', localOnly:() => !supported(),
+      verify:() => {
+        if (this.active.get(id)?.turn !== turn || !valid()) throw Error('语音模式、接口或回合已变化');
+        if (!account || this.opts.getAccount() !== account) throw Error('语音读取期间 QQ 账号已变化');
+        if (mode === 'direct' && !supported()) throw Error(results.unsupported);
+      },
+      observe:value => { this.last = {...value,actor:taskId ? 'delegate':'foreground',provider:'agy ACP'}; },
+      accepted:() => { if (valid()) this.accepted.add(signature); },
+      unsupported:() => { if (valid()) this.rejected.add(signature); },
+    });
+    this.active.set(id,{turn,slot,valid,signal});
+    return {
+      take:() => turn.takeAcp(),
+      reject:(error:unknown) => turn.rejectAcp(error),
+      close:() => { if (this.active.get(id)?.turn === turn) this.end(id); },
+    };
+  }
+
+  receive(id:string, ref:Parameters<AudioTurn['receive']>[1], trust:Parameters<AudioTurn['receive']>[2],
+    media:Parameters<AudioTurn['receive']>[3], transcribe=false) {
+    const entry = this.active.get(id);
+    if (entry?.signal && id.startsWith('acp:')) return entry.turn.receiveAcp(ref,trust,media,transcribe,entry.signal);
+    for (const {turn} of this.active.values()) if (turn.awaits(id)) return turn.receive(id,ref,trust,media);
     throw Error('没有对应的语音请求');
   }
 
@@ -135,11 +179,25 @@ export class AudioInput {
     this.active.delete(id);
   }
 
-  private profile(taskId=0) {
+  // The transport acknowledging an upload is weaker evidence than a listening test.
+  capability(profile: BrainProfileConfig) {
+    const id = profile.engine === 'agy-acp'
+      ? JSON.stringify(['agy-acp', this.opts.getConfig().brain.agyCli, profile.model])
+      : this.profile(0, profile)?.fingerprint;
+    if (!id) return 'unknown';
+    if (this.rejected.has(id)) return 'unsupported';
+    if (this.verified?.fingerprint === id) {
+      if (this.verified.result === 'passed') return 'supported';
+      if (this.verified.result === 'unsupported') return 'unsupported';
+    }
+    return this.accepted.has(id) ? 'accepted' : 'unknown';
+  }
+
+  private profile(taskId=0, override?: BrainProfileConfig) {
     const cfg = this.opts.getConfig();
-    const fg = taskId && cfg.brain.delegate?.model ? cfg.brain.delegate : cfg.brain.foreground;
+    const fg = override ?? (taskId ? cfg.brain.delegate ?? cfg.brain.foreground : this.opts.getActiveProfile?.() ?? cfg.brain.foreground);
     const provider = cfg.llmProviders.providers.find(p => p.id === (fg.providerId || cfg.llmProviders.providers[0]?.id));
-    if (fg.engine !== 'native' || !provider) return;
+    if (fg.engine !== 'native' || !provider || provider.enabled === false) return;
     const key = resolveProviderApiKey(provider);
     if (!key) return;
     try {
@@ -156,7 +214,13 @@ export class AudioInput {
 
   status() {
     const cfg = this.opts.getConfig();
-    const fg = cfg.brain.foreground;
+    const fg = this.opts.getActiveProfile?.() ?? cfg.brain.foreground;
+    if (fg.engine === 'agy-acp') {
+      const rejected = this.rejected.has(JSON.stringify(['agy-acp',cfg.brain.agyCli,fg.model]));
+      return { mode:this.mode, provider:'agy ACP', model:fg.model, protocol:'ACP', state:rejected ? 'unsupported' : 'unverified',
+        decoder:hasSilkDecoder(this.opts.rootDir), last:this.last, testedAt:undefined, canTest:false,
+        hint:rejected ? results.unsupported : '语音经 ACP 同轮交接，以实际听取结果为准。' };
+    }
     const provider = cfg.llmProviders.providers.find(p => p.id === (fg.providerId || cfg.llmProviders.providers[0]?.id));
     const target = this.target();
     const record = target && target.fingerprint === this.verified?.fingerprint ? this.verified : undefined;

@@ -164,7 +164,7 @@ const TOOLS: readonly McpToolDef[] = [
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 120 },
         prompt: { type: 'string', minLength: 1, maxLength: 24000 },
-        engine: { type: 'string', enum: ['grok', 'agy', 'native'] },
+        engine: { type: 'string', enum: ['grok', 'agy', 'agy-acp', 'native'] },
         model: { type: 'string' },
         cwd: { type: 'string' },
         ...(origin === 'foreground' ? {

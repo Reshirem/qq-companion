@@ -1,5 +1,6 @@
+import { ChannelRouter } from '../runtime/channel-router.ts';
 import crypto from 'node:crypto';
-import { readRoleCardParts, type CompanionConfig, type LlmProviderConfig } from '../config.ts';
+import { readRoleCardParts, type CompanionConfig, type LlmProviderConfig, type ProviderWireApi, type ReasoningEffort } from '../config.ts';
 import { describeAge, type ModelMessageView } from '../qq/model-view.ts';
 import type { EvalStore, TurnUsage } from '../runtime/eval-store.ts';
 import {
@@ -76,6 +77,7 @@ export interface BaseRoleSnapshot {
 }
 
 export interface DecisionGateOptions {
+  router?: ChannelRouter;
   rootDir?: string;
   getConfig: () => CompanionConfig;
   readActiveRole?: () => { roleName: string; roleContent: string; hasExtended?: boolean };
@@ -113,7 +115,7 @@ function stripPlaceholders(text: string): string {
     .trim();
 }
 
-type GateProtocol = 'systemone' | 'chat_completions';
+type GateProtocol = 'systemone' | 'chat_completions' | Exclude<ProviderWireApi, 'openai-completions'>;
 type GateResponse = DecisionProviderCallResult & {
   protocol: GateProtocol;
   sentImages: number;
@@ -215,6 +217,7 @@ function buildAnonymizedContext(
 
 export class DecisionGate {
   private readonly rootDir: string;
+  private readonly router: ChannelRouter;
   private readonly getConfig: () => CompanionConfig;
   private readonly readActiveRoleFn?: () => { roleName: string; roleContent: string; hasExtended?: boolean };
   private readonly evalStore?: EvalStore;
@@ -239,6 +242,7 @@ export class DecisionGate {
     this.fetchImpl = options.fetchImpl;
     this.resolveModel = options.resolveModel;
     this.nowFn = options.now ?? (() => Date.now());
+    this.router = options.router ?? new ChannelRouter(this.getConfig, undefined, this.nowFn);
   }
 
   getStats(): DecisionGateStats {
@@ -302,7 +306,7 @@ export class DecisionGate {
     timeoutMs?: number;
   } = {}): Promise<{
     ok: boolean;
-    protocol: 'systemone' | 'chat_completions' | 'none';
+    protocol: GateProtocol | 'none';
     model: string;
     action: string;
     confidence: number;
@@ -316,7 +320,7 @@ export class DecisionGate {
     const model = (override.model || cfg.decisionGate.model).trim();
     const timeoutMs = Math.max(1000, Math.min(30_000, Number(override.timeoutMs) || cfg.decisionGate.timeoutMs));
     const provider = cfg.llmProviders.providers.find((p) => p.id === providerId);
-    if (!provider) {
+    if (!provider || provider.enabled === false) {
       return {
         ok: false,
         protocol: 'none',
@@ -337,7 +341,7 @@ export class DecisionGate {
       lastAiReplyAgo: '',
       chatBlock: '群友1: 哈哈哈哈今天午饭吃啥\n群友2: 随便点个外卖吧',
     });
-    const res = await this.invoke(provider, model, sample, timeoutMs);
+    const res = await this.invoke(provider, model, sample, timeoutMs, undefined, cfg.decisionGate.reasoningEffort);
     return {
       ok: res.ok,
       protocol: res.protocol,
@@ -391,6 +395,7 @@ export class DecisionGate {
     promptText: string,
     timeoutMs: number,
     loadImages?: () => Promise<DecisionGateImage[]>,
+    reasoningEffort?: ReasoningEffort,
   ): Promise<GateResponse> {
     const urls = resolveProviderUrls(provider);
     const jev = /(?:^|\/)jev-/i.test(model);
@@ -400,8 +405,9 @@ export class DecisionGate {
     const systemOne = jev || onlySystemOne || meta?.type === 'decision' || meta?.type === 'systemone' ||
       (!!urls.systemOneUrl && meta?.type !== 'chat' && decisionName);
     if (!systemOne) {
-      const chat = await callChatGate({ provider, model, userPrompt: promptText, timeoutMs, fetchImpl: this.fetchImpl });
-      return { ...chat, protocol: 'chat_completions', sentImages: 0 };
+      const chat = await callChatGate({ provider, model, reasoningEffort, userPrompt: promptText, timeoutMs, fetchImpl: this.fetchImpl });
+      const protocol = !provider.wireApi || provider.wireApi === 'openai-completions' ? 'chat_completions' : provider.wireApi;
+      return { ...chat, protocol, sentImages: 0 };
     }
     const attached = jev || meta?.vision === false || !loadImages ? [] : await loadImages();
     const state = attached.length
@@ -518,55 +524,36 @@ export class DecisionGate {
       .then(items => items.filter(img => img?.base64 && img?.mimeType).slice(0, 2)) : undefined;
 
     const silent = input.mode === 'cold' && !gate.dryRun;
-    const provider = cfg.llmProviders.providers.find((p) => p.id === gate.providerId);
-    if (!provider) {
-      if (!silent) this.stats.failOpen += 1;
-      this.recordEval({
-        mode: input.mode,
-        scopeKey: input.scopeKey,
-        roleName: input.roleName,
-        model: gate.model,
-        promptPreview: chatUserPrompt,
-        summary: `[${silent ? '冷群故障跳过' : '故障放行'}] model=${gate.model} fallback=false 未找到供应商 ${gate.providerId}`,
-        stopReason: silent ? 'gate_suppressed' : 'gate_fail_open',
-        errorText: `未找到决策供应商：${gate.providerId}`,
-        durationMs: 0,
+    const plan = await this.router.plan('gate');
+    const attempts: GateResponse[] = [];
+    let usedFallback = false;
+    let failure = '';
+    try {
+      await this.router.run(plan, async (profile, index) => {
+        const provider = cfg.llmProviders.providers.find(p => p.id === profile.providerId);
+        if (!provider) throw Error('未找到决策供应商');
+        usedFallback = index > 0;
+        const response = await this.invoke(provider, profile.model, usedFallback ? fallbackPromptText : chatUserPrompt,
+          gate.timeoutMs, loadImages, profile.reasoningEffort);
+        attempts.push(response);
+        if (!response.ok) throw Error([response.status, response.kind, response.message].join(' '));
+        this.router.observe(profile, {text:'supported', ...(response.sentImages > 0 && {image:'supported'})});
       });
-      return {
-        ok: false,
-        skipped: false,
-        failOpen: !silent,
-        dryRun: gate.dryRun,
-        action: silent ? 'ignore' : 'fail_open',
-        confidence: 0,
-        shouldWake: !silent,
-        shouldSuppress: silent,
-        shouldDefer: false,
-        usedModel: gate.model,
-        usedFallback: false,
-        reason: 'missing_provider',
-        summary: '',
-        summaryUpdated: false,
-        latencyMs: 0,
-      };
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
     }
-
-    const primaryRes = await this.invoke(provider, gate.model, chatUserPrompt, gate.timeoutMs, loadImages);
-    const fallbackModel = gate.fallbackModel.trim();
-    const usedFallback = !primaryRes.ok && !!fallbackModel && fallbackModel !== gate.model;
-    const result = usedFallback
-      ? await this.invoke(provider, fallbackModel, fallbackPromptText, gate.timeoutMs, loadImages)
-      : primaryRes;
-    const finalLatencyMs = result.latencyMs + (usedFallback ? primaryRes.latencyMs : 0);
-    const finalUsage = usedFallback ? mergeUsage(primaryRes.usage, result.usage) : result.usage;
+    const result: GateResponse = attempts.at(-1) ?? {
+      ok:false, model:gate.model, kind:'config', status:0, message:failure, protocol:'chat_completions',
+      summary:'', thinkingText:'', sentImages:0, latencyMs:0, usage:emptyUsage(),
+    };
+    const primaryRes = attempts[0] ?? result;
+    const finalLatencyMs = attempts.reduce((total, item) => total + item.latencyMs, 0);
+    const finalUsage = attempts.reduce((total, item) => mergeUsage(total, item.usage), emptyUsage());
     const { action: finalAction, model: finalModel, confidence: finalConfidence = 0, reason: finalReason = '',
       summary: finalSummary, sentImages: finalSentImages, protocol } = result;
-    const failKind = result.kind || 'error';
-    const failErrorText = usedFallback
-      ? '主路径(' + gate.model + '/' + primaryRes.protocol + ') ' + primaryRes.message +
-        '，备用(' + fallbackModel + '/' + protocol + ') ' + result.message
-      : result.message || 'decision gate failed';
-
+    const failKind = !attempts.length && !cfg.llmProviders.providers.some(p => p.id === gate.providerId)
+      ? 'missing_provider' : result.kind || 'error';
+    const failErrorText = attempts.map(item => item.model + '/' + item.protocol + ' ' + item.message).join('，') || failure;
     const primaryDiag = primaryRes.kind === 'error' && primaryRes.message
       ? `error:${primaryRes.message.slice(0, 48)}`
       : (primaryRes.kind || 'error');
@@ -673,7 +660,7 @@ export class DecisionGate {
       usedFallback,
       reason: finalReason,
       summary: finalSummary,
-      summaryUpdated: protocol === 'chat_completions',
+      summaryUpdated: protocol !== 'systemone',
       latencyMs: finalLatencyMs,
     };
   }

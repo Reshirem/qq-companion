@@ -24,6 +24,7 @@ type TurnOptions = Source & {
   localOnly:()=>boolean;
   verify:()=>void;
   unsupported:()=>void;
+  accepted?:()=>void;
   observe:(value:Observation)=>void;
 };
 
@@ -93,6 +94,7 @@ export class AudioTurn {
   // passed that check, but their source and permission must remain valid.
   private pending:Call[] = [];
   private listening:Call[] = [];
+  private inFlight:Call[] = [];
   private readonly transcripts = new Map<string,string>();
   private request?: { started:number; bytes:number; durationMs:number; outcome:string };
   private closed = false;
@@ -125,7 +127,7 @@ export class AudioTurn {
   awaits(nonce:string) { return this.awaiting.has(nonce); }
 
   private clips() {
-    return new Map([...this.listening,...this.pending].map(({clip})=>[refKey(clip),clip]));
+    return new Map([...this.listening,...this.inFlight,...this.pending].map(({clip})=>[refKey(clip),clip]));
   }
 
   private verify() {
@@ -158,6 +160,67 @@ export class AudioTurn {
     } finally { this.awaiting.delete(nonce); }
   }
 
+  // ACP does not forward an MCP audio block. The proxy returns only a receipt
+  // and the next session/prompt consumes the audio in the same agent turn.
+  async receiveAcp(ref: Ref, trust: Trust, media: QQMediaService, transcribe: boolean, signal: AbortSignal) {
+    const id = randomUUID();
+    const call: Ticket = { id, ref, transcribe, signal: AbortSignal.any([signal, this.cancel.signal]) };
+    this.awaiting.set(id, call);
+    const receipt = await this.receive(id, ref, trust, media);
+    if (!call.ready) throw Error(expired);
+    call.ready.verify();
+    if (!call.ready.clip.wav || transcribe) {
+      if (transcribe) this.opts.observe({at:Date.now(),outcome:'原声直传，已补充转写'});
+      return receipt;
+    }
+    this.pending.push(call.ready);
+    return { ...receipt, status:'原声取回，先结束本次回答，等待同轮音频后再决定回复。' };
+  }
+
+  async takeAcp() {
+    if (this.pending.length || this.inFlight.length) this.verify();
+    if (this.inFlight.length) {
+      this.opts.accepted?.();
+      this.listening.push(...this.inFlight);
+      this.inFlight = [];
+      this.opts.observe({at:Date.now(),outcome:'ACP 原声请求已完成'});
+    }
+    const blocks: Array<{type:'text';text:string} | {type:'audio';mimeType:string;data:string}> = [];
+    const seen = new Set<string>();
+    for (const call of this.pending) {
+      call.verify();
+      const clip = call.clip;
+      const key = refKey(clip);
+      if (!clip.wav || seen.has(key)) continue;
+      seen.add(key);
+      blocks.push({type:'text',text:'QQ 聊天原声，来自 ' + key + silenceNote(clip.wav) +
+        (this.opts.auto ? supplementHint : '')}, {type:'audio',mimeType:'audio/wav',data:clip.wav.toString('base64')});
+    }
+    this.inFlight = this.pending;
+    this.pending = [];
+    if (blocks.length) this.opts.observe({at:Date.now(),outcome:'已发起 ACP 原声请求'});
+    return blocks;
+  }
+
+  async rejectAcp(error: unknown) {
+    this.verify();
+    const rejected = /input_type_unsupported|(?:unsupported|not supported|not accept|invalid).{0,50}audio|audio.{0,60}(?:unsupported|not supported|not allowed|invalid|does not support)|不支持.{0,10}音频/i;
+    const blocks: Array<{type:'text';text:string}> = [];
+    if (!this.inFlight.length || !rejected.test(String(error))) return blocks;
+    this.opts.unsupported();
+    this.opts.observe({at:Date.now(),outcome:'ACP 拒收原声'});
+    if (!this.opts.auto) return blocks;
+    for (const call of this.inFlight) {
+      call.verify();
+      const reply = await localReceipt(call.clip);
+      call.verify();
+      blocks.push({type:'text',text:JSON.stringify(reply)});
+    }
+    this.inFlight = [];
+    this.opts.observe({at:Date.now(),outcome:'ACP 拒收原声，已本机转写'});
+    return blocks;
+  }
+
   async receive(nonce:string, ref:Ref, trust:Trust, media:QQMediaService) {
     const call = this.awaiting.get(nonce);
     this.awaiting.delete(nonce);
@@ -171,7 +234,7 @@ export class AudioTurn {
     };
     verify();
     if (call.transcribe) {
-      const heard = this.listening.find(c=>refKey(c.ref)===refKey(ref) || refKey(c.clip)===refKey(ref));
+      const heard = [...this.listening, ...this.inFlight].find(c=>refKey(c.ref)===refKey(ref) || refKey(c.clip)===refKey(ref));
       if (!this.opts.auto || !heard) throw Error('请先用 qq_get_message_audio 听取这条语音');
       const check = () => { verify(); heard.verify(); };
       check();
@@ -310,6 +373,7 @@ export class AudioTurn {
           if (submitted && ['stop','toolUse'].includes(result.stopReason)) {
             // Only a successful upload may carry forward. Fallback consumes
             // all audio receipts as text without retrying any recording.
+            this.opts.accepted?.();
             this.listening = calls.filter(c=>c.clip.wav);
             return direct;
           }
@@ -388,6 +452,7 @@ export class AudioTurn {
     this.awaiting.clear();
     this.pending=[];
     this.listening=[];
+    this.inFlight=[];
     this.transcripts.clear();
   }
 }

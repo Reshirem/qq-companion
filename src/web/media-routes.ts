@@ -305,7 +305,7 @@ export async function handleMediaRoutes(
           ctx.sendJson(res,403,{error:'当前客户端不支持原声交接'});
           return true;
         }
-        const data = await ctx.audioInput.receive(id, params, currentSource, ctx.mediaService);
+        const data = await ctx.audioInput.receive(id, params, currentSource, ctx.mediaService, body.transcribe === true);
         ctx.sendJson(res,200,data);
       } else {
         const data = await ctx.mediaService.getMessageAudio(params);

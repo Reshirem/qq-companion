@@ -1622,6 +1622,7 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
   let cfg = loadConfig(tmpDir);
   cfg.activeRole = '小测';
   cfg.qq.ownerQQ = '88888';
+  cfg.llmProviders.providers.push({ ...cfg.llmProviders.providers[0], id: 'wegoo', name: 'wegoo' });
   cfg.brain.foreground = { engine: 'native', providerId: 'wegoo', model: 'fg-default-model', reasoningEffort: 'low' };
   cfg.brain.evolution = { engine: 'agy', providerId: '', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' };
   cfg.brain.delegate = null;

@@ -32,6 +32,7 @@ export type EvalFlag =
   | 'high_latency';
 
 export interface RecordedToolCall {
+  prefetched?: boolean;
   id: string;
   name: string;
   status: string;

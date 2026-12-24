@@ -1,15 +1,6 @@
-import type { LlmProviderConfig } from '../config.ts';
+import type { LlmProviderConfig, ReasoningEffort } from '../config.ts';
 import type { TurnUsage } from '../runtime/eval-store.ts';
-import {
-  classifyHttpError,
-  emptyUsage,
-  extractChoicePayload,
-  extractUsage,
-  resolveProviderApiKey,
-  resolveProviderUrls,
-  sanitizeSnippet,
-  type DecisionCallFailureKind,
-} from '../runtime/llm-providers.ts';
+import { callToolFreeText, type DecisionCallFailureKind } from '../runtime/llm-providers.ts';
 
 export type ChatGateAction = 'wake' | 'defer' | 'ignore';
 
@@ -149,195 +140,26 @@ export function sanitizeChatGateSummary(raw: unknown): string {
   return truncated;
 }
 
-/** Single-shot OpenAI-compatible chat completion for passive group wake gating. Never fails open. */
+/** Parse a completed gate response. Only DecisionGate decides how a failure affects wake-up. */
 export async function callChatGate(opts: {
   provider: LlmProviderConfig;
   model: string;
   userPrompt: string;
   timeoutMs: number;
+  reasoningEffort?: ReasoningEffort;
   fetchImpl?: typeof fetch;
 }): Promise<ChatGateResult> {
-  const urls = resolveProviderUrls(opts.provider);
-  const key = resolveProviderApiKey(opts.provider);
-  const model = String(opts.model ?? '').trim();
-
-  if (!urls.chatCompletionsUrl) {
-    return {
-      ok: false,
-      kind: 'config',
-      status: 0,
-      latencyMs: 0,
-      model,
-      reason: '',
-      summary: '',
-      thinkingText: '',
-      usage: emptyUsage(),
-      message: '未配置 OpenAI 兼容聊天端点',
-    };
+  const { text, ...result } = await callToolFreeText({
+    ...opts, systemPrompt: CHAT_GATE_SYSTEM_PROMPT, maxTokens: CHAT_GATE_MAX_TOKENS,
+    reasoningEffort: opts.reasoningEffort ?? 'minimal',
+  }, 'gate');
+  if (!result.ok) return { ...result, reason: '', summary: '' };
+  const parsed = parseDecisionJson(text) ?? parseDecisionLines(text);
+  const action = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
+  if (!parsed || (action !== 'wake' && action !== 'defer' && action !== 'ignore')) {
+    return { ...result, ok: false, kind: 'error', reason: '', summary: '',
+      message: parsed ? 'JSON 决策缺少有效 action 字段' : '决策响应不是有效 JSON' };
   }
-  if (!model) {
-    return {
-      ok: false,
-      kind: 'config',
-      status: 0,
-      latencyMs: 0,
-      model: '',
-      reason: '',
-      summary: '',
-      thinkingText: '',
-      usage: emptyUsage(),
-      message: '未配置聊天门禁模型',
-    };
-  }
-  if (!key && opts.provider.preset !== 'custom') {
-    return {
-      ok: false,
-      kind: 'config',
-      status: 0,
-      latencyMs: 0,
-      model,
-      reason: '',
-      summary: '',
-      thinkingText: '',
-      usage: emptyUsage(),
-      message: '未配置决策模型 API Key',
-    };
-  }
-
-  const doFetch = opts.fetchImpl ?? fetch;
-  const startedAt = Date.now();
-  const timeoutMs = Math.max(1, Math.round(opts.timeoutMs));
-  const signal = AbortSignal.timeout(timeoutMs);
-  let sendEffort = true;
-  let sendJsonFormat = true;
-
-  try {
-    let res!: Response;
-    let text = '';
-    for (let attempt = 0; attempt < 3; attempt++) {
-      res = await doFetch(urls.chatCompletionsUrl, {
-        // Keep local gate prompts on the configured endpoint, even on 307/308.
-        redirect: ['localhost', '127.0.0.1', '[::1]'].includes(new URL(urls.chatCompletionsUrl).hostname)
-          ? 'error' : 'follow',
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json',
-          'user-agent': 'qq-companion/0.1',
-          ...(key ? { authorization: `Bearer ${key}` } : {}),
-          ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-decision-gate' } : {}),
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0,
-          max_tokens: CHAT_GATE_MAX_TOKENS,
-          ...(sendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
-          ...(sendEffort ? { reasoning_effort: 'minimal' } : {}),
-          messages: [
-            { role: 'system', content: CHAT_GATE_SYSTEM_PROMPT },
-            { role: 'user', content: opts.userPrompt },
-          ],
-        }),
-        signal,
-      });
-      text = await res.text();
-      if (res.ok || res.status !== 400) break;
-      let retried = false;
-      if (sendEffort && /reasoning[_\s-]?effort|unknown.*field|unrecognized.*field|extra_forbidden|unsupported.*parameter/i.test(text)) {
-        sendEffort = false;
-        retried = true;
-      }
-      if (sendJsonFormat && /response[_\s-]?format|json_object/i.test(text)) {
-        sendJsonFormat = false;
-        retried = true;
-      }
-      if (!retried) break;
-    }
-
-    const latencyMs = Date.now() - startedAt;
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        latencyMs,
-        model,
-        reason: '',
-        summary: '',
-        thinkingText: '',
-        usage: emptyUsage(),
-        ...classifyHttpError(res.status, text),
-      };
-    }
-
-    const data = JSON.parse(text) as Record<string, unknown>;
-    const usage = extractUsage(data.usage, latencyMs);
-    const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const { text: content, thinkingText, finishReason } = extractChoicePayload(choices[0]);
-    const parsed = parseDecisionJson(content) ?? parseDecisionLines(content);
-    if (!parsed) {
-      const truncated = finishReason === 'length' || finishReason === 'max_tokens';
-      return {
-        ok: false,
-        kind: 'error',
-        status: res.status,
-        latencyMs,
-        model,
-        reason: '',
-        summary: '',
-        thinkingText,
-        finishReason,
-        usage,
-        message: truncated
-          ? `决策输出触及上限被截断（max_tokens=${CHAT_GATE_MAX_TOKENS}${usage.outputTokens ? `, output=${usage.outputTokens}` : ''}）`
-          : '决策响应不是有效 JSON',
-      };
-    }
-
-    const action = typeof parsed.action === 'string' ? parsed.action.trim().toLowerCase() : '';
-    if (action !== 'wake' && action !== 'defer' && action !== 'ignore') {
-      return {
-        ok: false,
-        kind: 'error',
-        status: res.status,
-        latencyMs,
-        model,
-        reason: '',
-        summary: '',
-        thinkingText,
-        finishReason,
-        usage,
-        message: 'JSON 决策缺少有效 action 字段',
-      };
-    }
-
-    return {
-      ok: true,
-      status: res.status,
-      latencyMs,
-      model,
-      action,
-      reason: sanitizeChatGateReason(parsed.reason),
-      summary: sanitizeChatGateSummary(parsed.summary ?? parsed.topic),
-      thinkingText,
-      finishReason,
-      usage,
-      message: '',
-    };
-  } catch (err) {
-    const latencyMs = Date.now() - startedAt;
-    const name = err instanceof Error ? err.name : '';
-    const kind: DecisionCallFailureKind = name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'error';
-    return {
-      ok: false,
-      kind,
-      status: 0,
-      latencyMs,
-      model,
-      reason: '',
-      summary: '',
-      thinkingText: '',
-      usage: emptyUsage(),
-      message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
-    };
-  }
+  return { ...result, action, reason: sanitizeChatGateReason(parsed.reason),
+    summary: sanitizeChatGateSummary(parsed.summary ?? parsed.topic) };
 }

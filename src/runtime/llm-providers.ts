@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { decodeTextReply, textApiBase, textRequest, wireHeaders } from './text-wire.ts';
 import type { LlmProviderConfig, LlmProviderPreset, ReasoningEffort } from '../config.ts';
 import type { TurnUsage } from './eval-store.ts';
 
@@ -59,31 +61,18 @@ export function emptyUsage(): TurnUsage {
   return { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 0 };
 }
 
-export function resolveProviderUrls(provider: LlmProviderConfig): {
-  systemOneUrl: string;
-  chatCompletionsUrl: string;
-  modelsUrl: string;
-  isOpenCode: boolean;
-} {
+export function resolveProviderUrls(provider: LlmProviderConfig) {
   const preset = PRESETS[provider.preset] ?? PRESETS.custom;
-  if (provider.preset !== 'custom') {
-    return {
-      systemOneUrl: preset.systemOneUrl,
-      chatCompletionsUrl: preset.chatCompletionsUrl,
-      modelsUrl: preset.chatCompletionsUrl.replace(/\/chat\/completions$/i, '/models'),
-      isOpenCode: true,
-    };
-  }
-  const cleanSys = provider.systemOneUrl.trim().replace(/\/+$/, '');
-  const cleanBase = provider.baseUrl.trim().replace(/\/+$/, '');
-  const chatCompletionsUrl = cleanBase
-    ? (/\/chat\/completions$/i.test(cleanBase) ? cleanBase : `${cleanBase}/chat/completions`)
-    : '';
+  const custom = provider.preset === 'custom';
+  const cleanSys = custom ? provider.systemOneUrl.trim().replace(/\/+$/, '') : '';
+  const apiBase = custom ? textApiBase(provider.baseUrl, provider.wireApi) : textApiBase(preset.chatCompletionsUrl);
+  const systemOneUrl = cleanSys && !/\/systemone$/i.test(cleanSys) ? cleanSys + '/systemone/v1/systemone' : cleanSys;
   return {
-    systemOneUrl: cleanSys ? (/\/systemone$/i.test(cleanSys) ? cleanSys : `${cleanSys}/systemone/v1/systemone`) : '',
-    chatCompletionsUrl,
-    modelsUrl: chatCompletionsUrl ? chatCompletionsUrl.replace(/\/chat\/completions$/i, '/models') : '',
-    isOpenCode: false,
+    apiBase,
+    systemOneUrl: custom ? systemOneUrl : preset.systemOneUrl,
+    chatCompletionsUrl: apiBase ? apiBase + '/chat/completions' : '',
+    modelsUrl: apiBase ? apiBase + '/models' : '',
+    isOpenCode: preset.isOpenCode,
   };
 }
 
@@ -141,7 +130,7 @@ export function extractUsage(rawUsage: unknown, latencyMs: number): TurnUsage {
   const u = (rawUsage && typeof rawUsage === 'object' ? rawUsage : {}) as Record<string, unknown>;
   const oc = (u.opencode && typeof u.opencode === 'object' ? u.opencode : {}) as Record<string, unknown>;
   const ocTok = (oc.tokens && typeof oc.tokens === 'object' ? oc.tokens : {}) as Record<string, unknown>;
-  const details = (u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object' ? u.prompt_tokens_details : {}) as Record<string, unknown>;
+  const details = (u.prompt_tokens_details ?? u.input_tokens_details ?? {}) as Record<string, unknown>;
   const compDetails = (
     u.completion_tokens_details && typeof u.completion_tokens_details === 'object'
       ? u.completion_tokens_details
@@ -152,9 +141,9 @@ export function extractUsage(rawUsage: unknown, latencyMs: number): TurnUsage {
   const allowanceUsd = Number(oc.allowance ?? 0) || 0;
   return {
     inputTokens: Number(u.input_tokens ?? u.prompt_tokens ?? ocTok.input ?? 0) || 0,
-    cachedReadTokens: Number(ocTok.cache_read ?? details.cached_tokens ?? 0) || 0,
+    cachedReadTokens: Number(ocTok.cache_read ?? u.cache_read_input_tokens ?? details.cached_tokens ?? 0) || 0,
     outputTokens: Number(u.output_tokens ?? u.completion_tokens ?? ocTok.output ?? 0) || 0,
-    reasoningTokens: Number(compDetails.reasoning_tokens ?? ocTok.reasoning ?? u.reasoning_tokens ?? 0) || 0,
+    reasoningTokens: Number(compDetails.reasoning_tokens ?? compDetails.thinking_tokens ?? ocTok.reasoning ?? u.reasoning_tokens ?? 0) || 0,
     costUsdTicks: Math.round(allowanceUsd * 1e10),
     apiDurationMs: latencyMs,
   };
@@ -240,76 +229,27 @@ export async function callChatDecisionJson(opts: {
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 }): Promise<DecisionProviderCallResult> {
-  const urls = resolveProviderUrls(opts.provider);
-  const key = resolveProviderApiKey(opts.provider);
-  if (!urls.chatCompletionsUrl) {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: opts.model, usage: emptyUsage(), message: '未配置 OpenAI 兼容聊天端点' };
-  }
-  const doFetch = opts.fetchImpl ?? fetch;
-  const startedAt = Date.now();
+  const { text, status, latencyMs, model, usage, ok, kind, message } =
+    await callToolFreeText({ ...opts, maxTokens: 120 }, 'gate');
+  const meta = { status, latencyMs, model, usage };
+  if (!ok) return { ...meta, ok, kind, message };
+  let parsed: Record<string, unknown>;
   try {
-    const res = await doFetch(urls.chatCompletionsUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'user-agent': 'qq-companion/0.1',
-        ...(key ? { authorization: `Bearer ${key}` } : {}),
-        ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-decision-gate' } : {}),
-      },
-      body: JSON.stringify({
-        model: opts.model,
-        temperature: 0,
-        max_tokens: 120,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: opts.systemPrompt },
-          { role: 'user', content: opts.userPrompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(opts.timeoutMs),
-    });
-    const latencyMs = Date.now() - startedAt;
-    const text = await res.text();
-    if (!res.ok) {
-      return { ok: false, status: res.status, latencyMs, model: opts.model, usage: emptyUsage(), ...classifyHttpError(res.status, text) };
-    }
-    const data = JSON.parse(text) as Record<string, unknown>;
-    const usage = extractUsage(data.usage, latencyMs);
-    const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const content = String((choices[0]?.message as Record<string, unknown> | undefined)?.content ?? '').trim();
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : content) as Record<string, unknown>;
-    const action = String(parsed.action ?? '').trim().toLowerCase();
-    const conf = Number(parsed.confidence);
-    if (action !== 'wake' && action !== 'defer' && action !== 'ignore') {
-      return { ok: false, kind: 'policy', status: res.status, latencyMs, model: opts.model, usage, message: 'JSON 决策缺少有效 action 字段' };
-    }
-    return {
-      ok: true,
-      status: res.status,
-      latencyMs,
-      model: opts.model,
-      action,
-      confidence: Number.isFinite(conf) ? Math.max(0, Math.min(1, conf)) : 0,
-      reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 120) : `chat:${action}`,
-      usage,
-      message: '',
-    };
-  } catch (err) {
-    const latencyMs = Date.now() - startedAt;
-    const name = err instanceof Error ? err.name : '';
-    const kind: DecisionCallFailureKind = name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'error';
-    return {
-      ok: false,
-      kind,
-      status: 0,
-      latencyMs,
-      model: opts.model,
-      usage: emptyUsage(),
-      message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
-    };
+    parsed = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? text);
+  } catch {
+    return { ...meta, ok: false, kind: 'error', message: '决策响应不是有效 JSON' };
   }
+  const action = String(parsed?.action ?? '').trim().toLowerCase();
+  if (action !== 'wake' && action !== 'defer' && action !== 'ignore') {
+    return { ...meta, ok: false, kind: 'policy', message: 'JSON 决策缺少有效 action 字段' };
+  }
+  const conf = Number(parsed.confidence);
+  return {
+    ...meta, ok: true, action,
+    confidence: Number.isFinite(conf) ? Math.max(0, Math.min(1, conf)) : 0,
+    reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 120) : 'chat:' + action,
+    message: '',
+  };
 }
 
 export const DEFAULT_ROUTINE_MAX_TOKENS = 32_768;
@@ -370,8 +310,7 @@ export function extractChoicePayload(choice: Record<string, unknown> | undefined
   return { text, thinkingText: thinkingParts.filter(Boolean).join('\n').trim(), finishReason };
 }
 
-/** Single-shot, tool-free OpenAI Chat Completions helper for background fixed routines. */
-export async function callRoutineChatCompletion(opts: {
+interface TextOptions {
   provider: LlmProviderConfig;
   model: string;
   systemPrompt: string;
@@ -381,122 +320,100 @@ export async function callRoutineChatCompletion(opts: {
   reasoningEffort?: ReasoningEffort | '';
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-}): Promise<RoutineChatCompletionResult> {
+}
+
+export function callRoutineChatCompletion(opts: TextOptions): Promise<RoutineChatCompletionResult> {
+  return callToolFreeText(opts, 'routine');
+}
+
+/** Shared HTTP transport. The gate owns decision parsing, the routine owns memory parsing. */
+export async function callToolFreeText(opts: TextOptions, purpose: 'gate' | 'routine'): Promise<RoutineChatCompletionResult> {
+  const gate = purpose === 'gate';
+  const wire = opts.provider.wireApi ?? 'openai-completions';
   const urls = resolveProviderUrls(opts.provider);
+  const base = urls.apiBase;
   const key = resolveProviderApiKey(opts.provider);
-  const cleanModel = opts.model.trim();
-  const timeoutMs = Math.max(5_000, Math.min(900_000, Math.round(opts.timeoutMs || 180_000)));
-
-  if (!urls.chatCompletionsUrl) {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), message: '该供应商未配置 OpenAI 兼容端点' };
-  }
-  if (!cleanModel) {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: '', text: '', thinkingText: '', usage: emptyUsage(), message: '未填写定时任务模型 ID' };
-  }
-  if (!key && opts.provider.preset !== 'custom') {
-    return { ok: false, kind: 'config', status: 0, latencyMs: 0, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), message: '该供应商尚未配置 API Key' };
-  }
-
-  const doFetch = opts.fetchImpl ?? fetch;
+  const model = String(opts.model ?? '').trim();
   const startedAt = Date.now();
-  const timeoutSig = AbortSignal.timeout(timeoutMs);
-  const combinedSignal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
-  let effectiveMaxTokens = opts.maxTokens ?? DEFAULT_ROUTINE_MAX_TOKENS;
-  let sentEffort = SUPPORTED_REASONING_EFFORTS.has(opts.reasoningEffort as ReasoningEffort)
-    ? (opts.reasoningEffort as ReasoningEffort)
-    : '';
+  const failure = (kind: DecisionCallFailureKind, message: string, status = 0): RoutineChatCompletionResult => ({
+    ok: false, kind, status, latencyMs: Date.now() - startedAt, model, text: '', thinkingText: '', usage: emptyUsage(), message,
+  });
+  if (!base) return failure('config', '未配置聊天端点');
+  if (!model) return failure('config', gate ? '未配置聊天门禁模型' : '未填写定时任务模型 ID');
+  if (!key && opts.provider.preset !== 'custom') return failure('config', '该供应商尚未配置 API Key');
+  const timeoutMs = gate ? Math.max(1, Math.round(opts.timeoutMs))
+    : Math.max(5_000, Math.min(900_000, Math.round(opts.timeoutMs || 180_000)));
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline;
+  let limit = opts.maxTokens ?? DEFAULT_ROUTINE_MAX_TOKENS;
+  let effort: ReasoningEffort | '' = opts.reasoningEffort && SUPPORTED_REASONING_EFFORTS.has(opts.reasoningEffort) ? opts.reasoningEffort : '';
+  let json = gate && wire !== 'anthropic-messages';
+  const doFetch = opts.fetchImpl ?? fetch;
+  const redact = (raw: string) => key ? raw.replaceAll(key, '[REDACTED]') : raw;
 
   try {
-    let res!: Response;
-    let rawText = '';
-    for (let attempt = 0; attempt < 5; attempt++) {
-      res = await doFetch(urls.chatCompletionsUrl, {
+    for (;;) {
+      signal.throwIfAborted();
+      const { url, body } = textRequest(wire, base, { ...opts, model, limit, effort, json, gate });
+      const res = await doFetch(url, {
         method: 'POST',
+        // Neither local chat contents nor vendor-specific auth headers should follow a redirect.
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
-          accept: 'application/json',
+          accept: wire === 'openai-responses' ? 'text/event-stream, application/json' : 'application/json',
           'user-agent': 'qq-companion/0.1',
-          ...(key ? { authorization: `Bearer ${key}` } : {}),
-          ...(urls.isOpenCode ? { 'x-opencode-session': 'qq-companion-routine' } : {}),
+          ...wireHeaders(wire, key),
+          ...(urls.isOpenCode ? { 'x-opencode-session': gate ? 'qq-companion-decision-gate' : 'qq-companion-routine' } : {}),
         },
-        body: JSON.stringify({
-          model: cleanModel,
-          temperature: 0.2,
-          max_tokens: effectiveMaxTokens,
-          ...(sentEffort ? { reasoning_effort: sentEffort } : {}),
-          stream: false,
-          messages: [
-            { role: 'system', content: opts.systemPrompt },
-            { role: 'user', content: opts.userPrompt },
-          ],
-        }),
-        signal: combinedSignal,
+        body: JSON.stringify(body),
+        signal,
       });
-      rawText = await res.text();
-      if (res.ok || res.status !== 400) break;
-      if (sentEffort && /reasoning[_\s-]?effort|unknown.*field|unrecognized.*field|extra_forbidden|unsupported.*parameter/i.test(rawText)) {
-        sentEffort = '';
-        continue;
-      }
-      if (
-        opts.maxTokens === undefined &&
-        /max_tokens|max_completion_tokens|completion\s+tokens|output\s+tokens|context[\s_]+length|maximum\s+context/i.test(rawText)
-      ) {
-        const nextCap = ROUTINE_MAX_TOKENS_FALLBACKS.find((cap) => cap < effectiveMaxTokens);
-        if (nextCap) {
-          effectiveMaxTokens = nextCap;
-          continue;
+      const raw = await res.text();
+      if (res.status === 400) {
+        // Each retry removes an unsupported optional field or strictly lowers the token ceiling.
+        const dropFormat = json && /response[_\s-]?(?:format|mimetype)|json_object|text\.format/i.test(raw);
+        const dropEffort = effort && (/reasoning|thinking|output_config|effort/i.test(raw) ||
+          (!dropFormat && /unknown.*field|unrecognized.*field|extra_forbidden|unsupported.*parameter/i.test(raw)));
+        if (dropEffort) effort = '';
+        if (dropFormat) json = false;
+        if (dropEffort || dropFormat) continue;
+        if (opts.maxTokens === undefined && /max(?:[_\s]?(?:completion|output))?[_\s]?tokens|context[\s_]+length|maximum\s+context|output\s+tokens/i.test(raw)) {
+          const lower = ROUTINE_MAX_TOKENS_FALLBACKS.find(n => n < limit);
+          if (lower) { limit = lower; continue; }
         }
       }
-      break;
+      if (!res.ok) {
+        const error = classifyHttpError(res.status, redact(raw));
+        return failure(error.kind, error.message, res.status);
+      }
+      const { choice, usage, error } = decodeTextReply(wire, raw);
+      if (error) {
+        const message = sanitizeSnippet(redact(error));
+        const kind = /quota|credits|allowance|resource_exhausted/i.test(message) ? 'quota' :
+          /rate[_ -]?limit|too many requests/i.test(message) ? 'rate_limit' : 'error';
+        return failure(kind, message, res.status);
+      }
+      const latencyMs = Date.now() - startedAt;
+      const payload = extractChoicePayload(choice);
+      const result = { status: res.status, latencyMs, model, ...payload, usage: extractUsage(usage, latencyMs) };
+      const reason = payload.finishReason;
+      if (reason === 'length' || reason === 'max_tokens') {
+        return { ...result, ok: false, kind: 'error', message: '模型输出触及上限被截断（max_tokens=' + limit + '）' };
+      }
+      if (reason && !['stop', 'completed', 'end_turn', 'stop_sequence'].includes(reason)) {
+        return { ...result, ok: false, kind: /safety|filter|refusal|blocked/.test(reason) ? 'policy' : 'error',
+          message: '模型未正常完成输出（' + sanitizeSnippet(redact(reason)) + '）' };
+      }
+      if (!payload.text) return { ...result, ok: false, kind: 'error', message: '模型返回空内容' };
+      return { ...result, ok: true, message: '' };
     }
-
-    const latencyMs = Date.now() - startedAt;
-    if (!res.ok) {
-      return { ok: false, status: res.status, latencyMs, model: cleanModel, text: '', thinkingText: '', usage: emptyUsage(), ...classifyHttpError(res.status, rawText) };
-    }
-    const data = JSON.parse(rawText) as Record<string, unknown>;
-    const usage = extractUsage(data.usage, latencyMs);
-    const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
-    const { text, thinkingText, finishReason } = extractChoicePayload(choices[0]);
-    if (finishReason === 'length' || finishReason === 'max_tokens') {
-      return {
-        ok: false,
-        kind: 'error',
-        status: res.status,
-        latencyMs,
-        model: cleanModel,
-        text,
-        thinkingText,
-        finishReason,
-        usage,
-        message: `模型输出触及 token 上限被截断（max_tokens=${effectiveMaxTokens}${usage.outputTokens ? `, output=${usage.outputTokens}` : ''}）`,
-      };
-    }
-    if (!text) {
-      return { ok: false, kind: 'error', status: res.status, latencyMs, model: cleanModel, text: '', thinkingText, finishReason, usage, message: '模型返回空内容' };
-    }
-    return { ok: true, status: res.status, latencyMs, model: cleanModel, text, thinkingText, finishReason, usage, message: '' };
   } catch (err) {
-    const latencyMs = Date.now() - startedAt;
-    const abortedByCaller = Boolean(opts.signal?.aborted);
-    const name = err instanceof Error ? err.name : '';
-    const kind: DecisionCallFailureKind = abortedByCaller
-      ? 'error'
-      : name === 'TimeoutError' || name === 'AbortError'
-        ? 'timeout'
-        : 'error';
-    return {
-      ok: false,
-      kind,
-      status: 0,
-      latencyMs,
-      model: cleanModel,
-      text: '',
-      thinkingText: '',
-      usage: emptyUsage(),
-      message: abortedByCaller ? 'canceled' : sanitizeSnippet(err instanceof Error ? err.message : String(err)),
-    };
+    if (opts.signal?.aborted) return failure('error', 'canceled');
+    if (deadline.aborted || (err instanceof Error && /^(Timeout|Abort)Error$/.test(err.name))) {
+      return failure('timeout', '请求超时');
+    }
+    return failure('error', err instanceof SyntaxError ? '模型响应不是有效 JSON' : sanitizeSnippet(redact(err instanceof Error ? err.message : String(err))));
   }
 }
 
@@ -526,7 +443,7 @@ const MODEL_TYPE_ORDER: Record<string, number> = {
   embedding: 2,
 };
 
-/** Fetch available models from an OpenAI-compatible GET /models endpoint (incl. opencode-go / opencode-console). */
+/** Fetch the model catalog with the same endpoint family and credentials as text generation. */
 export async function fetchProviderModels(opts: {
   provider: LlmProviderConfig;
   timeoutMs?: number;
@@ -534,7 +451,7 @@ export async function fetchProviderModels(opts: {
 }): Promise<ProviderModelsResult> {
   const urls = resolveProviderUrls(opts.provider);
   if (!urls.modelsUrl) {
-    return { ok: false, status: 0, latencyMs: 0, models: [], message: '该供应商未配置 OpenAI 兼容端点，无法拉取模型列表' };
+    return { ok: false, status: 0, latencyMs: 0, models: [], message: '该供应商未配置模型目录端点' };
   }
   const key = resolveProviderApiKey(opts.provider);
   const timeoutMs = Math.max(2_000, Math.min(30_000, Math.round(opts.timeoutMs ?? 10_000)));
@@ -543,25 +460,22 @@ export async function fetchProviderModels(opts: {
   try {
     const res = await doFetch(urls.modelsUrl, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         accept: 'application/json',
         'user-agent': 'qq-companion/0.1',
-        ...(key ? { authorization: `Bearer ${key}` } : {}),
+        ...wireHeaders(opts.provider.wireApi ?? 'openai-completions', key),
       },
       signal: AbortSignal.timeout(timeoutMs),
     });
     const latencyMs = Date.now() - startedAt;
     const rawText = await res.text();
     if (!res.ok) {
-      return { ok: false, status: res.status, latencyMs, models: [], message: classifyHttpError(res.status, rawText).message };
+      return { ok: false, status: res.status, latencyMs, models: [], message: classifyHttpError(res.status, key ? rawText.replaceAll(key, '[REDACTED]') : rawText).message };
     }
-    const parsed: unknown = JSON.parse(rawText);
-    const list = Array.isArray(parsed)
-      ? parsed
-      : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data))
-        ? (parsed as { data: unknown[] }).data
-        : null;
-    if (!list) {
+    const parsed = JSON.parse(rawText) as { data?: unknown; models?: unknown } | unknown[] | null;
+    const list = Array.isArray(parsed) ? parsed : parsed?.data ?? parsed?.models;
+    if (!Array.isArray(list)) {
       return { ok: false, status: res.status, latencyMs, models: [], message: '模型列表响应缺少 data 数组' };
     }
     const seen = new Set<string>();
@@ -569,11 +483,12 @@ export async function fetchProviderModels(opts: {
     for (const entry of list) {
       if (!entry || typeof entry !== 'object') continue;
       const item = entry as Record<string, unknown>;
-      const id = String(item.id ?? '').trim();
+      const googleModel = opts.provider.wireApi === 'google-generative-ai' ? String(item.name ?? '').replace(/^models\//, '') : '';
+      const id = String(item.id ?? googleModel).trim();
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const limitObj = item.limit && typeof item.limit === 'object' ? (item.limit as Record<string, unknown>) : null;
-      const ctxNum = Number(limitObj?.context ?? item.context_window ?? item.context_length ?? 0);
+      const ctxNum = Number(limitObj?.context ?? item.context_window ?? item.context_length ?? item.inputTokenLimit ?? 0);
       const modalitiesObj = item.modalities && typeof item.modalities === 'object' ? (item.modalities as Record<string, unknown>) : null;
       const inputModalities = Array.isArray(modalitiesObj?.input) ? modalitiesObj.input : null;
       const vision = inputModalities ? inputModalities.some((m) => /^image(?:\/|$)/i.test(String(m))) : true;
@@ -588,7 +503,7 @@ export async function fetchProviderModels(opts: {
       }
       models.push({
         id,
-        name: String(item.name ?? '').trim() || id,
+        name: String(item.display_name ?? item.displayName ?? item.name ?? '').trim() || id,
         type: /^system[ _-]?one$/.test(type) ? 'decision' : type,
         ownedBy: String(item.owned_by ?? '').trim(),
         contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? Math.round(ctxNum) : 0,
@@ -608,7 +523,7 @@ export async function fetchProviderModels(opts: {
       status: 0,
       latencyMs: Date.now() - startedAt,
       models: [],
-      message: sanitizeSnippet(err instanceof Error ? err.message : String(err)),
+      message: err instanceof SyntaxError ? '模型目录不是有效 JSON' : sanitizeSnippet(key ? String(err).replaceAll(key, '[REDACTED]') : String(err)),
     };
   }
 }
@@ -626,8 +541,8 @@ export function clearProviderModelsCache(providerId: string): void {
 
 function getProviderModelsCacheKey(provider: LlmProviderConfig): string {
   const urls = resolveProviderUrls(provider);
-  const hasKey = Boolean(resolveProviderKeyInfo(provider).key);
-  return `${provider.id}|${urls.modelsUrl}|${hasKey ? '1' : '0'}`;
+  const credential = createHash('sha256').update(resolveProviderApiKey(provider)).digest('hex');
+  return `${provider.id}|${provider.wireApi}|${urls.modelsUrl}|${credential}`;
 }
 
 const retryAfter = new Map<string, number>();

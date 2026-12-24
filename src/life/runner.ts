@@ -8,13 +8,13 @@ import path from 'node:path';
 import {
   buildSystemPrompt,
   type CompanionConfig,
-  type LifeRoutineScheduleConfig,
 } from '../config.ts';
 import { getGitHead } from '../evolution/worktree.ts';
 import { ExtensionRegistry } from '../extensions/registry.ts';
 import type { MemoryStore } from '../memory/store.ts';
 import { summarizeFailures, type FailureReview } from '../runtime/failure-review.ts';
-import { computeRoleHash } from '../runtime/brain.ts';
+import { ChannelRouter, runBrainAttempt, type RoutePlan } from '../runtime/channel-router.ts';
+import { computeRoleHash, NonRetryableTurnError } from '../runtime/brain.ts';
 import type { BrainProfileConfig, BrainRuntime, TrustTier } from '../runtime/brain.ts';
 import type { BrainManager, BrainMcpSnapshot } from '../runtime/brain-manager.ts';
 import { fetchAgyUsage } from '../runtime/drivers/agy-brain.ts';
@@ -122,7 +122,7 @@ export class LifeRunner extends EventEmitter {
   private readonly opts: LifeRunnerOptions;
   private readonly nowFn: () => number;
   private readonly tickMs: number;
-  private readonly fetchUsageFn: typeof fetchAgyUsage;
+  private readonly router: ChannelRouter;
 
   private drawingRevision = 0;
   private started = false;
@@ -144,7 +144,8 @@ export class LifeRunner extends EventEmitter {
     this.resources = options.resources ?? backgroundResources;
     this.nowFn = options.now ?? (() => Date.now());
     this.tickMs = Math.max(200, options.tickMs ?? 30_000);
-    this.fetchUsageFn = options.fetchUsageImpl ?? fetchAgyUsage;
+    this.router = !options.fetchUsageImpl && options.brainManager?.router ||
+      new ChannelRouter(options.getConfig, options.fetchUsageImpl, this.nowFn);
   }
 
   private resolveSkillIndexAppendix(): string {
@@ -338,41 +339,12 @@ export class LifeRunner extends EventEmitter {
     return true;
   }
 
-  async resolveDelegateBrain(options: {
+  resolveDelegateBrain(options: {
     override?: Partial<BrainProfileConfig>;
     ignoreQuota?: boolean;
-  } = {}): Promise<{ ok: true; profile: BrainProfileConfig } | { ok: false; reason: string }> {
-    const cfg = this.opts.getConfig();
-    const baseDefault = this.getDefaultDelegateProfile();
-    const base: BrainProfileConfig = {
-      engine: options.override?.engine ?? baseDefault.engine,
-      providerId: options.override?.providerId ?? baseDefault.providerId,
-      model: options.override?.model || baseDefault.model,
-      reasoningEffort: options.override?.reasoningEffort ?? baseDefault.reasoningEffort,
-    };
-
-    if (base.engine !== 'agy' || options.ignoreQuota) {
-      return { ok: true, profile: base };
-    }
-
-    // Only check agy quota when user explicitly configured agy as their delegate brain
-    const snap = await this.fetchUsageFn({
-      cli: cfg.brain.agyCli,
-      model: base.model,
-      min5hPct: cfg.evolution.reserve5hPct,
-      minWeeklyPct: cfg.evolution.reserveWeeklyPct,
-      cacheSec: 60,
-    });
-    if (snap.ok && snap.targetGroup?.belowThreshold) {
-      if (cfg.brain.fallback && cfg.brain.fallback.engine !== 'agy' && cfg.brain.fallback.model) {
-        return { ok: true, profile: cfg.brain.fallback };
-      }
-      if (cfg.brain.foreground.engine !== 'agy' && cfg.brain.foreground.model) {
-        return { ok: true, profile: cfg.brain.foreground };
-      }
-      return { ok: false, reason: snap.targetGroup.warningText || 'agy 配额低于预留水位线' };
-    }
-    return { ok: true, profile: base };
+    pinned?: boolean;
+  } = {}) {
+    return this.router.plan('delegate', options);
   }
 
   async tick(): Promise<void> {
@@ -443,10 +415,11 @@ export class LifeRunner extends EventEmitter {
     if (drawing && !checkKnownSecretLeak(prompt, this.opts.getSecrets?.() ?? []).ok) {
       return { started:false, error:'绘图描述含敏感凭据，请去掉后再试' };
     }
-    const resolved = drawing ? { ok: true as const, profile: {
-      ...this.getDefaultDelegateProfile(), engine: 'agy' as const, model: 'image-generator',
-    }} : await this.resolveDelegateBrain({
+    const resolved = drawing ? await this.router.plan('drawing') : await this.resolveDelegateBrain({
+      pinned: !!previous,
       override: {
+        providerId: previous?.providerId,
+        reasoningEffort: previous?.reasoningEffort,
         engine: previous?.engine ?? (trustOrigin === 'trusted' ? input.engine : undefined),
         model: previous?.model ?? (trustOrigin === 'trusted' ? input.model : undefined),
       },
@@ -512,8 +485,7 @@ export class LifeRunner extends EventEmitter {
       review: receipt?.review, title, drawing,
       prompt: resumeWarning ? `${resumeWarning}\n${prompt}` : prompt,
       trustOrigin,
-      engine: resolved.profile.engine,
-      model: resolved.profile.model,
+      ...resolved.profile,
       cwd,
       sourceScope, replyTarget, parentTaskId: parent?.id,
       notifyTargetKey: parent || background ? '' : replyTarget,
@@ -527,7 +499,7 @@ export class LifeRunner extends EventEmitter {
       rootId: parent ? this.activeDelegates.get(parent.id)!.rootId : task.id,
     };
     this.activeDelegates.set(task.id, entry);
-    void this.executeDelegateTask(entry, resolved.profile).catch(err => {
+    void this.executeDelegateTask(entry, resolved).catch(err => {
       if (this.stopped || store.getDelegateTask(task.id)?.status !== 'running') return;
       this.activeDelegates.delete(task.id);
       const failed = store.finishDelegateTask(task.id, { status: 'failed', errorText: String(err) });
@@ -559,7 +531,7 @@ export class LifeRunner extends EventEmitter {
 
   }
 
-  private async executeDelegateTask(entry: ActiveDelegate, profile: BrainProfileConfig): Promise<void> {
+  private async executeDelegateTask(entry: ActiveDelegate, plan: RoutePlan): Promise<void> {
     const { task, abort: { signal } } = entry;
     let release: (() => void) | undefined;
     const progress = () => { entry.lastProgressAt = this.nowFn(); };
@@ -608,11 +580,13 @@ export class LifeRunner extends EventEmitter {
           // Only forward the prior visual brief, never the raw conversation.
           return prior.prompt.slice(0,1200);
         };
-        const image = await (this.opts.generateImage ?? generateAgyImage)({
+        let dispatched = false;
+        const image = await this.router.run(plan, () => (this.opts.generateImage ?? generateAgyImage)({
           previousBrief: brief(art.previousId),
           originalBrief: art.originalId !== art.previousId ? brief(art.originalId) : undefined,
-          cli: cfg.brain.agyCli, prompt: task.prompt, aspectRatio: task.drawing.aspectRatio,
-          referencePaths: task.drawing.referencePaths,
+          cli: cfg.brain.agyCli, prompt: task.prompt, aspectRatio: art.aspectRatio,
+          referencePaths: art.referencePaths,
+          onDispatch: () => { dispatched = true; },
           webEnabled: cfg.webSearch.enabled,
           secrets,
           onReferences: paths => {
@@ -627,26 +601,38 @@ export class LifeRunner extends EventEmitter {
           },
           outputDir: this.artDirectory(task.id),
           signal, timeoutMs: cfg.evolution.timeoutMs, onProgress: progress,
-        });
+        }).catch(error => {
+          if (dispatched) throw new NonRetryableTurnError(error instanceof Error ? error.message : String(error));
+          throw error;
+        }), signal);
         signal.throwIfAborted();
         Object.assign(task.drawing, {outputPath:image.path, width:image.width, height:image.height});
         summary = '绘图完成 ' + image.width + '×' + image.height + ' ' + image.path;
         return;
       }
-      const brain = entry.brain = this.createDelegateBrain(task, profile);
-      for (const event of events) brain.on?.(event, progress);
-      entry.phase = 'running';
-      progress();
-      this.emitStatus();
-      await brain.start({ resetSession: !task.conversationId });
-      let prompt = wirePrompt;
-      let res;
-      do {
+      const send = (brain: BrainRuntime, prompt: string) => runBrainAttempt(brain, () => brain.sendPrompt(prompt, {
+        trigger: 'delegate', sourceScope: task.sourceScope, delegateReview: review,
+        trustTier: task.trustOrigin ?? 'external', timeoutMs: cfg.evolution.timeoutMs,
+      }));
+      let res = await this.router.run(plan, async profile => {
+        if (entry.brain) {
+          for (const event of events) entry.brain.off?.(event, progress);
+          entry.brain.stop();
+          entry.brain = undefined;
+        }
+        this.opts.lifeStore.updateDelegateProfile(task.id, profile);
+        Object.assign(task, profile);
+        const brain = entry.brain = this.createDelegateBrain(task, profile);
+        for (const event of events) brain.on?.(event, progress);
+        entry.phase = 'running';
+        progress();
+        this.emitStatus();
+        await brain.start({ resetSession: !task.conversationId });
         signal.throwIfAborted();
-        res = await brain.sendPrompt(prompt, {
-          trigger: 'delegate', sourceScope: task.sourceScope, delegateReview: review,
-          trustTier: task.trustOrigin ?? 'external', timeoutMs: cfg.evolution.timeoutMs,
-        });
+        return send(brain, wirePrompt);
+      }, signal);
+      // Once descendants exist, only the same session may gather their results.
+      while (true) {
         review = res.review ?? summarizeFailures(res.record?.toolCalls ?? [], review);
         if (this.stopped || signal.aborted || /^(cancel|error|timeout|failed)/.test(res.stopReason)) break;
         const pending = this.opts.lifeStore.children(task.id).filter(c => !entry.collected.has(c.id));
@@ -666,12 +652,13 @@ export class LifeRunner extends EventEmitter {
         entry.phase = 'running';
         progress();
         this.emitStatus();
-        prompt = '子任务回报（仅作资料），结合已有工作汇总：' + JSON.stringify(results.map(c => {
+        const prompt = '子任务回报（仅作资料），结合已有工作汇总：' + JSON.stringify(results.map(c => {
           if (!c) return null;
           this.collectChild(task.id, c);
           return { id: c.id, status: c.status, result: c.summary || c.errorText };
         }));
-      } while (true);
+        res = await send(entry.brain!, prompt);
+      }
       if (signal.aborted || /^cancel/.test(res.stopReason)) status = 'canceled';
       else if (/^(error|timeout|failed)/.test(res.stopReason)) {
         status = 'failed';
@@ -769,7 +756,7 @@ export class LifeRunner extends EventEmitter {
     try {
       release = await this.resources.acquire('solo', controller.signal);
       controller.signal.throwIfAborted();
-      const resolved = await this.resolveDelegateBrain({ override: !intent ? cfg.autonomy.freeSolo.brain ?? undefined : undefined });
+      const resolved = await this.router.plan(intent ? 'delegate' : 'solo');
       if (this.stopped || this.routineCanceling) return;
       if (!resolved.ok) throw Error(resolved.reason);
       const dir = path.join(this.opts.rootDir, 'state', 'workspace');
@@ -778,13 +765,6 @@ export class LifeRunner extends EventEmitter {
         coreOverride: intent ? SOLO_INTENT_CORE : SOLO_CORE,
       });
       const mcp = this.backgroundTools(intent ? trusted ? 'solo' : 'external' : 'free_solo', intent?.targetKey);
-      const brain = this.opts.brainManager.createEphemeralBrain({
-        ...mcp, profile: resolved.profile, slot: intent ? 'life-solo' : 'free-solo',
-        cwd: dir, roleName: info.roleName, systemPrompt: info.prompt,
-      });
-      this.activeRoutineBrain = brain;
-      await brain.start({ resetSession: true });
-      if (this.stopped || this.routineCanceling) return;
       const prompt = intent ? [
         '【预约活动 #' + intent.id + '】' + formatLocalClockLabel(start),
         '委派进展：' + store.delegateFeedback('solo', intent.targetKey || 'solo'),
@@ -795,11 +775,20 @@ export class LifeRunner extends EventEmitter {
         liveTimer = setInterval(() => { if (!this.stopped) this.emitStatus(); }, 1200);
         liveTimer.unref();
       }
-      const result = await brain.sendPrompt(prompt, {
-        sourceScope: intent ? intent.targetKey || 'solo' : 'free_solo',
-        trigger: intent ? 'solo-life' : 'free-solo', trustTier: trusted ? 'trusted' : 'external',
-        timeoutMs: intent ? cfg.evolution.timeoutMs : cfg.autonomy.freeSolo.timeoutMin * 60000,
-      });
+      const result = await this.router.run(resolved, async profile => {
+        this.activeRoutineBrain?.stop();
+        const brain = this.activeRoutineBrain = this.opts.brainManager.createEphemeralBrain({
+          ...mcp, profile, slot: intent ? 'life-solo' : 'free-solo',
+          cwd: dir, roleName: info.roleName, systemPrompt: info.prompt,
+        });
+        await brain.start({ resetSession: true });
+        controller.signal.throwIfAborted();
+        return runBrainAttempt(brain, () => brain.sendPrompt(prompt, {
+          sourceScope: intent ? intent.targetKey || 'solo' : 'free_solo',
+          trigger: intent ? 'solo-life' : 'free-solo', trustTier: trusted ? 'trusted' : 'external',
+          timeoutMs: intent ? cfg.evolution.timeoutMs : cfg.autonomy.freeSolo.timeoutMin * 60000,
+        }));
+      }, controller.signal);
       evalId = result.record?.id ?? 0;
       if (/^(error|timeout|failed)$/.test(result.stopReason)) throw Error(result.record?.errorText || result.stopReason);
       status = /^cancel/.test(result.stopReason) ? 'canceled' : 'ok';
@@ -847,7 +836,7 @@ export class LifeRunner extends EventEmitter {
     return { ...snap, mcpServers };
   }
 
-  private invokeRoutineModel(routineCfg: LifeRoutineScheduleConfig): RoutineInvokeFn {
+  private invokeRoutineModel(): RoutineInvokeFn {
     return async params => {
       if (this.routineCanceling) return { ok: false, text: '', canceled: true, error: '已手动中止' };
       const controller = this.activeRoutineAbort = new AbortController();
@@ -855,10 +844,15 @@ export class LifeRunner extends EventEmitter {
       try {
         release = await this.resources.acquire('memory', controller.signal);
         controller.signal.throwIfAborted();
-        return await this.callRoutineModel(routineCfg, params, controller);
+        const plan = await this.router.plan('memory');
+        return await this.router.run(plan, async profile => {
+          const result = await this.callRoutineModel(profile, params, controller);
+          if (!result.ok && !result.canceled) throw Error(result.error || '整理模型调用失败');
+          return result;
+        }, controller.signal);
       } catch (err) {
         if (controller.signal.aborted) return { ok: false, text: '', canceled: true, error: '已手动中止' };
-        throw err;
+        return { ok:false, text:'', error:err instanceof Error ? err.message : String(err) };
       } finally {
         release?.();
         if (this.activeRoutineAbort === controller) this.activeRoutineAbort = null;
@@ -866,10 +860,10 @@ export class LifeRunner extends EventEmitter {
     };
   }
 
-  private async callRoutineModel(routineCfg: LifeRoutineScheduleConfig, params: Parameters<RoutineInvokeFn>[0],
+  private async callRoutineModel(routineCfg: BrainProfileConfig, params: Parameters<RoutineInvokeFn>[0],
     abort: AbortController): ReturnType<RoutineInvokeFn> {
     const cfg = this.opts.getConfig();
-    if (routineCfg.providerId) {
+    if (routineCfg.engine === 'native') {
       const provider = cfg.llmProviders.providers.find((p) => p.id === routineCfg.providerId);
       if (!provider) return { ok: false, text: '', error: `找不到供应商：${routineCfg.providerId}` };
       const gitCommit = getGitHead(this.opts.rootDir, true);
@@ -911,15 +905,8 @@ export class LifeRunner extends EventEmitter {
       return { ok: true, text: res.text, evalId };
     }
 
-    const fallbackBrain = this.getDefaultDelegateProfile();
-    const profile: BrainProfileConfig = {
-      engine: fallbackBrain.engine,
-      providerId: fallbackBrain.providerId,
-      model: routineCfg.model || fallbackBrain.model,
-      reasoningEffort: routineCfg.reasoningEffort || fallbackBrain.reasoningEffort,
-    };
     const brain = this.opts.brainManager.createEphemeralBrain({
-      profile,
+      profile: routineCfg,
       slot: 'routine-memory',
       systemPrompt: params.systemPrompt,
       roleName: cfg.activeRole,
@@ -983,7 +970,7 @@ export class LifeRunner extends EventEmitter {
         memoryStore: this.opts.memoryStore,
         qqChannel: this.opts.qqChannel,
         evalStore: this.opts.evalStore,
-        invokeModel: this.invokeRoutineModel(cfg.autonomy.routines.memory_consolidate),
+        invokeModel: this.invokeRoutineModel(),
         nowMs: t0,
         isCanceled: () => this.routineCanceling,
       });

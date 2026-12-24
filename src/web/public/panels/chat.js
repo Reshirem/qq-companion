@@ -1,4 +1,5 @@
 import { ToolList } from './tool-list.js';
+import { engines, embeddedEffort, modelEffort } from './channels.js';
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -56,9 +57,14 @@ export function ChatPanel({
   const providers = statusData?.config?.providers || [];
   const engine = runtime?.engine || foreground?.engine;
   const grok = engine === 'grok';
-  const activeProviderId = engine === 'agy' ? '' : runtime?.providerId ?? foreground?.providerId ?? '';
+  const agy = engine === 'agy' || engine === 'agy-acp';
+  const activeProviderId = agy ? '' : runtime?.providerId ?? foreground?.providerId ?? '';
   // Only Grok exposes a managed profile key instead of the upstream model ID.
-  const activeModel = grok && activeProviderId ? foreground?.model : runtime?.model || foreground?.model;
+  const activeModel = grok && activeProviderId && runtime?.model?.startsWith(activeProviderId + '--')
+    ? runtime.model.slice(activeProviderId.length + 2) : runtime?.model || foreground?.model;
+  const onBackup = runtime?.engine && foreground?.engine && (
+    engine !== foreground.engine || activeProviderId !== (foreground.providerId || '') ||
+    (foreground.model && activeModel !== foreground.model));
   const providerName = providers.find(p => p.id === activeProviderId)?.name || activeProviderId;
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -71,7 +77,7 @@ export function ChatPanel({
   const follow = useRef(true);
   const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || switching || resetting;
 
-  const chatProviders = providers.filter((p) => p.preset !== 'custom' || Boolean(p.baseUrl));
+  const chatProviders = providers.filter(p => p.enabled !== false && (p.preset !== 'custom' || Boolean(p.baseUrl)));
   const managedPrefixes = grok ? providers.map((p) => `${p.id}--`) : [];
 
   useEffect(() => {
@@ -172,11 +178,11 @@ export function ChatPanel({
 
   async function handleModelChange(nextProviderId, nextModel, nextEffort) {
     const cleanModel = String(nextModel || '').trim();
-    if (!cleanModel || isBusy) return;
+    if (!cleanModel || isBusy || onBackup) return;
     setSwitching(true);
     try {
-      const efforts = providerModelsMap[nextProviderId]?.models?.find(m => m.id === cleanModel)?.efforts;
-      const reasoningEffort = efforts?.length && !efforts.includes(nextEffort) ? efforts[0] : nextEffort;
+      const catalog = nextProviderId ? providerModelsMap[nextProviderId]?.models : nativeModels;
+      const reasoningEffort = modelEffort(engine, cleanModel, nextEffort, catalog?.find(m => m.id === cleanModel)?.efforts);
       const foreground = { providerId: nextProviderId, model: cleanModel, reasoningEffort };
       await apiFetch(grok ? '/api/runtime/model' : '/api/brain/config', {
         method: 'POST',
@@ -250,9 +256,10 @@ export function ChatPanel({
     <div class="chat-wrap">
       <div class="topbar">
         <details class="model-picker">
-          <summary>${runtime?.roleName || '未选角色'}　·　${providerName ? providerName + ' / ' : ''}${activeModel || '选择模型'}</summary>
+          <summary>${runtime?.roleName || '未选角色'}　·　${providerName || engines[engine]} / ${activeModel || '选择模型'}</summary>
           <div class="topbar-group">
-          ${engine !== 'agy' && html`<select
+          ${onBackup ? html`<span class="pill warn">当前使用备用连接，调整主选请前往模型分配</span>` : html`
+          ${!agy && html`<select
             value=${selectedProvider}
             disabled=${isBusy}
             title=${grok ? '切换外部供应商时更新 Grok CLI 配置' : '先选择供应商，再选择模型生效'}
@@ -282,7 +289,7 @@ export function ChatPanel({
                   <option value=${m.id}>${m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}</option>
                 `)}
               `
-              : nativeModels.map((m) => html`<option value=${m.id}>${m.name} (${m.id})</option>`)}
+              : nativeModels.map((m) => html`<option value=${m.id}>${m.name && m.name !== m.id ? m.name + ' (' + m.id + ')' : m.id}</option>`)}
           </select>
           ${selectedProvider ? html`
             <button
@@ -292,17 +299,19 @@ export function ChatPanel({
               onClick=${() => loadProviderModels(selectedProvider, true)}
             >↻</button>
           ` : null}
-          <select
+          ${!embeddedEffort(engine, activeModel) && html`<select
             value=${currentEffortValue}
             disabled=${isBusy || !isViewingActiveProvider}
             onChange=${(e) => handleModelChange(activeProviderId, activeModel, e.target.value)}
           >
             ${activeEffortList.map((ef) => html`<option value=${ef}>思考：${ef}</option>`)}
-          </select>
+          </select>`}
           ${switching ? html`<span class="pill warn">写入配置并重载中…</span>` : null}
           ${selectedProvider && providerEntry?.error
             ? html`<span class="pill danger" title=${providerEntry.error}>列表拉取失败</span>`
             : null}
+          `}
+          <a href="#/settings/routing/foreground">模型分配 ›</a>
         </div>
         </details>
         <div class="topbar-group">

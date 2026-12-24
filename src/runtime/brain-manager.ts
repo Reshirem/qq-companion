@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { ChannelRouter, runBrainAttempt } from './channel-router.ts';
+import { channelError, sameProfile } from './routing-config.ts';
 import type { AudioInput } from './audio-input.ts';
 import {
   resolveActiveGrokModelId,
@@ -16,6 +18,7 @@ import type {
   SystemPromptBundle,
   TrustTier,
 } from './brain.ts';
+import { AgyAcpBrain, type AgyAcpBrainOptions } from './drivers/agy-acp-brain.ts';
 import { AgyBrain } from './drivers/agy-brain.ts';
 import { NativeApiBrain } from './drivers/native-brain.ts';
 import type { EvalStore, EvalTurnRow } from './eval-store.ts';
@@ -26,6 +29,7 @@ import { writeTurnTrustState } from './trust-gate.ts';
 export interface BrainSessionMap {
   grok: string;
   agy: string;
+  'agy-acp': string;
   native: string;
 }
 
@@ -50,6 +54,15 @@ export interface BrainManagerOptions {
   onCarryoverChange?: (summary: string) => void;
 }
 
+interface SwitchOptions {
+  resetSession?: boolean;
+  carryoverGuidance?: string;
+  forceRestart?: boolean;
+  config?: CompanionConfig;
+  managedModel?: string;
+  beforeReplace?: (status: BrainStatusSnapshot) => void;
+}
+
 const FORWARDED_EVENTS = [
   'status',
   'turn_start',
@@ -67,15 +80,22 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
   private sessions: BrainSessionMap;
   private pendingCarryover: string;
   private active!: BrainRuntime;
+  readonly router: ChannelRouter;
+  private foregroundTurn?: AbortController;
+  private transition?: AbortController;
+  private mounted: BrainProfileConfig;
   private boundListeners: Array<[string, (...args: unknown[]) => void]> = [];
 
   constructor(options: BrainManagerOptions) {
     super();
     this.opts = options;
+    this.router = new ChannelRouter(options.getConfig);
+    this.mounted = {...options.getConfig().brain.foreground};
     this.promptBundle = { ...options.initialPrompt };
     this.sessions = {
       grok: options.sessions?.grok?.trim() ?? '',
       agy: options.sessions?.agy?.trim() ?? '',
+      'agy-acp': options.sessions?.['agy-acp']?.trim() ?? '',
       native: options.sessions?.native?.trim() ?? '',
     };
     this.pendingCarryover = options.pendingCarryover ?? '';
@@ -120,19 +140,33 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
     return profile.model;
   }
 
-  private instantiateForegroundDriver(profile: BrainProfileConfig): BrainRuntime {
-    const cfg = this.opts.getConfig();
+  activeProfile() { return { ...this.mounted }; }
+
+  channelCapabilities(profile: BrainProfileConfig) {
+    const result = this.router.capabilities(profile);
+    if (this.opts.audioInput) result.values.audio = this.opts.audioInput.capability(profile);
+    return result;
+  }
+
+  private instantiateForegroundDriver(
+    profile: BrainProfileConfig, cfg = this.opts.getConfig(), publish: (effect: () => void) => void = effect => effect(),
+  ): BrainRuntime {
     const mcp = this.opts.getMcpSnapshot('foreground');
     const onTrustTierChange = (tier: TrustTier, turnId: string, noTools = false) => {
       writeTurnTrustState(this.opts.rootDir, { actor: 'foreground', trustTier: tier, turnId, noTools, updatedAt: Date.now() }, 'foreground');
     };
-    const onCarryoverChange = (summary: string) => {
+    const onCarryoverChange = (summary: string) => publish(() => {
       this.pendingCarryover = summary;
       this.opts.onCarryoverChange?.(summary);
-    };
+    });
+    const onSessionIdChange = (sid: string) => publish(() => {
+      this.sessions[profile.engine] = sid;
+      this.opts.onSessionChange?.(profile.engine, sid);
+    });
 
-    if (profile.engine === 'agy') {
-      return new AgyBrain({
+    if (profile.engine === 'agy-acp' || profile.engine === 'agy') {
+      const engine = profile.engine;
+      const opts: AgyAcpBrainOptions = {
         rootDir: this.opts.rootDir,
         slot: 'foreground',
         cli: cfg.brain.agyCli,
@@ -141,19 +175,20 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         reasoningEffort: profile.reasoningEffort,
         ...this.promptBundle,
         gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
-        sessionId: this.sessions.agy,
+        sessionId: this.sessions[engine],
+        publishSession: publish,
+        onSessionRestored: model => publish(() => this.router.observe({...profile, model}, {resume:'supported'})),
         pendingCarryover: this.pendingCarryover,
         mcpServers: mcp.mcpServers,
         skills: mcp.skills,
         trustedExtensionIds: mcp.trustedExtensionIds,
         evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
-        onSessionIdChange: (sid) => {
-          this.sessions.agy = sid;
-          this.opts.onSessionChange?.('agy', sid);
-        },
+        onSessionIdChange,
         onCarryoverChange,
         onTrustTierChange,
-      });
+        audioTurn: turn => this.opts.audioInput?.openAcpTurn(turn),
+      };
+      return engine === 'agy-acp' ? new AgyAcpBrain(opts) : new AgyBrain(opts);
     }
 
     if (profile.engine === 'native') {
@@ -174,10 +209,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         mcpServers: mcp.mcpServers,
         trustedExtensionIds: mcp.trustedExtensionIds,
         evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
-        onSessionIdChange: (sid) => {
-          this.sessions.native = sid;
-          this.opts.onSessionChange?.('native', sid);
-        },
+        onSessionIdChange,
         onCarryoverChange,
         onTrustTierChange,
       });
@@ -205,10 +237,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       sessionId: this.sessions.grok,
       pendingCarryover: this.pendingCarryover,
       evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
-      onSessionIdChange: (sid) => {
-        this.sessions.grok = sid;
-        this.opts.onSessionChange?.('grok', sid);
-      },
+      onSessionIdChange,
       onCarryoverChange,
       onTrustTierChange,
     });
@@ -243,8 +272,10 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       writeTurnTrustState(this.opts.rootDir, { actor: params.slot, trustTier: tier, turnId, noTools, updatedAt: Date.now() }, params.slot);
     };
 
-    if (params.profile.engine === 'agy') {
-      return new AgyBrain({
+    const disabled = channelError(cfg, params.profile);
+    if (disabled) throw Error(disabled);
+    if (params.profile.engine === 'agy-acp' || params.profile.engine === 'agy') {
+      const opts: AgyAcpBrainOptions = {
         rootDir: this.opts.rootDir,
         slot: params.slot,
         cli: cfg.brain.agyCli,
@@ -258,9 +289,12 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         skills: params.guardMode === 'no_tools' ? [] : params.skills,
         trustedExtensionIds: params.trustedExtensionIds,
         guardMode: params.guardMode,
+        onSessionRestored: model => this.router.observe({...params.profile, model}, {resume:'supported'}),
         evalStore: cfg.eval.enabled ? this.opts.evalStore : undefined,
         onTrustTierChange,
-      });
+        audioTurn: turn => this.opts.audioInput?.openAcpTurn(turn),
+      };
+      return params.profile.engine === 'agy-acp' ? new AgyAcpBrain(opts) : new AgyBrain(opts);
     }
 
     if (params.profile.engine === 'native') {
@@ -309,84 +343,161 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
     });
   }
 
-  /** Hot-switches Foreground Brain across engines (grok <-> agy <-> native), carrying continuity across if requested. */
-  async switchForegroundBrain(
-    nextProfile: BrainProfileConfig,
-    options: { resetSession?: boolean; carryoverGuidance?: string } = {},
-  ): Promise<BrainStatusSnapshot> {
-    if (this.active.getStatus().state === 'busy') {
-      throw new Error('前台主脑正在生成中，请稍候或中止后再切换引擎');
+  // The old driver remains available until its replacement is ready. While a
+  // switch is pending it must not accept a new chat or a second switch.
+  private async changeDriver<T>(change: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.transition || this.foregroundTurn || this.active.getStatus().state === 'busy') {
+      throw Error('前台正在启动或生成中，请稍后再切换');
     }
-    const prevEngine = this.active.engine;
-    const engineChanged = prevEngine !== nextProfile.engine;
+    const controller = this.transition = new AbortController();
+    try {
+      const result = await change(controller.signal);
+      controller.signal.throwIfAborted();
+      return result;
+    } finally {
+      this.transition = undefined;
+      if (controller.signal.aborted) this.active.stop();
+      this.emit('status', this.active.getStatus());
+    }
+  }
 
-    if (!engineChanged) {
-      if (nextProfile.engine === 'grok') {
-        const effectiveModel = this.syncGrokManagedProvider(nextProfile);
-        return await this.active.setModel(effectiveModel, nextProfile.reasoningEffort, {
-          providerId: nextProfile.providerId,
-          forceRestart: true,
-        });
-      }
-      return await this.active.setModel(nextProfile.model, nextProfile.reasoningEffort, {
-        providerId: nextProfile.providerId,
-      });
+  switchForegroundBrain(nextProfile: BrainProfileConfig, options: SwitchOptions = {}) {
+    return this.changeDriver(async signal => {
+      const status = await this.mountProfile(nextProfile, options, signal);
+      // Web configuration stages a change and commits its routing state after writing the file.
+      if (!options.config) this.router.reset('foreground');
+      return status;
+    });
+  }
+
+  private async mountProfile(nextProfile: BrainProfileConfig, options: SwitchOptions, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const disabled = channelError(options.config ?? this.opts.getConfig(),nextProfile);
+    if (disabled) throw Error(disabled);
+    if (this.active.engine === nextProfile.engine && !options.resetSession && !options.forceRestart &&
+        this.active.getStatus().state === 'ready') {
+      const grok = nextProfile.engine === 'grok';
+      const status = await this.active.setModel(grok ? options.managedModel ?? this.syncGrokManagedProvider(nextProfile) : nextProfile.model,
+        nextProfile.reasoningEffort, { providerId: nextProfile.providerId, forceRestart:grok });
+      this.mounted = {...nextProfile};
+      return status;
     }
 
     // Best-effort continuity carryover when crossing engines if current session is warm
     if (options.carryoverGuidance && !options.resetSession && this.active.getStatus().state === 'ready' && this.active.getStatus().sessionId) {
       try {
-        await this.active.compact(options.carryoverGuidance);
+        await this.compactMounted(options.carryoverGuidance, signal);
       } catch {}
     }
 
+    signal.throwIfAborted();
+    // Startup may announce a new session or clear scoped ACP associations.
+    // Publish these changes only once the new driver owns the foreground.
+    let pending: Array<() => void> | undefined = [];
+    const nextDriver: BrainRuntime = this.instantiateForegroundDriver(nextProfile, options.config, effect => {
+      if (pending) pending.push(effect);
+      else if (this.active === nextDriver) effect();
+    });
+    const cancel = () => nextDriver.stop();
+    signal.addEventListener('abort', cancel, { once:true });
+    try {
+      await nextDriver.start({ resetSession: options.resetSession });
+      signal.throwIfAborted();
+      options.beforeReplace?.(nextDriver.getStatus());
+    } catch (error) {
+      nextDriver.stop();
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+    this.detachListeners();
     this.active.stop();
-    const nextDriver = this.instantiateForegroundDriver(nextProfile);
     this.mountDriver(nextDriver);
-    await this.active.start({ resetSession: options.resetSession });
+    this.mounted = {...nextProfile};
+    const changes = pending;
+    pending = undefined;
+    for (const publish of changes) publish();
+    if (options.resetSession) this.emit('context_reset', { reason:'new_session', sessionId:nextDriver.getStatus().sessionId });
     this.emit('status', this.active.getStatus());
     return this.active.getStatus();
   }
 
-  /**
-   * Zero-restart tool/extension hot-reload: atomically updates system prompt (when provided),
-   * refreshes plugin/MCP bundle, and reloads the active foreground driver in a single pass.
-   */
-  async reloadTools(nextPrompt?: SystemPromptBundle): Promise<BrainStatusSnapshot> {
-    if (this.active.getStatus().state === 'busy') {
-      throw new Error('前台主脑正在生成中，将在回合结束后重载工具');
+  private async initialize(signal: AbortSignal, options: SwitchOptions, nextPrompt?: SystemPromptBundle) {
+    const plan = await this.router.plan('foreground', {initialize:true});
+    if (!plan.ok) throw Error(plan.reason);
+    const previous = this.promptBundle;
+    if (nextPrompt) this.promptBundle = { ...nextPrompt };
+    try {
+      return await this.router.run(plan, async profile => {
+        if (sameProfile(this.mounted, profile) && !options.forceRestart) {
+          if (nextPrompt) return this.active.reloadSystemPrompt(nextPrompt, options);
+          await this.active.start(options);
+          return this.active.getStatus();
+        }
+        return this.mountProfile(profile, options, signal);
+      }, signal);
+    } catch (error) {
+      this.promptBundle = previous;
+      throw error;
     }
-    if (nextPrompt) {
-      this.promptBundle = { ...nextPrompt };
-    }
-    const cfg = this.opts.getConfig();
-    this.active.stop();
-    const rebuilt = this.instantiateForegroundDriver(cfg.brain.foreground);
-    this.mountDriver(rebuilt);
-    await this.active.start({ resetSession: false });
-    this.emit('status', this.active.getStatus());
-    return this.active.getStatus();
   }
 
-  start(options?: { resetSession?: boolean }): Promise<void> {
-    return this.active.start(options);
+  reloadTools(nextPrompt?: SystemPromptBundle): Promise<BrainStatusSnapshot> {
+    return this.changeDriver(signal => this.initialize(signal, { forceRestart:true }, nextPrompt));
+  }
+
+  async start(options?: { resetSession?: boolean }): Promise<void> {
+    await this.changeDriver(signal => this.initialize(signal, options ?? {}));
   }
 
   stop(): void {
+    this.transition?.abort();
+    this.foregroundTurn?.abort();
     this.active.stop();
   }
 
-  cancelTurn(): Promise<boolean> {
-    return this.active.cancelTurn();
+  async cancelTurn(): Promise<boolean> {
+    const pending = !!this.foregroundTurn;
+    this.foregroundTurn?.abort();
+    return await this.active.cancelTurn() || pending;
   }
 
-  sendPrompt(text: string, options?: BrainTurnOptions): Promise<BrainTurnResult> {
-    return this.active.sendPrompt(text, options);
+  async sendPrompt(text: string, options?: BrainTurnOptions): Promise<BrainTurnResult> {
+    if (this.transition || this.foregroundTurn || this.active.getStatus().state === 'busy') throw Error('前台正在启动或生成中');
+    const turn = this.foregroundTurn = new AbortController();
+    // The staged QQ cursor belongs to the entire wake, including any pre-action retries.
+    const prepare = options?.prepareQQ;
+    let page: Awaited<ReturnType<NonNullable<typeof prepare>>> | undefined;
+    const closePage = () => { page?.close?.(); page = undefined; };
+    const request = prepare ? { ...options, prepareQQ: async () => {
+      page ??= await prepare();
+      return { ...page, close: undefined };
+    } } : options;
+    try {
+      const plan = await this.router.plan('foreground');
+      return await this.router.run(plan, async profile => {
+        if (!sameProfile(this.mounted,profile) || this.active.getStatus().state !== 'ready') {
+          await this.mountProfile(profile, {}, turn.signal);
+        }
+        turn.signal.throwIfAborted();
+        if (profile.engine !== 'agy-acp' && (profile.engine !== 'native' ||
+          this.opts.getConfig().llmProviders.providers.find(p => p.id === profile.providerId)?.wireApi === 'google-generative-ai')) {
+          closePage();
+        }
+        return runBrainAttempt(this.active, () => this.active.sendPrompt(text, request));
+      },turn.signal);
+    } catch (error) {
+      if (turn.signal.aborted) throw new DOMException('Foreground turn canceled','AbortError');
+      throw error;
+    } finally {
+      this.foregroundTurn = undefined;
+      closePage();
+      this.emit('status', this.active.getStatus());
+    }
   }
 
   reloadSystemPrompt(next: SystemPromptBundle, options?: { resetSession?: boolean }): Promise<BrainStatusSnapshot> {
-    this.promptBundle = { ...next };
-    return this.active.reloadSystemPrompt(next, options);
+    return this.changeDriver(signal => this.initialize(signal, options ?? {}, next));
   }
 
   setModel(
@@ -394,15 +505,23 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
     reasoningEffort: ReasoningEffort,
     options?: { forceRestart?: boolean; providerId?: string },
   ): Promise<BrainStatusSnapshot> {
-    return this.active.setModel(model, reasoningEffort, options);
+    const profile = { ...this.mounted, model, reasoningEffort, providerId:options?.providerId ?? this.mounted.providerId };
+    return this.switchForegroundBrain(profile, { forceRestart:options?.forceRestart });
+  }
+
+  private async compactMounted(guidance: string, signal: AbortSignal) {
+    const plan = await this.router.plan('foreground', { override:this.mounted, pinned:true });
+    return this.router.run(plan, () => this.active.compact(guidance), signal);
   }
 
   compact(guidance: string): Promise<EvalTurnRow | null> {
-    return this.active.compact(guidance);
+    return this.changeDriver(signal => this.compactMounted(guidance, signal));
   }
 
   getStatus(): BrainStatusSnapshot {
-    return this.active.getStatus();
+    const status = this.active.getStatus();
+    if (this.transition) return { ...status, state: 'starting' };
+    return this.foregroundTurn ? { ...status, state: 'busy' } : status;
   }
 
   getActiveTurn(): ActiveTurnSnapshot | null {

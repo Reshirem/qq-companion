@@ -792,6 +792,8 @@ test('BrainManager.reloadTools atomically applies nextPrompt in one pass and Hot
   try {
     const cfg = loadConfig(tmpDir);
     cfg.brain.foreground = { engine: 'native', providerId: 'mock', model: 'mock-m', reasoningEffort: 'low' };
+    cfg.llmProviders.providers = [{ id:'mock', name:'Mock', preset:'custom', baseUrl:'https://example.test',
+      systemOneUrl:'', apiKey:'', apiKeyEnv:'' }];
     let mcpSnapshotCalls = 0;
     const initialPrompt: SystemPromptBundle = {
       systemPrompt: 'prompt v1',

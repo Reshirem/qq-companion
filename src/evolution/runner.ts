@@ -1,4 +1,5 @@
 import { backgroundResources } from '../life/resources.ts';
+import { ChannelRouter, runBrainAttempt } from '../runtime/channel-router.ts';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -119,7 +120,7 @@ export class EvolutionRunner extends EventEmitter {
   private readonly opts: EvolutionRunnerOptions;
   private readonly nowFn: () => number;
   private readonly tickMs: number;
-  private readonly fetchUsageFn: typeof fetchAgyUsage;
+  private readonly router: ChannelRouter;
   private readonly verifyRepositoryFn: typeof verifyRepository;
 
   private started = false;
@@ -151,7 +152,8 @@ export class EvolutionRunner extends EventEmitter {
     this.opts = options;
     this.nowFn = options.now ?? (() => Date.now());
     this.tickMs = Math.max(200, options.tickMs ?? 30_000);
-    this.fetchUsageFn = options.fetchUsageImpl ?? fetchAgyUsage;
+    this.router = !options.fetchUsageImpl && options.brainManager?.router ||
+      new ChannelRouter(options.getConfig, options.fetchUsageImpl, this.nowFn);
     this.verifyRepositoryFn = options.verifyRepositoryImpl ?? verifyRepository;
   }
 
@@ -370,49 +372,16 @@ export class EvolutionRunner extends EventEmitter {
     this.emitStatus();
   }
 
-  /** Selects effective brain for autonomous self-evolution, applying agy quota soft reserve circuit-breaker. */
   async resolveEffectiveBrain(options: {
     override?: Partial<BrainProfileConfig>;
     ignoreQuota?: boolean;
-  } = {}): Promise<{ ok: true; profile: BrainProfileConfig } | { ok: false; reason: string; wakeAt: number }> {
-    const cfg = this.opts.getConfig();
-    const base: BrainProfileConfig = {
-      engine: options.override?.engine ?? cfg.brain.evolution.engine,
-      providerId: options.override?.providerId ?? cfg.brain.evolution.providerId,
-      model: options.override?.model || cfg.brain.evolution.model,
-      reasoningEffort: options.override?.reasoningEffort ?? cfg.brain.evolution.reasoningEffort,
-    };
-
-    if (base.engine !== 'agy' || options.ignoreQuota) {
-      this.quotaPausedReason = '';
-      return { ok: true, profile: base };
-    }
-
-    const snap = await this.fetchUsageFn({
-      cli: cfg.brain.agyCli,
-      model: base.model,
-      min5hPct: cfg.evolution.reserve5hPct,
-      minWeeklyPct: cfg.evolution.reserveWeeklyPct,
-      cacheSec: 60,
+  } = {}) {
+    this.lastQuota = null;
+    const plan = await this.router.plan('evolution', {
+      ...options, onQuota: snapshot => { this.lastQuota = snapshot; },
     });
-    this.lastQuota = snap;
-    if (snap.ok && snap.targetGroup?.belowThreshold) {
-      if (cfg.brain.fallback && cfg.brain.fallback.engine !== 'agy' && cfg.brain.fallback.model) {
-        this.quotaPausedReason = `${snap.targetGroup.warningText}，已自动切换备用引擎 ${cfg.brain.fallback.engine}/${cfg.brain.fallback.model}`;
-        return { ok: true, profile: cfg.brain.fallback };
-      }
-      const resetCandidates = [snap.targetGroup.reset5h, snap.targetGroup.resetWeekly]
-        .map((iso) => (iso ? Date.parse(iso) : 0))
-        .filter((ms) => Number.isFinite(ms) && ms > this.nowFn());
-      const wakeAt = resetCandidates.length
-        ? Math.min(...resetCandidates) + 60_000
-        : this.nowFn() + 30 * 60_000;
-      this.quotaPausedReason = snap.targetGroup.warningText || 'agy 配额低于预留水位线，自主演进休眠避让';
-      return { ok: false, reason: this.quotaPausedReason, wakeAt };
-    }
-
-    this.quotaPausedReason = '';
-    return { ok: true, profile: base };
+    this.quotaPausedReason = plan.ok ? '' : plan.reason;
+    return plan;
   }
 
   private freezeLifePrompts(run: EvolutionRunRow) {
@@ -654,26 +623,6 @@ export class EvolutionRunner extends EventEmitter {
       extraAppendix: this.resolveSkillIndexAppendix(),
     });
     const mcp = this.opts.getMcpSnapshot('evolution');
-    const brain = this.opts.brainManager.createEphemeralBrain({
-      profile: resolved.profile,
-      slot: 'evolution',
-      cwd: this.opts.rootDir,
-      systemPrompt: promptInfo.prompt,
-      roleName: promptInfo.roleName,
-      mcpServers: mcp.mcpServers,
-      skills: mcp.skills,
-      trustedExtensionIds: mcp.trustedExtensionIds,
-    });
-    this.activeBrain = brain;
-
-    const forwarded = ['turn_start', 'text_delta', 'thought_delta', 'tool_call', 'tool_update', 'turn_end'] as const;
-    const listeners: Array<[string, (...args: unknown[]) => void]> = [];
-    for (const ev of forwarded) {
-      const fn = (payload: unknown) => this.emit(`evo_${ev}`, payload);
-      brain.on(ev, fn);
-      listeners.push([ev, fn]);
-    }
-
     let ok = false;
     let summary = '';
     let errText = '';
@@ -684,17 +633,31 @@ export class EvolutionRunner extends EventEmitter {
       release = await backgroundResources.acquire('evolution', controller.signal);
       controller.signal.throwIfAborted();
       if (this.canceling || this.stopped || this.deployRestartPending) throw Error('成长已停止');
-      await brain.start({ resetSession: true });
-      controller.signal.throwIfAborted();
-      const wakePrompt = this.buildEvolutionPrompt({
-        nowMs: t0,
-        reason: params.reason,
-      });
-      const res = await brain.sendPrompt(wakePrompt, {
-        trigger: params.kind === 'crash_recovery' ? 'crash-recovery' : 'evolution',
-        trustTier: 'trusted',
-        timeoutMs: cfg.evolution.timeoutMs,
-      });
+      const wakePrompt = this.buildEvolutionPrompt({ nowMs: t0, reason: params.reason });
+      const res = await this.router.run(resolved, async profile => {
+        const brain = this.activeBrain = this.opts.brainManager.createEphemeralBrain({
+          ...mcp, profile, slot: 'evolution', cwd: this.opts.rootDir,
+          systemPrompt: promptInfo.prompt, roleName: promptInfo.roleName,
+        });
+        const events = ['turn_start', 'text_delta', 'thought_delta', 'tool_call', 'tool_update', 'turn_end'];
+        const listeners = events.map(ev => {
+          const fn = (payload: unknown) => this.emit('evo_' + ev, payload);
+          brain.on(ev, fn);
+          return [ev, fn] as const;
+        });
+        try {
+          await brain.start({ resetSession: true });
+          controller.signal.throwIfAborted();
+          return await runBrainAttempt(brain, () => brain.sendPrompt(wakePrompt, {
+            trigger: params.kind === 'crash_recovery' ? 'crash-recovery' : 'evolution',
+            trustTier: 'trusted', timeoutMs: cfg.evolution.timeoutMs,
+          }));
+        } finally {
+          for (const [ev, fn] of listeners) brain.off?.(ev, fn);
+          try { brain.stop(); } catch {}
+          if (this.activeBrain === brain) this.activeBrain = null;
+        }
+      }, controller.signal);
       if (res.stopReason === 'canceled' || this.canceling) {
         errText = '已手动中止';
       } else if (res.stopReason === 'error') {
@@ -709,12 +672,6 @@ export class EvolutionRunner extends EventEmitter {
     } finally {
       release?.();
       if (this.activeAbort === controller) this.activeAbort = null;
-      for (const [ev, fn] of listeners) {
-        try { brain.off(ev, fn); } catch {}
-      }
-      try { brain.stop(); } catch {}
-      if (this.activeBrain === brain) this.activeBrain = null;
-
       const doneAt = this.nowFn();
       this.running = false;
       this.canceling = false;

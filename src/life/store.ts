@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { CompanionConfig, LifeRoutineId } from '../config.ts';
 import type { FailureReview } from '../runtime/failure-review.ts';
-import type { BrainEngineId, TrustTier } from '../runtime/brain.ts';
+import type { BrainEngineId, BrainProfileConfig, TrustTier } from '../runtime/brain.ts';
 
 export type IntentKind = 'reminder' | 'followup' | 'activity' | 'solo';
 export type IntentStatus = 'pending' | 'triggered' | 'done' | 'canceled' | 'expired';
@@ -44,6 +44,8 @@ export interface DelegateTaskRow {
   prompt: string;
   trustOrigin?: TrustTier;
   engine: BrainEngineId;
+  providerId?: string;
+  reasoningEffort?: BrainProfileConfig['reasoningEffort'];
   model: string;
   cwd: string;
   notifyTargetKey: string;
@@ -321,7 +323,9 @@ function mapDelegate(row: Record<string, unknown>): DelegateTaskRow {
     title: String(row.title ?? ''),
     prompt: String(row.prompt ?? ''),
     trustOrigin: row.trust_origin === 'external' ? 'external' : 'trusted',
-    engine: (row.engine === 'agy' || row.engine === 'native' ? row.engine : 'grok') as BrainEngineId,
+    engine: (row.engine === 'agy' || row.engine === 'agy-acp' || row.engine === 'native' ? row.engine : 'grok') as BrainEngineId,
+    providerId: row.provider_id == null ? undefined : String(row.provider_id),
+    reasoningEffort: row.reasoning_effort as BrainProfileConfig['reasoningEffort'] || undefined,
     model: String(row.model ?? ''),
     cwd: String(row.cwd ?? ''),
     notifyTargetKey: String(row.notify_target_key ?? ''),
@@ -512,6 +516,8 @@ export class LifeStore {
       reply_target: "TEXT NOT NULL DEFAULT ''",
       review_json: "TEXT NOT NULL DEFAULT ''",
       drawing_json: 'TEXT',
+      provider_id: 'TEXT',
+      reasoning_effort: 'TEXT',
     })) {
       if (!delCols.some(c => c.name === name)) this.db.exec('ALTER TABLE delegate_tasks ADD COLUMN ' + name + ' ' + definition);
     }
@@ -1203,6 +1209,8 @@ export class LifeStore {
     prompt: string;
     trustOrigin?: TrustTier;
     engine: BrainEngineId;
+    providerId?: string;
+    reasoningEffort?: BrainProfileConfig['reasoningEffort'];
     model: string;
     cwd: string;
     notifyTargetKey?: string;
@@ -1219,8 +1227,8 @@ export class LifeStore {
     }
     const info = this.db
       .prepare(
-        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target, review_json, drawing_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO delegate_tasks (title, prompt, trust_origin, engine, model, cwd, notify_target_key, conversation_id, status, started_at, parent_task_id, source_scope, reply_target, review_json, drawing_json, provider_id, reasoning_effort)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.title.slice(0, 120),
@@ -1234,8 +1242,14 @@ export class LifeStore {
         now, input.parentTaskId || 0, input.sourceScope || '', input.replyTarget || '',
         input.review ? JSON.stringify(input.review) : '',
         input.drawing ? JSON.stringify(input.drawing) : null,
+        input.providerId ?? null, input.reasoningEffort ?? null,
       );
     return this.getDelegateTask(Number(info.lastInsertRowid))!;
+  }
+
+  updateDelegateProfile(id: number, profile: BrainProfileConfig) {
+    this.db.prepare("UPDATE delegate_tasks SET engine=?,provider_id=?,model=?,reasoning_effort=? WHERE id=? AND status='running'")
+      .run(profile.engine, profile.providerId, profile.model, profile.reasoningEffort, id);
   }
 
   getDelegateTask(id: number): DelegateTaskRow | null {

@@ -1,3 +1,4 @@
+import { profileLabel } from './channels.js';
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -12,32 +13,16 @@ function fmtKb(bytes) {
 
 export function RuntimePanel({ statusData, onRefresh, onError }) {
   const [promptPreview, setPromptPreview] = useState(null);
-  const [agyModels, setAgyModels] = useState([]);
   const [resetOnSwitch, setResetOnSwitch] = useState(false);
-  const [carryoverOnEngine, setCarryoverOnEngine] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const rt = statusData?.runtime;
   const roles = statusData?.roles || [];
-  const providers = statusData?.config?.providers || [];
-  const fgCfg = statusData?.config?.brain?.foreground || { engine: 'grok', providerId: '', model: 'grok-4.7', reasoningEffort: 'low' };
   const anchor = statusData?.identityAnchor || {};
-
-  const [engine, setEngine] = useState(fgCfg.engine || 'grok');
-  const [providerId, setProviderId] = useState(fgCfg.providerId || '');
-  const [model, setModel] = useState(fgCfg.model || 'grok-4.7');
-  const [effort, setEffort] = useState(fgCfg.reasoningEffort || 'low');
 
   const [anchorRole, setAnchorRole] = useState(anchor.lockedRoleName || '');
   const [anchorOwner, setAnchorOwner] = useState(anchor.ownerQQ || '');
   const [anchorRel, setAnchorRel] = useState(anchor.ownerRelationSummary || '');
-
-  useEffect(() => {
-    setEngine(fgCfg.engine || 'grok');
-    setProviderId(fgCfg.providerId || '');
-    setModel(fgCfg.model || '');
-    setEffort(fgCfg.reasoningEffort || 'low');
-  }, [fgCfg.engine, fgCfg.providerId, fgCfg.model, fgCfg.reasoningEffort]);
 
   useEffect(() => {
     setAnchorRole(anchor.lockedRoleName || '');
@@ -47,42 +32,13 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
 
   async function loadPrompt() {
     try {
-      const [p, agy] = await Promise.all([
-        apiFetch('/api/prompt'),
-        apiFetch('/api/brain/agy-catalog').catch(() => null),
-      ]);
-      setPromptPreview(p);
-      if (agy?.models?.items) setAgyModels(agy.models.items);
+      setPromptPreview(await apiFetch('/api/prompt'));
     } catch (err) {
       onError(err.message);
     }
   }
 
   useEffect(() => { loadPrompt(); }, [rt?.roleName, rt?.engine]);
-
-  async function applyForegroundBrain() {
-    setBusy(true);
-    try {
-      await apiFetch('/api/brain/config', {
-        method: 'POST',
-        body: {
-          foreground: {
-            engine,
-            providerId: engine === 'agy' ? '' : providerId,
-            model: model.trim(),
-            reasoningEffort: effort,
-          },
-          carryover: carryoverOnEngine,
-        },
-      });
-      await onRefresh();
-      await loadPrompt();
-    } catch (err) {
-      onError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function saveAnchor() {
     setBusy(true);
@@ -153,53 +109,10 @@ export function RuntimePanel({ statusData, onRefresh, onError }) {
           </div>
           ${rt?.lastError ? html`<div class="error-banner">${rt.lastError}</div>` : null}
 
-          <div style="display:grid;gap:8px;margin-top:10px">
-            <label>前台引擎
-              <select value=${engine} onChange=${(e) => {
-                const next = e.target.value;
-                setEngine(next);
-                if (next === 'agy' && (!model || model.startsWith('grok'))) setModel('claude-opus-5-5-medium');
-                if (next === 'grok' && (!model || model.startsWith('claude') || model.startsWith('gemini'))) setModel('grok-4.7');
-              }}>
-                <option value="native">Native（Pi 引擎 · 全协议零折叠推荐）</option>
-                <option value="agy">Antigravity CLI（agy · Claude Opus 5.5 / Gemini 4）</option>
-                <option value="grok">Grok ACP（兼容旧版，可逐步弃用）</option>
-              </select>
-            </label>
-            ${engine !== 'agy'
-              ? html`
-                <label>供应商渠道
-                  <select value=${providerId} onChange=${(e) => setProviderId(e.target.value)}>
-                    ${engine === 'grok' ? html`<option value="">Grok 官方默认</option>` : null}
-                    ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
-                  </select>
-                </label>`
-              : null}
-            <label>模型 ID
-              ${engine === 'agy' && agyModels.length
-                ? html`
-                  <select value=${model} onChange=${(e) => setModel(e.target.value)}>
-                    ${!agyModels.some((m) => m.id === model) && model ? html`<option value=${model}>${model}</option>` : null}
-                    ${agyModels.map((m) => html`<option value=${m.id}>${m.label}</option>`)}
-                  </select>`
-                : html`<input value=${model} onInput=${(e) => setModel(e.target.value)} />`}
-            </label>
-            ${engine !== 'agy'
-              ? html`
-                <label>思考档
-                  <select value=${effort} onChange=${(e) => setEffort(e.target.value)}>
-                    ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
-                  </select>
-                </label>`
-              : null}
-            <label class="msg-meta">
-              <input type="checkbox" checked=${carryoverOnEngine} onChange=${(e) => setCarryoverOnEngine(e.target.checked)} />
-              跨引擎切换时自动整理中文接续摘要带入新主脑
-            </label>
-            <div class="topbar-group">
-              <button class="btn primary" disabled=${busy || rt?.state === 'busy'} onClick=${applyForegroundBrain}>应用并热切前台主脑</button>
-              <button class="btn" disabled=${busy || rt?.state === 'busy'} onClick=${resetSession}>重置新建会话</button>
-            </div>
+          <div class="mono">${profileLabel(rt)}</div>
+          <div class="topbar-group">
+            <a class="btn primary" href="#/settings/routing/foreground">配置前台模型</a>
+            <button class="btn" disabled=${busy || rt?.state === 'busy'} onClick=${resetSession}>重置新建会话</button>
           </div>
         </div>
 

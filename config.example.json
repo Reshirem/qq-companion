@@ -6,6 +6,9 @@
   "brain": {
     "grokCli": "grok",
     "agyCli": "agy",
+    "agyEnabled": true,
+    "grokEnabled": true,
+    "routes": {},
     "foreground": {
       "engine": "native",
       "providerId": "opencode-go",

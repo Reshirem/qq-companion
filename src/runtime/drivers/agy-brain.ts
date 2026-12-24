@@ -23,7 +23,7 @@ import type { EvalStore, EvalTrigger, EvalTurnRow, RecordedToolCall, TurnUsage }
 import { buildCarryoverPrompt, shouldCarryOver, stripCompactionWrapper } from '../grok-acp.ts';
 import { ensureAgyBrainBundle, type ExtensionSkillLink, type McpServerEntry, type PluginGuardMode } from '../plugin-bundle.ts';
 
-export type AgyQuotaGroupId = 'gemini' | '3p';
+export type AgyQuotaGroupId = 'gemini' | '3p' | 'unknown';
 
 export interface AgyQuotaBucket {
   id: string;
@@ -126,7 +126,7 @@ export function inferAgyQuotaGroup(modelId: string): AgyQuotaGroupId {
   if (m.startsWith('claude') || m.startsWith('gpt') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) {
     return '3p';
   }
-  return 'gemini';
+  return m.startsWith('gemini') ? 'gemini' : 'unknown';
 }
 
 function cleanResetIso(raw: unknown): string {
@@ -175,7 +175,8 @@ export function parseAgyUsageJson(
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(text) as Record<string, unknown>;
-  } catch (err) {
+    if (!parsed || typeof parsed !== 'object') throw Error();
+  } catch {
     return {
       ok: false,
       fetchedAt: opts.fetchedAt,
@@ -185,7 +186,7 @@ export function parseAgyUsageJson(
       thresholds,
       groups: [],
       targetGroup: null,
-      error: `无法解析 agy usage JSON：${err instanceof Error ? err.message : String(err)}`,
+      error: '无法解析 agy usage 返回的额度信息',
     };
   }
 
@@ -197,15 +198,18 @@ export function parseAgyUsageJson(
 
   const groups: AgyQuotaGroup[] = rawGroups.map((g) => {
     const rawBuckets = Array.isArray(g.buckets) ? (g.buckets as Array<Record<string, unknown>>) : [];
-    const buckets: AgyQuotaBucket[] = rawBuckets.map((b) => {
-      const frac = Number(b.remaining_fraction ?? b.remainingFraction ?? 0);
+    const buckets: AgyQuotaBucket[] = rawBuckets.flatMap((b) => {
+      const raw = b.remaining_fraction ?? b.remainingFraction;
+      if (typeof raw !== 'number' && !(typeof raw === 'string' && raw.trim())) return [];
+      const frac = Number(raw);
+      if (!Number.isFinite(frac) || frac < 0 || frac > 1) return [];
       const resetTime = cleanResetIso(b.reset_time ?? b.resetTime);
       const resetLabel = resetTime ? formatLocalClockLabel(Date.parse(resetTime)) : '';
       return {
         id: String(b.id ?? ''),
         name: String(b.name ?? ''),
         window: String(b.window ?? ''),
-        remainingFraction: Number.isFinite(frac) ? frac : 0,
+        remainingFraction: frac,
         remainingPct: roundPct(frac),
         resetTime,
         resetLabel,
@@ -236,7 +240,7 @@ export function parseAgyUsageJson(
     };
   });
 
-  const matched = groups.find((g) => g.groupId === targetGroupId) ?? groups[0] ?? null;
+  const matched = targetGroupId === 'unknown' ? null : groups.find(g => g.groupId === targetGroupId);
   let targetGroup: (AgyQuotaGroup & { warningText: string }) | null = null;
   if (matched) {
     const reasons: string[] = [];
@@ -273,7 +277,8 @@ export function parseAgyModelsOutput(raw: string): AgyModelOption[] {
     if (!trimmed || trimmed.startsWith('Usage:') || trimmed.startsWith('Fetching ')) continue;
     const parts = trimmed.split('\t');
     const id = String(parts[0] ?? '').trim();
-    if (!id || /\s/.test(id) || seen.has(id)) continue;
+    // Login prompts and callback URLs can appear on stdout when a session expires.
+    if (!/^[\w][\w.+-]{0,119}$/.test(id) || seen.has(id) || /https?:\/\//i.test(trimmed)) continue;
     seen.add(id);
     const label = String(parts[1] ?? id).trim() || id;
     out.push({ id, label, group: inferAgyQuotaGroup(id) });
@@ -319,8 +324,11 @@ export function defaultExecAgy(
   });
 }
 
-const usageCache = new Map<string, AgyUsageSnapshot>();
-let modelsCache: { at: number; items: AgyModelOption[] } | null = null;
+// Only the CLI response is shared. Model groups and reserves belong to the caller.
+type RawUsage = { stdout: string; fetchedAt: number };
+const usageCache = new Map<string, RawUsage>();
+const pendingUsage = new Map<string, Promise<RawUsage>>();
+const modelsCache = new Map<string, { at: number; items: AgyModelOption[] }>();
 
 export async function fetchAgyUsage(options: {
   cli?: string;
@@ -332,27 +340,27 @@ export async function fetchAgyUsage(options: {
   execCommand?: AgyExecFn;
 }): Promise<AgyUsageSnapshot> {
   const cli = options.cli || 'agy';
-  const cacheKey = `${cli}|${options.model}|${options.min5hPct}|${options.minWeeklyPct}`;
-  const cacheMs = Math.max(5, options.cacheSec ?? 60) * 1000;
-  const cached = usageCache.get(cacheKey);
-  if (!options.refresh && cached && cached.ok && Date.now() - cached.fetchedAt < cacheMs) {
-    return { ...cached, cached: true };
-  }
-  const exec = options.execCommand ?? defaultExecAgy;
+  const cached = usageCache.get(cli);
+  const fresh = !options.refresh && cached && Date.now() - cached.fetchedAt < Math.max(5, options.cacheSec ?? 60) * 1000;
   try {
-    const res = await exec(cli, ['usage', '--json'], 20_000);
-    if (res.code !== 0 && !res.stdout.trim()) {
-      throw new Error(res.stderr.trim() || `agy usage 退出码 ${res.code}`);
+    let raw: RawUsage;
+    if (fresh) raw = cached;
+    else {
+      let pending = pendingUsage.get(cli);
+      if (!pending) {
+        const exec = options.execCommand ?? defaultExecAgy;
+        pending = exec(cli, ['usage', '--json'], 20_000).then(res => {
+          if (res.code !== 0) throw Error('agy usage 失败');
+          return {stdout:res.stdout,fetchedAt:Date.now()};
+        }).finally(() => pendingUsage.delete(cli));
+        pendingUsage.set(cli,pending);
+      }
+      raw = await pending;
     }
-    const snap = parseAgyUsageJson(res.stdout, {
-      model: options.model,
-      min5hPct: options.min5hPct,
-      minWeeklyPct: options.minWeeklyPct,
-      fetchedAt: Date.now(),
-    });
-    if (snap.ok) usageCache.set(cacheKey, snap);
-    return snap;
-  } catch (err) {
+    const snap = parseAgyUsageJson(raw.stdout, { ...options, fetchedAt:raw.fetchedAt });
+    if (snap.ok) usageCache.set(cli,raw);
+    return {...snap,cached:!!fresh};
+  } catch {
     return {
       ok: false,
       fetchedAt: Date.now(),
@@ -362,7 +370,7 @@ export async function fetchAgyUsage(options: {
       thresholds: { min5hPct: options.min5hPct, minWeeklyPct: options.minWeeklyPct },
       groups: [],
       targetGroup: null,
-      error: err instanceof Error ? err.message : String(err),
+      error: '未能获取 agy 额度，请检查 CLI 和登录状态',
     };
   }
 }
@@ -372,24 +380,23 @@ export async function fetchAgyModels(options: {
   refresh?: boolean;
   execCommand?: AgyExecFn;
 } = {}): Promise<{ ok: boolean; items: AgyModelOption[]; error?: string }> {
-  if (!options.refresh && modelsCache && Date.now() - modelsCache.at < 5 * 60_000) {
-    return { ok: true, items: modelsCache.items };
+  const cached = modelsCache.get(options.cli || 'agy');
+  if (!options.refresh && cached && Date.now() - cached.at < 5 * 60_000) {
+    return { ok: true, items: cached.items };
   }
   const exec = options.execCommand ?? defaultExecAgy;
   try {
     const res = await exec(options.cli || 'agy', ['models'], 15_000);
-    if (res.code !== 0 && !res.stdout.trim()) {
-      throw new Error(res.stderr.trim() || `agy models 退出码 ${res.code}`);
-    }
+    if (res.code !== 0) throw Error('agy models 失败');
     const items = parseAgyModelsOutput(res.stdout);
     if (!items.length) throw new Error('agy models 未返回任何模型');
-    modelsCache = { at: Date.now(), items };
+    modelsCache.set(options.cli || 'agy', { at: Date.now(), items });
     return { ok: true, items };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       items: DEFAULT_AGY_MODELS.map((m) => ({ id: m.id, label: m.name, group: inferAgyQuotaGroup(m.id) })),
-      error: err instanceof Error ? err.message : String(err),
+      error: '未能获取 agy 模型目录，请检查 CLI 和登录状态',
     };
   }
 }

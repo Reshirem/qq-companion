@@ -1,3 +1,4 @@
+import { defaultPolicy, scenes, sceneConfig, withRouting } from '../runtime/routing-config.ts';
 import { resolveRequestTrust } from './mcp-context.ts';
 import { MAX_TOOL_TEXT_CHARS } from '../runtime/mcp-client.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -88,12 +89,14 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
 }
 
+
 /** Safe provider view for WebUI: never echoes raw apiKey. */
 export function serializeSafeProviders(cfg: CompanionConfig): Array<Record<string, unknown>> {
   return cfg.llmProviders.providers.map((p) => {
     const info = resolveProviderKeyInfo(p);
     return {
       id: p.id,
+      enabled: p.enabled !== false,
       name: p.name,
       preset: p.preset,
       wireApi: normalizeProviderWireApi(p.wireApi, 'openai-completions'),
@@ -346,6 +349,10 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 404, { error: `未找到供应商「${id}」` });
       return true;
     }
+    if (provider.enabled === false) {
+      ctx.sendJson(res, 400, { error: '供应商已停用' });
+      return true;
+    }
     const forceRefresh = url.searchParams.get('refresh') === '1';
     const result = await listProviderModels(provider, forceRefresh);
     ctx.sendJson(res, 200, { ...result, providerId: provider.id });
@@ -389,6 +396,7 @@ export async function handleQQRoutes(
 
     const nextEntry: LlmProviderConfig = {
       id,
+      enabled:typeof body.enabled === 'boolean' ? body.enabled : existing?.enabled !== false,
       name,
       preset: presetRaw,
       wireApi: presetRaw === 'custom'
@@ -404,11 +412,11 @@ export async function handleQQRoutes(
       : [...cfg.llmProviders.providers, nextEntry];
 
     const nextCfg: CompanionConfig = { ...cfg, llmProviders: { providers: nextList } };
-    ctx.setConfig(nextCfg);
     saveConfig(ctx.rootDir, nextCfg);
+    ctx.setConfig(nextCfg);
     clearProviderModelsCache(id);
     const foreground = nextCfg.brain.foreground;
-    if (foreground.engine === 'grok' && foreground.providerId === id && foreground.model) {
+    if (nextEntry.enabled && foreground.engine === 'grok' && foreground.providerId === id && foreground.model) {
       try {
         const meta = await resolveProviderModelMeta(nextEntry, foreground.model);
         if (ctx.getConfig().brain.foreground === foreground) {
@@ -434,22 +442,17 @@ export async function handleQQRoutes(
       ctx.sendJson(res, 400, { error: '至少保留一个供应商配置' });
       return true;
     }
-    if (cfg.brain.foreground.providerId === id || cfg.brain.evolution.providerId === id || cfg.grok.providerId === id) {
-      ctx.sendJson(res, 400, { error: `供应商「${id}」正被主脑或演进大脑使用，请先切换后再删除` });
-      return true;
-    }
-    if (cfg.decisionGate.providerId === id) {
-      ctx.sendJson(res, 400, { error: `供应商「${id}」正被决策守门员使用，请先切换守门员供应商后再删除` });
-      return true;
-    }
-    if (cfg.autonomy.routines.memory_consolidate.providerId === id) {
-      ctx.sendJson(res, 400, { error: `供应商「${id}」正被夜间记忆整理任务使用，请先切换任务渠道后再删除` });
+    if (scenes.some(scene => {
+      const route = sceneConfig(cfg,scene);
+      return route.resolved.providerId === id || route.fallbacks.some(item=>item.profile.providerId === id);
+    })) {
+      ctx.sendJson(res, 400, { error: `供应商「${id}」仍被场景的主选或备用引用，请先切换后再删除` });
       return true;
     }
     const nextList = cfg.llmProviders.providers.filter((p) => p.id !== id);
     const nextCfg: CompanionConfig = { ...cfg, llmProviders: { providers: nextList } };
-    ctx.setConfig(nextCfg);
     saveConfig(ctx.rootDir, nextCfg);
+    ctx.setConfig(nextCfg);
     clearProviderModelsCache(id);
     ctx.sendJson(res, 200, { ok: true, providers: serializeSafeProviders(nextCfg) });
     return true;
@@ -535,17 +538,39 @@ export async function handleQQRoutes(
       }
       sched.sleepSchedule = sleepSchedule;
 
-      const nextCfg: CompanionConfig = {
+      let nextCfg: CompanionConfig = {
         ...cfg,
         qq: { ...cfg.qq, reminders },
         scheduler: sched,
         decisionGate: gate,
       };
-      ctx.setConfig(nextCfg);
+      const chain = cfg.brain.routes?.gate;
+      if (chain && !chain.configError && (gate.providerId !== cfg.decisionGate.providerId ||
+        gate.model !== cfg.decisionGate.model || typeof body.fallbackModel === 'string')) {
+        const primary = sceneConfig(nextCfg, 'gate').resolved;
+        const fallbacks = [...chain.fallbacks];
+        // A legacy client can edit only its own same-provider shortcut.
+        if (typeof body.fallbackModel === 'string') {
+          const previous = fallbacks[0]?.profile.providerId === primary.providerId ? fallbacks.shift() : undefined;
+          if (gate.fallbackModel && gate.fallbackModel !== primary.model) {
+            fallbacks.unshift({
+              profile: { ...primary, model: gate.fallbackModel },
+              policy: previous?.policy ?? defaultPolicy,
+            });
+          }
+        }
+        try {
+          nextCfg = withRouting(nextCfg, { scenes: { gate: { primary, fallbacks } } });
+        } catch (error) {
+          ctx.sendJson(res, 400, { error:(error as Error).message });
+          return true;
+        }
+      }
       saveConfig(ctx.rootDir, nextCfg);
+      ctx.setConfig(nextCfg);
       ctx.sendJson(res, 200, {
         ok: true,
-        decisionGate: gate,
+        decisionGate: nextCfg.decisionGate,
         decisionBaseRole: ctx.decisionGate?.getBaseRoleSnapshot() ?? null,
         schedulerConfig: sched,
         scheduler: ctx.scheduler.getStatus(),

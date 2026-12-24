@@ -1,3 +1,5 @@
+import { handleRoutingRoutes, saveRoutingConfig } from './routing-routes.ts';
+import { defaultPolicy, isAgy, sceneConfig } from '../runtime/routing-config.ts';
 import { ExternalSuggestionsClosed } from '../evolution/store.ts';
 import { resolveRequestTrust } from './mcp-context.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -78,6 +80,7 @@ export async function handleSystemRoutes(
     pathname.startsWith('/api/brain') ||
     pathname === '/api/identity-anchor';
   if (!handled) return false;
+  if (await handleRoutingRoutes(req, res, url, ctx)) return true;
 
   // ---- Identity Anchor (owner-managed via WebUI, read-only for AI) ----
   if (req.method === 'GET' && pathname === '/api/identity-anchor') {
@@ -105,14 +108,17 @@ export async function handleSystemRoutes(
   // ---- Pluggable Brain Controls (grok / agy / native) ----
   if (req.method === 'GET' && pathname === '/api/brain/agy-catalog') {
     const cfg = ctx.getConfig();
+    if (cfg.brain.agyEnabled === false) {
+      ctx.sendJson(res, 200, { ok: false, message: 'agy 渠道已停用' });
+      return true;
+    }
     const refresh = url.searchParams.get('refresh') === 'true';
     const [models, usage] = await Promise.all([
       fetchAgyModels({ cli: cfg.brain.agyCli, refresh }),
       fetchAgyUsage({
         cli: cfg.brain.agyCli,
-        model: cfg.brain.evolution.engine === 'agy' ? cfg.brain.evolution.model : cfg.brain.foreground.model,
-        min5hPct: cfg.evolution.reserve5hPct,
-        minWeeklyPct: cfg.evolution.reserveWeeklyPct,
+        model: '',
+        min5hPct: 0, minWeeklyPct: 0,
         refresh,
       }),
     ]);
@@ -144,7 +150,7 @@ export async function handleSystemRoutes(
         return true;
       }
     }
-    if (body.foreground && nextFg.engine === 'agy') nextFg.providerId = '';
+    if (body.foreground && isAgy(nextFg.engine)) nextFg.providerId = '';
     const nextEvo = parseProfile(body.evolution, cfg.brain.evolution);
     let nextDelegate = cfg.brain.delegate;
     if (body.delegate === null) {
@@ -175,6 +181,15 @@ export async function handleSystemRoutes(
       );
     }
 
+    for (const [raw, profile] of [[body.evolution, nextEvo], [body.delegate, nextDelegate], [body.fallback, nextFallback]] as const) {
+      if (!raw || !profile) continue;
+      if (isAgy(profile.engine)) profile.providerId = '';
+      if (profile.engine === 'native') profile.providerId ||= cfg.llmProviders.providers[0]?.id ?? '';
+      if (profile.providerId && !cfg.llmProviders.providers.some(p => p.id === profile.providerId)) {
+        ctx.sendJson(res, 400, { error: '未找到供应商「' + profile.providerId + '」' });
+        return true;
+      }
+    }
     const before = ctx.brainManager.getStatus();
     const fgChanged =
       nextFg.engine !== cfg.brain.foreground.engine ||
@@ -207,27 +222,16 @@ export async function handleSystemRoutes(
           : {}),
       },
     };
-    let runtimeStatus = before;
-    // A new driver reads its CLI settings during construction. Same-engine
-    // model changes can be applied before publishing the new configuration.
-    const crossing = fgChanged && before.engine !== nextFg.engine;
-    if (crossing) ctx.setConfig(nextCfg);
-    try {
-      if (fgChanged) {
-        runtimeStatus = await ctx.brainManager.switchForegroundBrain(nextFg, {
-          resetSession: body.resetSession === true,
-          carryoverGuidance: body.carryover === true ? nextCfg.brain.compactPrompt : undefined,
-        });
-      }
-      saveConfig(ctx.rootDir, nextCfg);
-      if (!crossing) ctx.setConfig(nextCfg);
-    } catch (err) {
-      if (crossing) ctx.setConfig(cfg);
-      if (fgChanged && (crossing || runtimeStatus !== before)) {
-        await ctx.brainManager.switchForegroundBrain(cfg.brain.foreground);
-      }
-      throw err;
+    const chain = cfg.brain.routes?.evolution;
+    if (body.fallback !== undefined && chain) {
+      const fallbacks = nextFallback
+        ? [{profile:nextFallback,policy:chain.fallbacks[0]?.policy ?? {...defaultPolicy}}, ...chain.fallbacks.slice(1)]
+        : [];
+      nextCfg.brain.routes = {...cfg.brain.routes, evolution:{...chain,fallbacks}};
     }
+    const runtimeStatus = await saveRoutingConfig(ctx, cfg, nextCfg, {
+      change: !!fgChanged, resetSession: body.resetSession === true, carryover: body.carryover === true,
+    });
     if (fgChanged) ctx.scheduler?.clearBackoff();
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, { ok: true, brain: nextCfg.brain, runtime: runtimeStatus });
@@ -284,14 +288,12 @@ export async function handleSystemRoutes(
       return true;
     }
     const recentCommitsRes = runGit(ctx.rootDir, ['log', '-n', '10', '--oneline']);
-    const agyUsage = (cfg.brain.evolution.engine === 'agy' || cfg.brain.foreground.engine === 'agy')
+    const route = sceneConfig(cfg, isAgy(cfg.brain.evolution.engine) ? 'evolution' : 'foreground');
+    const agyUsage = cfg.brain.agyEnabled !== false && isAgy(route.resolved.engine)
       ? await fetchAgyUsage({
-          cli: cfg.brain.agyCli,
-          model: cfg.brain.evolution.engine === 'agy' ? cfg.brain.evolution.model : cfg.brain.foreground.model,
-          min5hPct: cfg.evolution.reserve5hPct,
-          minWeeklyPct: cfg.evolution.reserveWeeklyPct,
-        })
-      : null;
+          cli: cfg.brain.agyCli, model: route.resolved.model,
+          min5hPct: route.policy.reserve5hPct, minWeeklyPct: route.policy.reserveWeeklyPct,
+        }) : null;
 
     ctx.sendJson(res, 200, {
       runtime,
@@ -528,8 +530,8 @@ export async function handleSystemRoutes(
     const prev = cfg.evolution;
     const nextEvo = {
       enabled: typeof body.enabled === 'boolean' ? body.enabled : prev.enabled,
-      reserve5hPct: clampInt(body.reserve5hPct, prev.reserve5hPct, 0, 95),
-      reserveWeeklyPct: clampInt(body.reserveWeeklyPct, prev.reserveWeeklyPct, 0, 95),
+      reserve5hPct: clampInt(body.reserve5hPct, prev.reserve5hPct, 0, 100),
+      reserveWeeklyPct: clampInt(body.reserveWeeklyPct, prev.reserveWeeklyPct, 0, 100),
       idleIntervalMin: clampInt(body.idleIntervalMin, prev.idleIntervalMin, 5, 1_440),
       maxContinuousSteps: clampInt(body.maxContinuousSteps, prev.maxContinuousSteps, 1, 20),
       observationTurns: clampInt(body.observationTurns, prev.observationTurns, 1, 100),
@@ -537,9 +539,12 @@ export async function handleSystemRoutes(
       allowCuriosityProactive: typeof body.allowCuriosityProactive === 'boolean' ? body.allowCuriosityProactive : prev.allowCuriosityProactive,
       timeoutMs: clampInt(body.timeoutMs, prev.timeoutMs, 60_000, 3_600_000),
     };
-    const nextCfg: CompanionConfig = { ...cfg, evolution: nextEvo };
-    ctx.setConfig(nextCfg);
+    const nextCfg = structuredClone(cfg);
+    nextCfg.evolution = nextEvo;
+    const policy = nextCfg.brain.routes?.evolution?.policy;
+    if (policy) Object.assign(policy, { reserve5hPct: nextEvo.reserve5hPct, reserveWeeklyPct: nextEvo.reserveWeeklyPct });
     saveConfig(ctx.rootDir, nextCfg);
+    ctx.setConfig(nextCfg);
     ctx.evolutionRunner.emitStatus();
     ctx.sendJson(res, 200, { ok: true, evolution: nextEvo, status: ctx.evolutionRunner.getStatus() });
     return true;

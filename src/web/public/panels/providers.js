@@ -1,3 +1,4 @@
+import { CliChannel, ChannelTest, useRouting } from './channels.js';
 import { h } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
@@ -12,6 +13,7 @@ const MODEL_PRESETS = [
 ];
 
 const EMPTY_PROVIDER = {
+  enabled: true,
   id: '',
   name: '',
   preset: 'custom',
@@ -54,7 +56,9 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
   const [gateModels, setGateModels] = useState({ providerId: '', loading: false, models: [], error: '' });
 
   const providers = statusData?.config?.providers || [];
-  const localProviders = providers.filter(isLocalGateProvider);
+  const [routing, setRouting, refreshRouting] = useRouting(view === 'providers', JSON.stringify(providers), onError);
+  const hasGateRoute = Boolean(statusData?.config?.brain?.routes?.gate);
+  const localProviders = providers.filter(p => p.enabled !== false && isLocalGateProvider(p));
   const localSelected = localProviders.some(p => p.id === gateDraft?.providerId);
   const gs = statusData?.scheduler?.gateStats || {};
   const baseRole = statusData?.decisionBaseRole || null;
@@ -129,6 +133,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
 
   function selectProviderForEdit(p) {
     setProvForm({
+      enabled: p.enabled !== false,
       id: p.id,
       name: p.name,
       preset: p.preset,
@@ -151,6 +156,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
       await apiFetch('/api/providers', {
         method: 'POST',
         body: {
+          enabled: provForm.enabled,
           id: provForm.id,
           createOnly: provForm.isNew,
           name: provForm.name,
@@ -200,7 +206,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
           dryRun: gateDraft.dryRun,
           providerId: gateDraft.providerId,
           model: gateDraft.model,
-          fallbackModel: gateDraft.fallbackModel,
+          ...(!hasGateRoute && {fallbackModel:gateDraft.fallbackModel}),
           ignoreConfidence: Number(gateDraft.ignoreConfidence),
           contextMessages: Number(gateDraft.contextMessages),
           timeoutMs: Number(gateDraft.timeoutMs),
@@ -310,6 +316,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
           <div class="card" style="grid-column: 1 / -1">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
               <h3>群聊唤醒决策</h3>
+              <a href="#/settings/routing/gate">配置渠道、备用和额度 ›</a>
               <div class="msg-meta mono">
                 <span>评估 ${gs.evaluated ?? 0}</span>
                 <span>拦截 ${gs.suppressed ?? 0}</span>
@@ -322,8 +329,8 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
               ${localProviders.map(p => html`<button class="btn sm" disabled=${busy}
                 onClick=${() => setGateDraft(localGateDraft(gateDraft, p))}>套用本机纯文本预设 · ${p.id}</button>`)}
               <span class="msg-meta">${localProviders.length
-                ? '预设关闭附图并清空兜底，填写本机模型名后测试，保存才生效。'
-                : '如需本机纯文本门卫，请先在供应商页新增本机预设。'}</span>
+                ? (hasGateRoute ? '预设关闭附图，保留已配置的备用链。' : '预设关闭附图并清空兜底。') + '填写本机模型名后测试，保存才生效。'
+                : '如需本机纯文本门卫，请先在渠道中心新增本机预设。'}</span>
             </div>
 
             <div class="check-row">
@@ -348,10 +355,10 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
             <div class="form-grid">
               <label class="field">
                 <span>选用供应商</span>
-                <select value=${gateDraft.providerId} onChange=${(e) => setGateDraft({ ...gateDraft, providerId: e.target.value })}>
+                <select value=${gateDraft.providerId} onChange=${(e) => setGateDraft({ ...gateDraft, providerId: e.target.value, model: '', fallbackModel: '' })}>
                   ${providers.map((p) => html`
-                    <option value=${p.id}>
-                      ${p.name} (${p.id})${p.hasApiKey ? ' · Key已就绪' : ' · 未配Key'}
+                    <option value=${p.id} disabled=${p.enabled === false}>
+                      ${p.name} (${p.id})${p.enabled === false ? ' · 已停用' : ''}${p.hasApiKey ? ' · Key已就绪' : ' · 未配Key'}
                     </option>
                   `)}
                 </select>
@@ -360,10 +367,10 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
                 <span>主决策模型（按模型类型自动选择协议）</span>
                 <input class="mono" list="gate-provider-models" value=${gateDraft.model} onInput=${(e) => setGateDraft({ ...gateDraft, model: e.target.value })} />
               </label>
-              <label class="field">
+              ${!hasGateRoute && html`<label class="field">
                 <span>兜底模型（主模型失败时按自身协议调用，留空禁用）</span>
                 <input class="mono" list="gate-provider-models" placeholder="例如 jev-1.14" value=${gateDraft.fallbackModel} onInput=${(e) => setGateDraft({ ...gateDraft, fallbackModel: e.target.value })} />
-              </label>
+              </label>`}
               <datalist id="gate-provider-models">
                 ${[
                   ...gateModels.models.filter((m) => m.type === 'decision'),
@@ -443,7 +450,7 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
             ${testResult ? html`
               <div class=${testResult.ok ? 'ok-banner' : 'error-banner'}>
                 ${testResult.ok
-                  ? (testResult.protocol === 'chat_completions'
+                  ? (testResult.protocol !== 'systemone'
                       ? `连通正常（协议 ${testResult.protocol} · 模型 ${testResult.model} · 耗时 ${testResult.latencyMs}ms · 样例判定 ${testResult.action}${testResult.reason ? `（${testResult.reason}）` : ''}${testResult.summary ? ` · 摘要：${testResult.summary}` : ''}）`
                       : `连通正常（协议 ${testResult.protocol} · 模型 ${testResult.model} · 耗时 ${testResult.latencyMs}ms · 样例判定 ${testResult.action} / conf=${Number(testResult.confidence).toFixed(2)}）`)
                   : `连通失败（协议 ${testResult.protocol} · 模型 ${testResult.model} · ${testResult.latencyMs}ms）：${testResult.message}`}
@@ -453,9 +460,14 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
         ` : null}
 
         ${view === 'providers' && html`
+        <div class="spread wide"><h3>渠道中心</h3><a href="#/settings/routing">分配场景模型 ›</a></div>
+        ${routing?.channels.filter(c => c.kind !== 'api').map(channel => html`
+          <${CliChannel} key=${channel.kind} channel=${channel} cli=${routing[channel.kind + 'Cli']}
+            onError=${onError} onRefresh=${refreshRouting} onSubmit=${next => { setRouting(next); onRefresh(); }} />
+        `)}
         <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <h3>已配置供应商</h3>
+          <div class="spread">
+            <h3>API 供应商</h3>
             <button class="btn sm" disabled=${busy} onClick=${() => {
               setProvForm(localGateProvider(providers));
               setNotice('核对本机 OpenAI 兼容地址和端口，无需认证可留空密钥。保存后去守门员页面套用预设。');
@@ -464,15 +476,18 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
           </div>
           <div class="role-grid">
             ${providers.map((p) => html`
-              <div class="role-btn ${provForm.id === p.id ? 'active' : ''}" onClick=${() => selectProviderForEdit(p)}>
+              <div class="provider-row">
+              <div class="role-btn ${provForm.id === p.id ? 'active' : ''}">
                 <div>
                   <div style="font-weight:500">${p.name} <span class="mono" style="color:var(--muted);font-size:12px">(${p.id})</span></div>
                   <div style="font-size:12px;color:var(--muted)">预设：${p.preset}${p.preset === 'custom' ? ` · ${p.wireApi || 'openai-completions'}` : ''}${p.baseUrl ? ` · ${p.baseUrl}` : ''}</div>
                 </div>
                 <div class="topbar-group">
+                  ${p.enabled === false && html`<span class="pill warn">已停用</span>`}
                   <span class="pill ${p.hasApiKey ? 'ok' : 'warn'}">
                     ${p.hasApiKey ? `Key就绪(${p.keySource === 'env' ? p.matchedEnv : '已存'})` : '未配Key'}
                   </span>
+                  <button class="btn sm" disabled=${busy} onClick=${() => selectProviderForEdit(p)}>编辑</button>
                   <button
                     class="btn sm danger"
                     disabled=${busy || providers.length <= 1}
@@ -480,12 +495,15 @@ export function ProvidersPanel({ view, statusData, onRefresh, onError }) {
                   >删</button>
                 </div>
               </div>
+              <${ChannelTest} key=${JSON.stringify(p)} channel=${routing?.channels.find(c => c.kind === 'api' && c.id === p.id) || {...p,enabled:p.enabled !== false,kind:'api'}} onRefresh=${refreshRouting} />
+              </div>
             `)}
           </div>
         </div>
 
         <div class="card">
           <h3>${provForm.isNew ? '新增供应商' : `编辑供应商：${provForm.id}`}</h3>
+          <label><input type="checkbox" checked=${provForm.enabled} onChange=${e => setProvForm({...provForm,enabled:e.target.checked})} /> 启用此渠道</label>
           <div class="form-grid">
             <label class="field">
               <span>供应商 ID（小写字母/数字/-/_）</span>

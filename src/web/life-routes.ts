@@ -67,6 +67,7 @@ function parseRoutineSchedule(
   const model = obj.model !== undefined ? String(obj.model ?? '').trim().slice(0, 120) : prev.model;
   const reasoningEffort = obj.reasoningEffort !== undefined ? normalizeOptionalEffort(obj.reasoningEffort) : prev.reasoningEffort;
   return {
+    ...(providerId === prev.providerId && model === prev.model && prev.engine ? {engine:prev.engine} : {}),
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : prev.enabled,
     time,
     providerId,

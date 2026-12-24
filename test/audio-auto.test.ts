@@ -519,3 +519,77 @@ test('仅原声模式也能在验证通过后通过 Responses 听音',async t=>{
   assert.equal(f.count(),0);
   assert.match(f.requests.at(-1)!,/input_audio/);
 });
+
+for (const taskId of [0, 37]) test('agy ACP 同轮交接语音与补查，拒绝跨场合、撤回和过期引用，task=' + taskId,async t=>{
+  const f = await setup(t,{taskId});
+  const slot = taskId ? 'delegate-' + taskId : 'foreground';
+  const turn = {turnId:'t-1',slot,model:'anon-high',trustTier:'external' as const,sourceScope:key,
+    supported:true,signal:new AbortController().signal};
+  const p = { engine:'agy-acp', providerId:'', model:turn.model, reasoningEffort:'high' } as const;
+  const a = f.input.openAcpTurn(turn)!;
+  const receive = (transcribe=false, scope=key) => fetch('http://127.0.0.1:'+f.port+'/api/qq/media/audio',{
+    method:'POST',headers:{'x-qq-audio':'acp:t-1','x-mcp-actor':taskId?'external':'foreground',
+      'x-life-task':String(taskId),'x-life-target':key,'content-type':'application/json'},
+    body:JSON.stringify({key:scope,messageId:'id:77',transcribe}),
+  });
+  assert.equal((await receive(true)).ok,false);
+  assert.equal((await receive(false,'group:99999')).ok,false);
+  const receipt=await (await receive()).text();
+  assert.match(receipt,/同轮/);
+  assert.doesNotMatch(receipt,/UklGR|匿名转写/);
+  const data=await a.take();
+  assert.equal(f.input.capability(p), 'unknown');
+  assert.ok(data.some(b=>b.type==='audio' && b.mimeType==='audio/wav' && b.data===wav.toString('base64')));
+  assert.equal(f.count(),0);
+  assert.match(await (await receive(true)).text(),/匿名转写/);
+  assert.equal(f.count(),1);
+  assert.deepEqual(await a.take(),[]);
+  assert.equal(f.input.capability(p), 'accepted');
+  assert.equal(f.input.capability({...p, model:'different'}), 'unknown');
+  assert.doesNotMatch(JSON.stringify(f.input.status()),/UklGR|匿名转写/);
+  assert.ok((await receive()).ok);
+  f.channel.recalled=true;
+  await assert.rejects(a.take());
+  a.close();
+  assert.equal((await receive()).ok,false);
+  assert.deepEqual(f.sent,[]);
+});
+
+test('agy ACP 只有明确拒收原声才自动转写，直传模式、额度错误与取消均不额外转写', async t=>{
+  const f = await setup(t);
+  const start = async (turnId:string, supported=true) => {
+    const controller = new AbortController();
+    const a = f.input.openAcpTurn({turnId,slot:'foreground',model:'anon-'+turnId,trustTier:'external',sourceScope:key,
+      supported,signal:controller.signal})!;
+    const response=await fetch('http://127.0.0.1:'+f.port+'/api/qq/media/audio',{
+      method:'POST',headers:{'x-qq-audio':'acp:'+turnId,'x-mcp-actor':'foreground','content-type':'application/json'},
+      body:JSON.stringify({key,messageId:'id:77'}),
+    });
+    return {a,response,controller};
+  };
+  const {a}=await start('1');
+  await a.take();
+  assert.deepEqual(await a.reject(Error('429 quota')),[]);
+  assert.equal(f.count(),0);
+  a.close();
+  const retry=await start('2');
+  await retry.a.take();
+  assert.match(JSON.stringify(await retry.a.reject(Error('input_type_unsupported: audio'))),/匿名转写/);
+  assert.equal(f.count(),1);
+  assert.equal(f.input.capability({engine:'agy-acp', providerId:'', model:'anon-2', reasoningEffort:'high'}), 'unsupported');
+  retry.a.close();
+  const skip=await start('3',false);
+  assert.match(await skip.response.text(),/匿名转写/);
+  assert.equal(f.count(),2);
+  skip.a.close();
+  f.cfg.qq.voiceMode='direct';
+  const direct=await start('4');
+  assert.ok((await direct.a.take()).some(b=>b.type==='audio'));
+  assert.deepEqual(await direct.a.reject(Error('unsupported audio')),[]);
+  direct.a.close();
+  const abort=await start('5');
+  abort.controller.abort();
+  await assert.rejects(abort.a.take());
+  abort.a.close();
+  assert.equal(f.count(),2);
+});

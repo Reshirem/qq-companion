@@ -9,6 +9,7 @@ import { LifePanel } from './panels/life.js';
 import { MemoryPanel } from './panels/memory.js';
 import { ProvidersPanel } from './panels/providers.js';
 import { QQSettingsPanel } from './panels/qq-settings.js';
+import { RoutingPanel } from './panels/routing.js';
 import { RuntimePanel } from './panels/runtime.js';
 import { StickersPanel } from './panels/stickers.js';
 
@@ -16,7 +17,7 @@ import { Navigation, parseRoute } from './navigation.js';
 import { Overview } from './panels/overview.js';
 
 const panels = { home: Overview, chat: ChatPanel, life: LifePanel, memory: MemoryPanel, evolution: EvolutionPanel, eval: EvalPanel };
-const settings = { runtime: RuntimePanel, qq: QQSettingsPanel, stickers: StickersPanel };
+const settings = { runtime: RuntimePanel, routing: RoutingPanel, routes: RoutingPanel, qq: QQSettingsPanel, stickers: StickersPanel };
 const html = htm.bind(h);
 
 function fmtCountdown(untilMs, nowMs) {
@@ -63,11 +64,11 @@ function upsertTurnTool(prev, ev) {
 function App() {
   const [tokenReady, setTokenReady] = useState(() => Boolean(bootstrapTokenFromHash()));
   const [tokenInput, setTokenInput] = useState('');
-  const [{ tab, view, evalId }, setRoute] = useState(() => parseRoute(location.hash));
+  const [{ tab, view, evalId, scene }, setRoute] = useState(() => parseRoute(location.hash));
   useEffect(() => {
     let current = location.hash;
     const navigate = () => {
-      if (document.querySelector('[data-unsaved]') && !window.confirm('离开会放弃未保存的记忆编辑，确定离开？')) {
+      if (document.querySelector('[data-unsaved]') && !window.confirm('离开会放弃未保存的更改，确定离开？')) {
         history.replaceState(null, '', location.pathname + location.search + current);
         return;
       }
@@ -221,7 +222,7 @@ function App() {
           : null}
         ${statusData?.config ? html`<${Panel}
           key=${tab + '/' + view}
-          view=${view} statusData=${statusData} runtime=${rt}
+          view=${view} scene=${scene} statusData=${statusData} runtime=${rt}
           providers=${statusData.config.providers || []}
           turns=${turns} liveTurn=${liveTurn} liveEvoTurn=${liveEvoTurn}
           openEval=${id => { location.hash = '#/eval/' + id; }} initialId=${evalId}

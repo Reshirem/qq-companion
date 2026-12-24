@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises';
-import { NativeApiBrain } from '../src/runtime/drivers/native-brain.ts';
+import { executeHostTool } from '../src/runtime/host-tools.ts';
+import { withRouting } from '../src/runtime/routing-config.ts';
+import type { BrainProfileConfig } from '../src/runtime/brain.ts';
 import type { BrainManager } from '../src/runtime/brain-manager.ts';
 import { loadConfig } from '../src/config.ts';
 import { BackgroundResources } from '../src/life/resources.ts';
@@ -18,11 +20,7 @@ function folder(t: TestContext) {
 }
 
 async function shell(rootDir: string, command: string, signal?: AbortSignal, timeoutSec = 20) {
-  const brain = new NativeApiBrain({
-    rootDir, slot: 'delegate-1', getProvider: () => undefined, providerId: '', model: '',
-    reasoningEffort: 'high', systemPrompt: '', roleName: '', coreBytes: 0, roleBytes: 0, coreOverBudget: false,
-  });
-  const res = await brain['executeHostTool']('shell_pwsh', { command, timeoutSec }, 'trusted', signal);
+  const res = await executeHostTool({ rootDir, slot: 'delegate-1' }, 'shell_pwsh', { command, timeoutSec }, 'trusted', signal);
   const first = res.content[0];
   assert.equal(first.type, 'text');
   return { ...JSON.parse(first.text), isError: Boolean(res.isError) };
@@ -251,4 +249,45 @@ test('#6.5 single slot handles nested joins and rejects work repeated by an ance
   assert.deepEqual(calls, [1, 2, 3, 2, 1]);
   assert.equal(lifeStore.getDelegateTask(3)?.status, 'completed');
   assert.equal(runner.getStatus().resources.active, 0);
+});
+
+test('日常委派使用自己的额度与备用链，实际渠道被记录，续做始终绑定原渠道', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-route-'));
+  const initial = loadConfig(rootDir);
+  initial.llmProviders.providers = ['one', 'two'].map(id => ({...initial.llmProviders.providers[0], id}));
+  const first = {engine:'native', model:'same', providerId:'one', reasoningEffort:'medium'} as const;
+  const second = {...first, providerId:'two', reasoningEffort:'high'} as const;
+  const cfg = withRouting(initial,{scenes:{delegate:{primary:first,fallbacks:[{profile:second}]}}});
+  const lifeStore = new LifeStore(path.join(rootDir, 'state', 'test.sqlite'));
+  const calls: Array<[string, string | undefined]> = [];
+  const runner = new LifeRunner({
+    rootDir, getConfig: () => cfg, lifeStore, getSkillIndexAppendix: () => '',
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    brainManager: {
+      createEphemeralBrain({profile,sessionId}:{profile:BrainProfileConfig;sessionId?:string}) {
+        return {
+          start: async () => {}, stop() {}, getStatus: () => ({sessionId: 'local-' + profile.providerId}),
+          async sendPrompt() {
+            calls.push([profile.providerId,sessionId]);
+            if (profile.providerId === 'one') throw Error('404 model_not_found');
+            return { text: '完成', stopReason: 'end_turn' };
+          },
+        };
+      },
+    } as unknown as BrainManager,
+  });
+  t.after(() => { runner.stop(); lifeStore.close(); fs.rmSync(rootDir, {recursive:true,force:true}); });
+  const input = { title:'测试', prompt:'查看', trustOrigin:'external' as const,sourceScope:'group:12345' };
+  const started = await runner.startDelegate(input);
+  assert.ok(started.started);
+  const task = await runner.waitForTask(started.task.id);
+  assert.equal(task?.status, 'completed');
+  assert.equal(task.providerId, 'two');
+  assert.equal(task.reasoningEffort, 'high');
+  const next = await runner.startDelegate({...input, resumeId: task.id});
+  assert.ok(next.started);
+  assert.equal((await runner.waitForTask(next.task.id))?.status, 'completed');
+  cfg.llmProviders.providers[1].enabled = false;
+  assert.equal((await runner.startDelegate({...input, resumeId:task.id})).started,false);
+  assert.deepEqual(calls, [['one',undefined],['two',undefined],['two','local-two']]);
 });

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { loadRouteChains, type RouteChains } from './runtime/routing-config.ts';
 import type { BrainEngineId, BrainProfileConfig } from './runtime/brain.ts';
 
 /**
@@ -19,6 +20,9 @@ export type ProviderWireApi =
   | 'google-generative-ai';
 
 export interface BrainConfig {
+  routes?: RouteChains;
+  agyEnabled?: boolean;
+  grokEnabled?: boolean;
   grokCli: string;
   agyCli: string;
   foreground: BrainProfileConfig;
@@ -111,6 +115,7 @@ export interface SchedulerConfig {
 }
 
 export interface LlmProviderConfig {
+  enabled?: boolean;
   id: string;
   name: string;
   preset: LlmProviderPreset;
@@ -122,6 +127,7 @@ export interface LlmProviderConfig {
 }
 
 export interface DecisionGateConfig {
+  reasoningEffort?: ReasoningEffort;
   enabled: boolean;
   dryRun: boolean;
   providerId: string;
@@ -160,6 +166,7 @@ export interface WebSearchConfig {
 export type LifeRoutineId = 'memory_consolidate';
 
 export interface LifeRoutineScheduleConfig {
+  engine?: BrainEngineId;
   enabled: boolean;
   time: string;
   providerId: string;
@@ -217,7 +224,7 @@ export interface CompanionConfig {
 
 export interface RuntimeState {
   sessionId: string;
-  sessions: { grok: string; agy: string; native: string };
+  sessions: Record<BrainEngineId, string>;
   sleeping: boolean;
   pendingCarryover: string;
   updatedAt: string;
@@ -251,7 +258,7 @@ const VALID_WIRE_APIS = new Set<ProviderWireApi>([
   'anthropic-messages',
   'google-generative-ai',
 ]);
-const VALID_ENGINES = new Set<BrainEngineId>(['grok', 'agy', 'native']);
+const VALID_ENGINES = new Set<BrainEngineId>(['grok', 'agy', 'agy-acp', 'native']);
 
 export function normalizeProviderWireApi(val: unknown, fallback: ProviderWireApi = 'openai-completions'): ProviderWireApi {
   const s = String(val ?? '').trim().toLowerCase() as ProviderWireApi;
@@ -521,6 +528,7 @@ function normalizeProviders(raw: unknown): LlmProviderConfig[] {
     out.push({
       id,
       name: str(o.name, id),
+      enabled: o.enabled !== false,
       preset,
       wireApi: normalizeProviderWireApi(o.wireApi, 'openai-completions'),
       baseUrl: preset === 'custom' ? str(o.baseUrl) : '',
@@ -560,6 +568,7 @@ function normalizeRoutineSchedule(
   const rawTime = str(o.time);
   return {
     enabled: o.enabled === true,
+    ...(VALID_ENGINES.has(o.engine as BrainEngineId) ? {engine: o.engine as BrainEngineId} : {}),
     time: HHMM_RE.test(rawTime) ? rawTime : defaults.time,
     providerId: str(o.providerId).toLowerCase().slice(0, 64),
     model: str(o.model).slice(0, 120),
@@ -632,6 +641,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
   const hotDebounceMs = clampInt(rawSched.hotDebounceMs, DEFAULT_CONFIG.scheduler.hotDebounceMs, 1_000, 60_000);
   const ownerRaw = String(rawQQ.ownerQQ ?? '').trim();
 
+  const providers = normalizeProviders(rawLlm.providers);
   const legacyGrokFallback: BrainProfileConfig = {
     engine: 'grok',
     providerId: str(rawGrok.providerId).toLowerCase().slice(0, 64),
@@ -658,6 +668,11 @@ export function loadConfig(rootDir: string): CompanionConfig {
         reasoningEffort: 'medium',
       })
     : null;
+  const freeSolo = normalizeFreeSolo(rawAuto.freeSolo);
+  for (const profile of [foreground, delegateBrain, freeSolo.brain, evolutionBrain, fallbackBrain]) {
+    if (profile?.engine === 'native') profile.providerId ||= providers[0]?.id ?? '';
+    if (profile?.engine === 'agy' || profile?.engine === 'agy-acp') profile.providerId = '';
+  }
   const grokCli = str(rawBrain.grokCli ?? rawGrok.cli, DEFAULT_CONFIG.brain.grokCli);
   const agyCli = str(rawBrain.agyCli, DEFAULT_CONFIG.brain.agyCli);
   const compactPrompt = (() => {
@@ -679,6 +694,9 @@ export function loadConfig(rootDir: string): CompanionConfig {
     brain: {
       grokCli,
       agyCli,
+      agyEnabled: rawBrain.agyEnabled !== false,
+      grokEnabled: rawBrain.grokEnabled !== false,
+      routes: loadRouteChains(rawBrain.routes),
       foreground,
       delegate: delegateBrain,
       evolution: evolutionBrain,
@@ -689,8 +707,8 @@ export function loadConfig(rootDir: string): CompanionConfig {
     },
     evolution: {
       enabled: rawEvo.enabled === true,
-      reserve5hPct: clampInt(rawEvo.reserve5hPct, DEFAULT_CONFIG.evolution.reserve5hPct, 0, 95),
-      reserveWeeklyPct: clampInt(rawEvo.reserveWeeklyPct, DEFAULT_CONFIG.evolution.reserveWeeklyPct, 0, 95),
+      reserve5hPct: clampInt(rawEvo.reserve5hPct, DEFAULT_CONFIG.evolution.reserve5hPct, 0, 100),
+      reserveWeeklyPct: clampInt(rawEvo.reserveWeeklyPct, DEFAULT_CONFIG.evolution.reserveWeeklyPct, 0, 100),
       idleIntervalMin: clampInt(rawEvo.idleIntervalMin, DEFAULT_CONFIG.evolution.idleIntervalMin, 5, 1_440),
       maxContinuousSteps: clampInt(rawEvo.maxContinuousSteps, DEFAULT_CONFIG.evolution.maxContinuousSteps, 1, 20),
       observationTurns: clampInt(rawEvo.observationTurns, DEFAULT_CONFIG.evolution.observationTurns, 1, 100),
@@ -749,7 +767,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
       },
     },
     autonomy: {
-      freeSolo: normalizeFreeSolo(rawAuto.freeSolo),
+      freeSolo,
       proactiveMode: proactiveMode(rawAuto),
       proactiveAllowPrivate: rawAuto.proactiveAllowPrivate !== false,
       proactiveAllowGroups: groupIdList(rawAuto.proactiveAllowGroups),
@@ -769,8 +787,9 @@ export function loadConfig(rootDir: string): CompanionConfig {
         };
       })(),
     },
-    llmProviders: { providers: normalizeProviders(rawLlm.providers) },
+    llmProviders: { providers },
     decisionGate: {
+      reasoningEffort: normalizeEffort(rawGate.reasoningEffort, 'minimal'),
       enabled: rawGate.enabled === true,
       dryRun: rawGate.dryRun !== false,
       providerId: str(rawGate.providerId, DEFAULT_CONFIG.decisionGate.providerId).toLowerCase(),
@@ -867,6 +886,7 @@ export function loadRuntimeState(rootDir: string): RuntimeState {
     sessionId: grokSid,
     sessions: {
       grok: grokSid,
+      'agy-acp': str(rawSessions['agy-acp']),
       agy: typeof rawSessions.agy === 'string' ? rawSessions.agy.trim() : '',
       native: typeof rawSessions.native === 'string' ? rawSessions.native.trim() : '',
     },
@@ -883,6 +903,7 @@ export function saveRuntimeState(
   const prev = loadRuntimeState(rootDir);
   const sessions = {
     grok: patch.sessions?.grok !== undefined ? patch.sessions.grok : (patch.sessionId !== undefined ? patch.sessionId : prev.sessions.grok),
+    'agy-acp': patch.sessions?.['agy-acp'] ?? prev.sessions['agy-acp'],
     agy: patch.sessions?.agy !== undefined ? patch.sessions.agy : prev.sessions.agy,
     native: patch.sessions?.native !== undefined ? patch.sessions.native : prev.sessions.native,
   };

@@ -1,3 +1,4 @@
+import { profileLabel } from './channels.js';
 import { PersonalLife } from './personal-life.js';
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
@@ -106,51 +107,7 @@ export function DelegateTree({ delegates, runner, busy, cancelDelegate, drawingV
   </div>`;
 }
 
-export function MemoryModelField({ value, onChange, models, placeholder, loading, error, refresh }) {
-  const choices = models.filter(m => m.id && !['embedding', 'decision', 'systemone'].includes(m.type));
-  return html`
-    <div style="display:grid;gap:4px;min-width:0">
-      <label>整理模型
-        <input list="memory-models" value=${value} placeholder=${placeholder}
-          onInput=${e => onChange(e.target.value)} />
-      </label>
-      <datalist id="memory-models">
-        ${choices.map(m => html`<option key=${m.id} value=${m.id}>${m.name || m.id}</option>`)}
-      </datalist>
-      <div class="msg-meta" aria-live="polite">
-        ${loading ? '正在加载模型…' : error ? error + '，可手动输入' :
-          choices.length ? '可选 ' + choices.length + ' 个模型，也可手填 ID' : '暂无候选，可手填模型 ID'}
-        ${refresh && html`<button type="button" class="btn sm" disabled=${loading} onClick=${refresh}>刷新列表</button>`}
-      </div>
-    </div>
-  `;
-}
-
-function MemoryModelPicker({ value, onChange, providerId, brain, available }) {
-  const engine = providerId ? 'native' : brain.engine;
-  const id = providerId || brain.providerId;
-  const url = engine === 'agy' ? '/api/brain/agy-catalog' :
-    id ? '/api/providers/models?id=' + encodeURIComponent(id) : '';
-  const [catalog, setCatalog] = useState(null);
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    if (!url) return;
-    let active = true;
-    setCatalog(null);
-    apiFetch(url + (revision && engine !== 'agy' ? '&refresh=1' : '')).then(data => {
-      if (data.ok === false) throw new Error(data.message || '模型列表加载失败');
-      if (active) setCatalog({ models: engine === 'agy' ? data.models?.items || [] : data.models || [] });
-    }).catch(err => {
-      if (active) setCatalog({ error: err.message, models: [] });
-    });
-    return () => { active = false; };
-  }, [url, revision]);
-  const models = url ? catalog?.models || [] : available;
-  return html`<${MemoryModelField} value=${value} onChange=${onChange} models=${models}
-    placeholder=${providerId ? '选择或填写模型 ID' : '留空跟随 ' + brain.model}
-    loading=${Boolean(url && !catalog)} error=${catalog?.error}
-    refresh=${url ? () => setRevision(r => r + 1) : null} />`;
-}
+export { ModelField as MemoryModelField } from './routing.js';
 
 function contactFields(auto) {
   return {
@@ -200,46 +157,30 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
   const [delegates, setDelegates] = useState([]);
   const [preview, setPreview] = useState(null);
   const delegateLoad = useRef(0);
-  const [agyModels, setAgyModels] = useState([]);
   const [busy, setBusy] = useState(false);
 
   const auto = statusData?.config?.autonomy || {};
   const memCfg = auto.routines?.memory_consolidate || {};
-  const providers = statusData?.config?.providers || [];
   const fgCfg = statusData?.config?.brain?.foreground || { engine: 'native', providerId: '', model: '', reasoningEffort: 'low' };
   const delCfg = statusData?.config?.brain?.delegate || null;
-  const memoryBrain = delCfg?.model ? delCfg : fgCfg;
+  const inherited = delCfg?.model ? delCfg : fgCfg;
+  const memoryBrain = {
+    engine: memCfg.engine || (memCfg.providerId ? 'native' : inherited.engine),
+    providerId: memCfg.providerId || (memCfg.engine ? '' : inherited.providerId),
+    model: memCfg.model || inherited.model,
+    reasoningEffort: memCfg.reasoningEffort || (!memCfg.providerId && !memCfg.engine ? inherited.reasoningEffort : ''),
+  };
 
   const [contact, setContact] = useState(() => contactFields(auto));
 
   const [memEnabled, setMemEnabled] = useState(Boolean(memCfg.enabled));
   const [memTime, setMemTime] = useState(memCfg.time || '04:00');
-  const [memProviderId, setMemProviderId] = useState(memCfg.providerId || '');
-  const [memModel, setMemModel] = useState(memCfg.model || '');
-  const [memEffort, setMemEffort] = useState(memCfg.reasoningEffort || '');
-
-  const [delEnabled, setDelEnabled] = useState(Boolean(delCfg && delCfg.model));
-  const [delEngine, setDelEngine] = useState(delCfg?.engine || 'native');
-  const [delProviderId, setDelProviderId] = useState(delCfg?.providerId || fgCfg.providerId || providers[0]?.id || '');
-  const [delModel, setDelModel] = useState(delCfg?.model || fgCfg.model || '');
-  const [delEffort, setDelEffort] = useState(delCfg?.reasoningEffort || 'medium');
 
   useEffect(() => {
     setContact(contactFields(auto));
     setMemEnabled(Boolean(memCfg.enabled));
     setMemTime(memCfg.time || '04:00');
-    setMemProviderId(memCfg.providerId || '');
-    setMemModel(memCfg.model || '');
-    setMemEffort(memCfg.reasoningEffort || '');
   }, [JSON.stringify(statusData?.config?.autonomy)]);
-
-  useEffect(() => {
-    setDelEnabled(Boolean(delCfg && delCfg.model));
-    setDelEngine(delCfg?.engine || 'native');
-    setDelProviderId(delCfg?.providerId || fgCfg.providerId || providers[0]?.id || '');
-    setDelModel(delCfg?.model || fgCfg.model || '');
-    setDelEffort(delCfg?.reasoningEffort || 'medium');
-  }, [delCfg?.engine, delCfg?.providerId, delCfg?.model, delCfg?.reasoningEffort]);
 
   async function selectDrawing(id) {
     if (!id) return setPreview(null);
@@ -262,42 +203,13 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
         const { items } = await apiFetch('/api/life/delegates?limit=25');
         if (revision === delegateLoad.current) setDelegates(items);
       }
-      if (view === 'rhythm' && delEngine === 'agy') {
-        const agy = await apiFetch('/api/brain/agy-catalog').catch(() => null);
-        setAgyModels(agy?.models?.items || []);
-      }
     } catch (err) { onError(err.message); }
   }
   const life = statusData?.life || {};
   const count = { plans: life.counts?.pendingIntents, thoughts: life.counts?.readyThoughts, delegates: life.counts?.runningDelegates }[view];
   const drawingRevision = view === 'delegates' ? life.runner?.drawingRevision : null;
-  useEffect(() => { loadLists(); }, [view, count, delEngine, drawingRevision]);
+  useEffect(() => { loadLists(); }, [view, count, drawingRevision]);
   useEffect(() => { setPreview(null); }, [view]);
-
-  async function saveDelegateBrain() {
-    setBusy(true);
-    try {
-      await apiFetch('/api/brain/config', {
-        method: 'POST',
-        body: {
-          delegate: delEnabled
-            ? {
-                engine: delEngine,
-                providerId: delEngine === 'agy' ? '' : delProviderId,
-                model: delModel.trim(),
-                reasoningEffort: delEffort,
-              }
-            : null,
-        },
-      });
-      await onRefresh();
-      await loadLists();
-    } catch (err) {
-      onError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function cancelDelegate(id) {
     setBusy(true);
@@ -322,9 +234,6 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
             memory_consolidate: {
               enabled: memEnabled,
               time: memTime.trim(),
-              providerId: memProviderId,
-              model: memModel.trim(),
-              reasoningEffort: memEffort,
             },
           },
         },
@@ -395,59 +304,18 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
     <div class="runtime-wrap">
       <div class="runtime-grid stack">
         ${['timeline','rhythm','desk','review'].includes(view) && html`
-        <${PersonalLife} view=${view} life=${life} providers=${providers} fallback=${effectiveDel} openEval=${openEval} onRefresh=${onRefresh} onError=${onError} />`}
+        <${PersonalLife} view=${view} life=${life} fallback=${inherited} openEval=${openEval} onRefresh=${onRefresh} onError=${onError} />`}
         ${view === 'rhythm' && html`
         <div class="card">
           <h3>日常委派主脑</h3>
           <div class="msg-meta" style="margin-bottom:8px">
-            <span class="pill mono">当前生效：${effectiveDel?.engine || 'native'}/${effectiveDel?.model || '-'}</span>
+            <span class="pill mono">${profileLabel(effectiveDel)}</span>
             <span class="pill ${life.counts?.runningDelegates ? 'warn' : ''}">运行中委派：${life.counts?.runningDelegates ?? 0}</span>
           </div>
 
-          <div style="display:grid;gap:8px">
-            <label class="msg-meta">
-              <input type="checkbox" checked=${delEnabled} onChange=${(e) => setDelEnabled(e.target.checked)} />
-              指定独立的日常委派大脑（不勾选则默认跟随前台 ${fgCfg.engine}/${fgCfg.model}）
-            </label>
-            ${delEnabled
-              ? html`
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                  <label>委派引擎
-                    <select value=${delEngine} onChange=${(e) => setDelEngine(e.target.value)}>
-                      <option value="native">Native（Pi 引擎 · 推荐）</option>
-                      <option value="agy">Antigravity CLI（agy）</option>
-                      <option value="grok">Grok ACP（兼容旧版）</option>
-                    </select>
-                  </label>
-                  ${delEngine !== 'agy'
-                    ? html`
-                      <label>供应商渠道
-                        <select value=${delProviderId} onChange=${(e) => setDelProviderId(e.target.value)}>
-                          ${delEngine === 'grok' ? html`<option value="">Grok 官方默认</option>` : null}
-                          ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
-                        </select>
-                      </label>`
-                    : null}
-                  <label>模型 ID
-                    ${delEngine === 'agy' && agyModels.length
-                      ? html`
-                        <select value=${delModel} onChange=${(e) => setDelModel(e.target.value)}>
-                          ${!agyModels.some((m) => m.id === delModel) && delModel ? html`<option value=${delModel}>${delModel}</option>` : null}
-                          ${agyModels.map((m) => html`<option value=${m.id}>${m.label}</option>`)}
-                        </select>`
-                      : html`<input value=${delModel} onInput=${(e) => setDelModel(e.target.value)} placeholder="例如 gpt-6.3-astra" />`}
-                  </label>
-                  ${delEngine !== 'agy'
-                    ? html`
-                      <label>思考档
-                        <select value=${delEffort} onChange=${(e) => setDelEffort(e.target.value)}>
-                          ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
-                        </select>
-                      </label>`
-                    : null}
-                </div>`
-              : null}
-            <button class="btn primary" disabled=${busy || (delEnabled && !delModel.trim())} onClick=${saveDelegateBrain}>保存委派设置</button>
+          <div class="spread">
+            <a href="#/settings/routing/delegate">配置委派模型和额度 ›</a>
+            <a href="#/settings/routing/drawing">配置绘图渠道 ›</a>
           </div>
         </div>
         <div class="card">
@@ -476,23 +344,10 @@ export function LifePanel({ view, openEval, statusData, onRefresh, onError }) {
             </label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label>每日触发时间 (HH:MM)<input value=${memTime} onInput=${(e) => setMemTime(e.target.value)} /></label>
-              <label>整理渠道
-                <select value=${memProviderId} onChange=${(e) => { setMemProviderId(e.target.value); setMemModel(''); }}>
-                  <option value="">跟随日常委派/前台大脑 (无工具)</option>
-                  ${providers.map((p) => html`<option value=${p.id}>${p.name} (${p.id})</option>`)}
-                </select>
-              </label>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <${MemoryModelPicker} key=${memProviderId || memoryBrain.engine + ':' + memoryBrain.providerId}
-                providerId=${memProviderId} brain=${memoryBrain} value=${memModel} onChange=${setMemModel}
-                available=${statusData?.runtime?.availableModels || []} />
-              <label>思考档
-                <select value=${memEffort} onChange=${(e) => setMemEffort(e.target.value)}>
-                  <option value="">默认</option>
-                  ${['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((ef) => html`<option value=${ef}>${ef}</option>`)}
-                </select>
-              </label>
+            <div class="spread">
+              <small>无工具整理　${profileLabel(memoryBrain)}</small>
+              <a href="#/settings/routing/memory">配置整理模型和额度 ›</a>
             </div>
           </div>
           <button class="btn" disabled=${busy} onClick=${saveLifeConfig}>保存整理设置</button>

@@ -38,6 +38,8 @@ import { buildLifeStatusSnapshot, handleLifeRoutes } from './life-routes.ts';
 import { handleMediaRoutes } from './media-routes.ts';
 import { handleMemoryRoutes } from './memory-routes.ts';
 import { handleQQRoutes, serializeSafeProviders } from './qq-routes.ts';
+import { channelError } from '../runtime/routing-config.ts';
+import { saveRoutingConfig } from './routing-routes.ts';
 import { handleSystemRoutes } from './system-routes.ts';
 import { handleWebSearchRoutes } from './web-search-routes.ts';
 
@@ -362,7 +364,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         const grok = foreground.engine === 'grok';
         const providerId = body.providerId !== undefined
           ? String(body.providerId ?? '').trim().toLowerCase().slice(0, 64)
-          : foreground.providerId || before.providerId;
+          : foreground.providerId;
         const model = String(body.model ?? foreground.model).replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
         let effort = normalizeEffort(body.reasoningEffort, foreground.reasoningEffort);
         if (!model) {
@@ -373,7 +375,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           sendJson(res, 409, { error: '当前回合正在运行，请等待结束或先中止后再切换模型' });
           return;
         }
-        if (before.state === 'starting' || before.engine !== foreground.engine) {
+        if (before.state === 'starting') {
           sendJson(res, 409, { error: '前台引擎正在切换，请刷新后重试' });
           return;
         }
@@ -381,8 +383,13 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           sendJson(res, 400, { error: 'Native 需要选择供应商' });
           return;
         }
-        if (foreground.engine === 'agy' && providerId) {
+        if ((foreground.engine === 'agy' || foreground.engine === 'agy-acp') && providerId) {
           sendJson(res, 400, { error: 'agy 使用 CLI 自带的模型渠道' });
+          return;
+        }
+        const unavailable = channelError(cfg, { ...foreground, providerId });
+        if (unavailable) {
+          sendJson(res, 400, { error: unavailable });
           return;
         }
         let snapshot: ManagedGrokConfigSnapshot | null = null;
@@ -392,6 +399,10 @@ export function createWebServer(deps: WebServerDeps): http.Server {
             const provider = cfg.llmProviders.providers.find((p) => p.id === providerId);
             if (!provider) {
               sendJson(res, 400, { error: `未找到供应商「${providerId}」` });
+              return;
+            }
+            if (provider.enabled === false) {
+              sendJson(res, 400, { error: '供应商已停用' });
               return;
             }
             const meta = await resolveProviderModelMeta(provider, model);
@@ -423,26 +434,23 @@ export function createWebServer(deps: WebServerDeps): http.Server {
         }
 
         const nextProfile = { ...foreground, providerId, model, reasoningEffort: effort };
-        const forceRestart = grok && (snapshot?.changed || providerId !== before.providerId || profileKey !== before.model);
         try {
-          const status = grok
-            ? await deps.runtime.setModel(profileKey, effort, { forceRestart, providerId })
-            : await deps.runtime.switchForegroundBrain(nextProfile);
-          if (
-            grok && providerId &&
-            status.state === 'ready' &&
-            status.availableModels.length > 0 &&
-            !status.availableModels.some((m) => m.id === profileKey)
-          ) {
-            throw new Error(`Grok CLI 重载后未识别模型「${profileKey}」，已回滚 ~/.grok/config.toml`);
-          }
           const nextCfg: CompanionConfig = {
             ...cfg,
             brain: { ...cfg.brain, foreground: nextProfile },
             grok: grok ? { ...cfg.grok, providerId, model, reasoningEffort: effort } : cfg.grok,
           };
-          saveConfig(deps.rootDir, nextCfg);
-          deps.setConfig(nextCfg);
+          const status = await saveRoutingConfig({
+            rootDir: deps.rootDir, getConfig: deps.getConfig, setConfig: deps.setConfig, brainManager: deps.runtime,
+          }, cfg, nextCfg, {
+            change: true, managedModel: grok ? profileKey : undefined,
+            validate(status) {
+              if (grok && providerId && status.state === 'ready' && status.availableModels.length > 0 &&
+                !status.availableModels.some(m => m.id === profileKey)) {
+                throw Error('Grok CLI 重载后未识别模型「' + profileKey + '」，已回滚 ~/.grok/config.toml');
+              }
+            },
+          });
           deps.scheduler?.clearBackoff();
           sendJson(res, 200, {
             ok: true,
@@ -454,11 +462,6 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           });
         } catch (err) {
           if (snapshot) restoreManagedGrokConfig(snapshot);
-          if (before.state === 'ready' && before.model) {
-            try {
-              await deps.runtime.setModel(before.model, before.reasoningEffort, { providerId: before.providerId, forceRestart });
-            } catch {}
-          }
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
         }
         return;

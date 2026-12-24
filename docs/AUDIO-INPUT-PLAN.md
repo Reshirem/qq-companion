@@ -8,6 +8,7 @@
 
 | 供应商和模型 | 实际覆盖 | 结果 |
 | --- | --- | --- |
+| agy ACP · `gemini-4-carbon-low` | 同轮追加 ACP 音频块 | 2026-12-24，公开 JFK 录音通过临时 QQ 缓存、内建 MCP 和真实 agy ACP 前台，正确复述开头。一次取音，零次发送。切到 Native 再切回可恢复会话。仅验证这一条录音。 |
 | DogeAPI · `gpt-6.3-astra` | Responses，工具结果后的独立用户附件 | 2026-12-24，公开录音 `goforward.raw` 转 SILK，在临时 QQ 缓存中通过 Native 前台与内建 MCP 读取一次。模型正确复述英语原文，未调用转写。单条录音不代表完整听辨测试通过。 |
 | Wegoo · `gpt-6.3-astra` | Chat Completions 和 Responses，文字、工具、音频 | 文字和随机工具回执正常，音频均返回 HTTP 400 `input_type_unsupported`。没有切换其他计费分组。 |
 | OpenCode Go · `mimo-v2.6-pro` | Chat Completions，合成中文语音 | 听对一次四位校验码。未做完整验收。 |

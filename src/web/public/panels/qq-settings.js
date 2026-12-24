@@ -43,7 +43,8 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
 
   const qq = statusData?.qq;
   const audio = statusData?.audioInput;
-  const testing = audio?.state === 'testing';
+  const agyAcp = (statusData?.runtime?.engine ?? statusData?.config?.brain?.foreground?.engine) === 'agy-acp';
+  const testing = !agyAcp && audio?.state === 'testing';
   const sched = statusData?.scheduler;
   const backoffActive = Boolean(sched?.consecutiveErrors > 0 && sched?.backoffUntil > nowMs);
 
@@ -346,18 +347,22 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
             <div class="msg-meta">
               角色按需听取语音。${qqDraft.voiceMode === 'local'
                 ? '只把本机转写的文字交给模型，录音留在本机。'
+                : agyAcp ? 'agy ACP 可将原声发送给当前模型及其上游。听取能力由实际使用确认。' + (qqDraft.voiceMode === 'auto'
+                  ? '直传失败或听不清时，可按需补查本机转写。'
+                  : '仅听原声，失败时不自动转写。')
                 : '直传时，同轮每次推理都会把原声发送给当前供应商及其上游，可能多次计费。后续回合可按原消息重听。' + (qqDraft.voiceMode === 'auto'
-                  ? '前台和 Native 委派各用自己的模型。无需先测试。听不清可补查文字，不支持或直传失败时自动回退到本机转写，不切换模型。'
+                  ? '前台和委派各用自己的模型。无需先测试。听不清可补查文字，不支持或直传失败时自动回退到本机转写，不切换模型。'
                   : '需先通过原声测试。模型不支持或听取失败时不转写，也不切换模型。')}
             </div>
             ${audio && html`
               <div class="msg-meta" aria-live="polite">
                 <span class="pill ${audio.decoder ? 'ok' : 'warn'}">SILK 解码${audio.decoder ? '就绪' : '未就绪'}</span>
-                <span class="mono">${audio.provider} · ${audio.model} · ${audio.protocol}</span>
-                <span class="pill ${audio.state === 'passed' ? 'ok' : 'warn'}">原声测试 · ${AUDIO_TEST_STATES[audio.state] || '未验证'}</span>
-                ${audio.testedAt && fmtDateTime(audio.testedAt)}
+                ${agyAcp ? html`<span class="mono">agy ACP · ${statusData.runtime?.model || audio.model} · 通过实际使用确认原声能力</span>`
+                  : html`<span class="mono">${audio.provider} · ${audio.model} · ${audio.protocol}</span>
+                    <span class="pill ${audio.state === 'passed' ? 'ok' : 'warn'}">原声测试 · ${AUDIO_TEST_STATES[audio.state] || '未验证'}</span>
+                    ${audio.testedAt && fmtDateTime(audio.testedAt)}`}
               </div>
-              ${audio.hint && html`<div class="msg-meta">${audio.hint}</div>`}
+              ${!agyAcp && audio.hint && html`<div class="msg-meta">${audio.hint}</div>`}
               ${audio.last && html`<div class="msg-meta">
                 上次听取 · ${audio.last.actor === 'delegate' ? '后台委派' : '前台'}
                 ${audio.last.provider && ' · ' + audio.last.provider} · ${audio.last.outcome} · ${fmtDateTime(audio.last.at)}
@@ -365,12 +370,12 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
                 ${audio.last.bytes != null && ` · ${(audio.last.bytes / 1024).toFixed(1)} KiB`}
                 ${audio.last.latencyMs != null && ` · 模型耗时 ${(audio.last.latencyMs / 1000).toFixed(1)} 秒`}
               </div>`}
-              <div class="topbar-group">
+              ${!agyAcp && html`<div class="topbar-group">
                 <button class="btn" disabled=${busy || testing || !audio.canTest} onClick=${testAudio}>
                   ${testing ? '测试中…' : '测试原声'}
                 </button>
                 <span class="msg-meta">仅发送匿名合成音，最多 33 次模型请求，使用已配额度，预计需 2–4 分钟。测试不改变语音模式。</span>
-              </div>
+              </div>`}
             `}
             <div style="font-size:12px;color:var(--muted);margin-top:4px">提醒触发开关</div>
             <div class="check-row">

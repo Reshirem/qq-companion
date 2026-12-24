@@ -26,6 +26,7 @@ export interface AgyImageOptions {
   signal: AbortSignal;
   timeoutMs: number;
   onProgress?: () => void;
+  onDispatch?: () => void;
 }
 
 interface AgyImageRuntime {
@@ -166,6 +167,7 @@ async function invoke(opts: AgyImageOptions, cwd: string, references: string[], 
   const root = runtime.artifactsRoot ?? path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
   const since = Date.now();
   const child = (runtime.spawnCli ?? spawnCli)(opts.cli || 'agy', args, cwd);
+  opts.onDispatch?.();
   child.stdin.end();
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let session = '';

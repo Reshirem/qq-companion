@@ -953,7 +953,7 @@ export class AttentionScheduler extends EventEmitter {
         this.lastFailureReason = msg.slice(0, 200);
         return false;
       }
-      const isCanceled = msg.toLowerCase().includes('cancel');
+      const isCanceled = (err instanceof Error && err.name === 'AbortError') || msg.toLowerCase().includes('cancel');
       if (!isCanceled) {
         // Requeue P1 strong wakes (explicit @, role name/alias, reply, poke, DM) on transient error/timeout:
         // - If a reply was already sent in the background after this wake arrived, do NOT duplicate.
