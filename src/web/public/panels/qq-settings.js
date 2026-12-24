@@ -332,6 +332,11 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
                 仅本机转写
               </label>
               <label>
+                <input type="radio" name="voiceMode" value="auto" checked=${qqDraft.voiceMode === 'auto'}
+                  onChange=${() => setQqDraft({ ...qqDraft, voiceMode: 'auto' })} />
+                优先直传，失败时本机转写
+              </label>
+              <label>
                 <input type="radio" name="voiceMode" value="direct" checked=${qqDraft.voiceMode === 'direct'}
                   onChange=${() => setQqDraft({ ...qqDraft, voiceMode: 'direct' })} />
                 仅当前模型听原声
@@ -339,7 +344,11 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
               ${audio && audio.mode !== qqDraft.voiceMode && html`<span class="pill warn">保存 QQ 配置后生效</span>`}
             </div>
             <div class="msg-meta">
-              角色按需听取语音。原声模式会将所选录音发送给当前供应商及其上游，可能产生费用。模型不支持或听取失败时不转写，也不切换模型。
+              角色按需听取语音。${qqDraft.voiceMode === 'local'
+                ? '只把本机转写的文字交给模型，录音留在本机。'
+                : '原声会发送给当前供应商及其上游，可能产生费用。' + (qqDraft.voiceMode === 'auto'
+                  ? '前台和 Native 委派各用自己的模型。无需先测试，不支持或直传失败时回退到本机转写，不切换模型。'
+                  : '需先通过原声测试。模型不支持或听取失败时不转写，也不切换模型。')}
             </div>
             ${audio && html`
               <div class="msg-meta" aria-live="polite">
@@ -350,7 +359,8 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
               </div>
               ${audio.hint && html`<div class="msg-meta">${audio.hint}</div>`}
               ${audio.last && html`<div class="msg-meta">
-                上次听取 · ${audio.last.outcome} · ${fmtDateTime(audio.last.at)}
+                上次听取 · ${audio.last.actor === 'delegate' ? '后台委派' : '前台'}
+                ${audio.last.provider && ' · ' + audio.last.provider} · ${audio.last.outcome} · ${fmtDateTime(audio.last.at)}
                 ${audio.last.durationMs != null && ` · ${(audio.last.durationMs / 1000).toFixed(1)} 秒`}
                 ${audio.last.bytes != null && ` · ${(audio.last.bytes / 1024).toFixed(1)} KiB`}
                 ${audio.last.latencyMs != null && ` · 模型耗时 ${(audio.last.latencyMs / 1000).toFixed(1)} 秒`}

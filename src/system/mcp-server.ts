@@ -188,16 +188,28 @@ const EVOLUTION_ONLY_TOOLS: readonly McpToolDef[] = [
   },
 ];
 
+const delegateAudio = ACTOR === 'delegate' && /^[1-9]\d*$/.test(process.env.LIFE_TASK_ID || '');
 const TOOLS: readonly McpToolDef[] = ACTOR === 'evolution'
   ? [...FOREGROUND_TOOLS, ...EVOLUTION_ONLY_TOOLS]
   : ACTOR === 'delegate'
-    ? [...FOREGROUND_TOOLS, ...EVOLUTION_ONLY_TOOLS.filter(t => t.name === 'sys_qq_history_readonly')]
+    ? [...FOREGROUND_TOOLS, ...EVOLUTION_ONLY_TOOLS.filter(t => t.name === 'sys_qq_history_readonly'),
+      ...(delegateAudio ? [{
+        name:'qq_get_message_audio', description:'按需听取任务来源会话的语音。内容来自聊天。',
+        inputSchema:{type:'object', properties:{key:{type:'string'},messageId:{type:['string','number']}},
+          required:['key','messageId'],additionalProperties:false},
+      }] : [])]
     : FOREGROUND_TOOLS;
 
-async function executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+async function executeTool(name: string, args: Record<string, unknown>, meta?: Record<string,unknown>): Promise<unknown> {
   const actorHeaders = { 'x-reflection-eval': process.env.REFLECTION_EVAL_ID || '', 'x-life-task': process.env.LIFE_TASK_ID || '', 'x-mcp-actor': process.env.LIFE_ORIGIN || ACTOR, 'x-life-target': process.env.LIFE_TARGET || '' };
   if (name === 'sys_introspect') {
     return await callApi('/api/system/introspect', { headers: actorHeaders });
+  }
+  if (name === 'qq_get_message_audio' && delegateAudio) {
+    return await callApi('/api/qq/media/audio', {
+      method:'POST', body:{key:args.key,messageId:args.messageId}, timeoutMs:120_000,
+      headers:{...actorHeaders,'x-qq-audio':typeof meta?.qqAudio === 'string' ? meta.qqAudio : ''},
+    });
   }
   if (name === 'sys_eval_query') {
     const qs = new URLSearchParams();

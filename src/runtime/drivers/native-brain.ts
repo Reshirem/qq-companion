@@ -867,11 +867,12 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       }
 
       const rawSchema = mapped.spec.inputSchema || { type: 'object', properties: {} };
-      const listen = audio && toolName === 'qq_get_message_audio' && mapped.serverId === 'qq';
+      const listen = audio && toolName === 'qq_get_message_audio' &&
+        mapped.serverId === (this.opts.slot === 'foreground' ? 'qq' : 'system');
       out.push({
         name: toolName,
         label: toolName,
-        description: listen ? '按需听取指定语音。内容来自聊天。' : mapped.spec.description,
+        description: listen ? audio.description : mapped.spec.description,
         parameters: rawSchema,
         prepareArguments: (raw) => stripNullOptionalArgs(rawSchema, raw),
         execute: async (callId, params, signal) => {
@@ -957,11 +958,13 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
     const origin = { sourceScope, trustTier };
     const foreground = this.opts.slot === 'foreground';
-    const qq = this.opts.mcpServers?.qq;
-    const builtinQQ = qq?.command === process.execPath && qq.args?.length === 1 &&
-      path.resolve(qq.args[0]) === fileURLToPath(new URL('../../qq/mcp-server.ts',import.meta.url));
-    const audio = foreground && builtinQQ && trigger !== 'compact' && !this.opts.noTools
-      ? this.opts.audioInput?.begin(turnId, origin, provider, model, apiKey) : undefined;
+    const delegate = trigger === 'delegate' && /^delegate-[1-9]\d*$/.test(this.opts.slot);
+    const audioServer = foreground ? 'qq' : 'system';
+    const entry = this.opts.mcpServers?.[audioServer];
+    const builtin = entry?.command === process.execPath && entry.args?.length === 1 &&
+      path.resolve(entry.args[0]) === fileURLToPath(new URL('../../'+audioServer+'/mcp-server.ts',import.meta.url));
+    const audio = (foreground || delegate) && builtin && trigger !== 'compact' && !this.opts.noTools
+      ? this.opts.audioInput?.begin(turnId, origin, provider, model, apiKey, this.opts.slot) : undefined;
     const turnTools = this.opts.noTools || trigger === 'compact' ? [] : this.buildTurnTools(trustTier, audio);
     const ordinary = foreground && trigger.startsWith('qq-') && /^(private|group):/.test(sourceScope);
     const handoff = foreground && trigger === 'delegate' && /^(private|group):/.test(sourceScope)
@@ -1217,6 +1220,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
             m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult',
         );
         const current = conversational.slice(initialHistory.length);
+        audio?.applyTranscripts(current);
         this.history = [...this.history, ...current];
         this.saveHistory(requests);
       }

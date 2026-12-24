@@ -273,24 +273,44 @@ export async function handleMediaRoutes(
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/media/audio') {
-      const { actor, sourceScope, trustTier } = resolveRequestTrust(req,ctx.scheduler);
       const body = await ctx.readJsonBody(req);
+      const { actor, sourceScope, trustTier, parentTaskId } = resolveRequestTrust(req,ctx.scheduler);
       const key = String(body.key ?? '');
-      if (!['foreground','webui'].includes(actor) || (trustTier === 'external' && key !== sourceScope)) {
+      const delegate = actor === 'delegate' && Number.isSafeInteger(parentTaskId) && parentTaskId > 0;
+      if ((!delegate && !['foreground','webui'].includes(actor)) ||
+          (trustTier === 'external' && (!sourceScope || key !== sourceScope))) {
         ctx.sendJson(res,403,{error:'仅可听取来源会话语音'});
         return true;
       }
       const params = {key,messageId:String(body.messageId ?? '')};
       const id = String(req.headers['x-qq-audio'] || '');
-      if (id || (actor === 'foreground' && ctx.getConfig().qq.voiceMode === 'direct')) {
-        if (actor !== 'foreground' || !id || !ctx.audioInput) {
+      const mode = ctx.getConfig().qq.voiceMode;
+      const currentSource = () => {
+        const source = resolveRequestTrust(req,ctx.scheduler);
+        if (delegate) {
+          const task = ctx.lifeStore?.getDelegateTask(parentTaskId);
+          if (!task || task.status !== 'running' || task.trustOrigin !== trustTier || task.sourceScope !== sourceScope ||
+              (ctx.lifeRunner && ctx.lifeRunner.taskPhase(parentTaskId) !== 'running')) throw Error('语音委派已失效');
+        }
+        if (source.actor!==actor || source.sourceScope!==sourceScope || source.trustTier!==trustTier ||
+            ctx.getConfig().qq.voiceMode!==mode) throw Error('语音请求来源或模式已变化');
+        return source;
+      };
+      try { currentSource(); } catch {
+        ctx.sendJson(res,403,{error:'语音请求已失效'});
+        return true;
+      }
+      if (id || ((actor === 'foreground' || delegate) && mode === 'direct')) {
+        if ((!delegate && actor !== 'foreground') || !id || !ctx.audioInput) {
           ctx.sendJson(res,403,{error:'当前客户端不支持原声交接'});
           return true;
         }
-        const data = await ctx.audioInput.receive(id, params, () => resolveRequestTrust(req,ctx.scheduler), ctx.mediaService);
+        const data = await ctx.audioInput.receive(id, params, currentSource, ctx.mediaService);
         ctx.sendJson(res,200,data);
       } else {
-        ctx.sendJson(res,200,await ctx.mediaService.getMessageAudio(params));
+        const data = await ctx.mediaService.getMessageAudio(params);
+        currentSource();
+        ctx.sendJson(res,200,data);
       }
       return true;
     }

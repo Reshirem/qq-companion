@@ -136,6 +136,18 @@ test('the console tests the actual attachment, retaining blind comparisons for a
   assert.equal((await fake('chat','miscount','mimo-v2.6-flash','console').run()).result,'count-failed');
 });
 
+test('Responses 控制台用与 Native 一致的用户附件和近静音说明',async()=>{
+  const {run,requests}=fake('responses-attachment','','','console');
+  assert.equal((await run()).result,'passed');
+  const annotated=requests.filter(r=>r.body.includes('接近数字静音'));
+  assert.equal(annotated.length,1);
+  const items=JSON.parse(annotated[0].body).input;
+  assert.equal(items.at(-2).type,'function_call_output');
+  assert.equal(items.at(-1).role,'user');
+  assert.equal(items.at(-1).content[0].type,'input_text');
+  assert.match(items.at(-1).content[1].audio_url,/^data:audio\/wav;base64,UklGR/);
+});
+
 for (const model of ['mimo-v2.6-flash', 'mimo-v2.6-pro']) {
   test('OpenCode Go ' + model + ' uses the configured catalog, independent sessions and WAV data URLs', async () => {
     const { run, requests } = fake('chat', '', model);

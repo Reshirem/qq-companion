@@ -41,6 +41,9 @@ test('旧版 QQ 配置使用本机转写，控制台切换原声后部分更新�
   assert.equal(await save({ sendDelayPerCharMs: 31 }), 200);
   assert.equal(persisted().voiceMode, 'direct');
   assert.equal(persisted().sendDelayPerCharMs, 31);
+  assert.equal(await save({ voiceMode: 'auto' }), 200);
+  assert.equal(persisted().voiceMode, 'auto');
+  assert.equal(await save({ voiceMode: 'auto' }, 'foreground'), 403);
   assert.equal(await save({ voiceMode: 'local' }), 200);
   assert.equal(persisted().voiceMode, 'local');
   fs.writeFileSync(file, JSON.stringify({ qq: { voiceMode: 'unknown' } }));
@@ -125,11 +128,17 @@ test('QQ 设置面板按需测试匿名音频，切换模式单独保存，刷�
   const radios = () => root.all.filter(el => el.type === 'radio');
   const button = (label: string) => root.all.find(el => el.localName === 'button' && el.text.includes(label))!;
   await show('unverified');
-  assert.deepEqual(radios().map(el => [el.value, el.checked]), [['local', true], ['direct', false]]);
+  assert.deepEqual(radios().map(el => [el.value, el.checked]), [['local', true], ['auto', false], ['direct', false]]);
   assert.match(root.text, /Paraformer.*SILK.*opencode-go.*mimo-v2\.6-flash.*chat.*模型已响应/s);
   assert.equal(requests.length, 0);
   await radios()[1].fire('change');
-  assert.deepEqual(radios().map(el => el.checked), [false, true]);
+  assert.deepEqual(radios().map(el => el.checked), [false, true, false]);
+  assert.match(root.text, /优先直传.*回退到本机转写/s);
+  await button('保存并应用 QQ 配置').fire('click');
+  assert.equal(requests.shift()?.body.voiceMode, 'auto');
+  refreshes = 0;
+  await radios()[2].fire('change');
+  assert.deepEqual(radios().map(el => el.checked), [false, false, true]);
   assert.match(root.text, /按需.*供应商.*不转写.*不切换模型/s);
   await button('测试原声').fire('click');
   assert.deepEqual([...requests], [{ url: '/api/qq/audio-test', method: 'POST', body: {} }]);
@@ -147,7 +156,7 @@ test('QQ 设置面板按需测试匿名音频，切换模式单独保存，刷�
   assert.equal(requests[1].url, '/api/qq/config');
   assert.equal(requests[1].body.voiceMode, 'direct');
   await show('unsupported', 'direct');
-  assert.deepEqual(radios().map(el => el.checked), [false, true]);
+  assert.deepEqual(radios().map(el => el.checked), [false, false, true]);
   assert.equal(button('测试原声').disabled, true);
   await button('测试原声').fire('click');
   assert.equal(requests.length, 2);

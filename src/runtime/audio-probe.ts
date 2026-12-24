@@ -92,9 +92,9 @@ function attach(payload: unknown, route: AudioRoute, data: string, call?: ToolCa
     last.content = [...(Array.isArray(last.content) ? last.content : [{ type: chat ? 'text' : 'input_text', text: last.content }]), audio];
   } else if (route === 'responses') {
     last.output = [{ type: 'input_text', text: '匿名测试录音' }, audio];
-  } else if (runtimeAttachment && chat) {
+  } else if (runtimeAttachment) {
     const wav = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64');
-    rows.push({ role:'user', content:audioAttachment(wav, 'listen 返回的匿名录音') });
+    rows.push({ role:'user', content:audioAttachment(wav, 'listen 返回的匿名录音', !chat) });
   } else {
     rows.push({ role: 'user', content: [{ type: chat ? 'text' : 'input_text', text: 'listen 返回的匿名录音' }, audio] });
   }

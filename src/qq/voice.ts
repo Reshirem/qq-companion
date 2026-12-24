@@ -46,9 +46,10 @@ export async function readVoice(root: string, item: { file?: string; md5?: strin
   } finally { await handle.close(); }
 }
 
-export function transcribeVoice([command,...args]: string[], bytes: Buffer) {
+export function transcribeVoice([command,...args]: string[], bytes: Buffer, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   return new Promise<string>((resolve,reject) => {
-    const child = execFile(command,args,{windowsHide:true,timeout:90_000,maxBuffer:64*1024,encoding:'utf8'},(error,out)=>{
+    const child = execFile(command,args,{windowsHide:true,signal,timeout:90_000,maxBuffer:64*1024,encoding:'utf8'},(error,out)=>{
       if (error || !out.trim()) reject(Error('本机语音转写失败，请检查命令、模型及音频格式'));
       else resolve(out.trim());
     });

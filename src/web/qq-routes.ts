@@ -118,7 +118,8 @@ export async function handleQQRoutes(
 
   if (pathname.startsWith('/api/qq/')) {
     const { actor, trustTier, sourceScope } = resolveRequestTrust(req, ctx.scheduler);
-    if (!['foreground', 'webui'].includes(actor) && pathname !== '/api/qq/history-readonly') {
+    const delegateAudio = actor === 'delegate' && req.method === 'POST' && pathname === '/api/qq/media/audio';
+    if (!['foreground', 'webui'].includes(actor) && pathname !== '/api/qq/history-readonly' && !delegateAudio) {
       ctx.sendJson(res, 403, { error: '后台只可无痕查阅 QQ' });
       return true;
     }
@@ -140,8 +141,8 @@ export async function handleQQRoutes(
           ctx.sendJson(res, 403, { error: '仅控制台可设置语音模式' });
           return true;
         }
-        if (body.voiceMode !== 'local' && body.voiceMode !== 'direct') {
-          ctx.sendJson(res, 400, { error: 'voiceMode 仅支持 local 或 direct' });
+        if (body.voiceMode !== 'local' && body.voiceMode !== 'auto' && body.voiceMode !== 'direct') {
+          ctx.sendJson(res, 400, { error: 'voiceMode 仅支持 local、auto 或 direct' });
           return true;
         }
         voiceMode = body.voiceMode;

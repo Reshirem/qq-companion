@@ -7,6 +7,27 @@ import { loadConfig } from '../src/config.ts';
 import { AudioInput } from '../src/runtime/audio-input.ts';
 import { handleMediaRoutes } from '../src/web/media-routes.ts';
 
+test('Responses 支持测试独立的用户音频附件，自动模式不会把未验证的模型标成通过', async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audio-responses-'));
+  t.after(() => fs.rmSync(rootDir, { recursive:true, force:true }));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.voiceMode='auto';
+  cfg.llmProviders.providers = [{id:'test',name:'test',apiKey:'sample',apiKeyEnv:'',preset:'custom',
+    baseUrl:'https://mock.invalid/v1',systemOneUrl:'',wireApi:'openai-responses'}];
+  cfg.brain.foreground = {engine:'native',providerId:'test',model:'gpt-6.3-astra',reasoningEffort:'low'};
+  let route;
+  const input = new AudioInput({rootDir,getConfig:()=>cfg,getAccount:()=>'12345',runProbe:async target=>{
+    route=target.route;
+    return 'passed';
+  }});
+  assert.equal(input.status().protocol,'Responses');
+  assert.equal(input.status().state,'unverified');
+  assert.equal(input.status().canTest,true);
+  await input.test();
+  assert.equal(route,'responses-attachment');
+  assert.equal(input.status().state,'passed');
+});
+
 test('only the console can start one synthetic test, tied to current provider, credentials, address, protocol and model', async t => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'audio-test-'));
   t.after(() => fs.rmSync(rootDir, { recursive:true, force:true }));

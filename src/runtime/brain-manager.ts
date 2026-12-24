@@ -268,6 +268,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         rootDir: this.opts.rootDir,
         slot: params.slot,
         noTools: params.guardMode === 'no_tools',
+        audioInput: this.opts.audioInput,
         workspaceDir: cwd,
         getProvider: (pid) => this.opts.getConfig().llmProviders.providers.find((p) => p.id === pid),
         providerId: params.profile.providerId || cfg.llmProviders.providers[0]?.id || '',

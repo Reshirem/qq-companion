@@ -9,19 +9,29 @@ import { AudioInput } from '../../src/runtime/audio-input.ts';
 import { NativeApiBrain } from '../../src/runtime/drivers/native-brain.ts';
 import { EvalStore } from '../../src/runtime/eval-store.ts';
 import { handleMediaRoutes } from '../../src/web/media-routes.ts';
+import { handleQQRoutes } from '../../src/web/qq-routes.ts';
 
 // A loopback-only stand-in for QQ. No client, account DB, role or send transport.
 export async function audioFixture(opts: {
   provider:LlmProviderConfig; model:string; fetchImpl:typeof fetch;
   runProbe?: () => Promise<string>; decoderRoot?:string; effort?:ReasoningEffort;
+  mode?: 'local' | 'direct' | 'auto'; taskId?:number;
+  shared?: { cfg:ReturnType<typeof loadConfig>; input:AudioInput };
+  groupId?:string;
 }) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(),'qq-audio-'));
-  const cfg = loadConfig(rootDir);
-  cfg.qq.voiceMode = 'direct';
-  cfg.brain.foreground = {engine:'native',providerId:opts.provider.id,model:opts.model,reasoningEffort:opts.effort ?? 'low'};
-  cfg.llmProviders.providers = [opts.provider];
-  const key = 'group:50001';
+  const cfg = opts.shared?.cfg ?? loadConfig(rootDir);
+  const profile = {engine:'native' as const,providerId:opts.provider.id,model:opts.model,reasoningEffort:opts.effort ?? 'low'};
+  if (!opts.shared) {
+    cfg.qq.voiceMode = opts.mode ?? 'direct';
+    cfg.brain.foreground = profile;
+    cfg.llmProviders.providers = [opts.provider];
+  } else cfg.llmProviders.providers.push(opts.provider);
+  if (opts.taskId) cfg.brain.delegate = { ...profile };
+  const groupId = opts.groupId ?? '50001';
+  const key = 'group:'+groupId;
   const channel = { scope:key, recalled:false, account:'10001', reads:0, connected:true };
+  const task = {id:opts.taskId, sourceScope:key, trustOrigin:'external', status:'running',model:opts.model};
   const refs = new Map<string,string>();
   function put(id:string, data:Buffer) {
     const md5 = createHash('md5').update(data).digest('hex');
@@ -34,14 +44,14 @@ export async function audioFixture(opts: {
     call:async()=>{throw Error('未命中合成语音');},
     read:async (_:string,{anchor}:{anchor:string})=>{
       channel.reads++;
-      return [{ self_id:channel.account, message_id:anchor, group_id:'50001',
+      return [{ self_id:channel.account, message_id:anchor, group_id:groupId,
         message:[{type:'record',data:{md5:refs.get(anchor)}}] }];
     },
   };
   const qq = { mediaRoot:rootDir, getMediaBridge:()=>({...bridge,account:channel.account,closed:!channel.connected}) };
   const getAccount = () => channel.account;
   const getConfig = () => cfg;
-  const input = new AudioInput({rootDir, getConfig, getAccount, runProbe:opts.runProbe});
+  const input = opts.shared?.input ?? new AudioInput({rootDir, getConfig, getAccount, runProbe:opts.runProbe});
   const service = new QQMediaService({rootDir:opts.decoderRoot ?? rootDir, marketStickers:{}, channel:{
     isRecalled:()=>channel.recalled,
     getMediaHost:()=>({getNativeQQ:()=>qq, getAccount, isAllowed:()=>true,
@@ -73,9 +83,13 @@ export async function audioFixture(opts: {
       ]});
       if (url.pathname !== '/api/qq/media/audio') return respond(res,404,{error:'模拟端没有该接口'});
       if (req.headers['x-qq-audio']) nonces.push(String(req.headers['x-qq-audio']));
+      const scheduler = {getActiveSourceScope:()=>opts.taskId?'group:59999':channel.scope,getActiveTrustTier:()=>'external'} as never;
+      if (await handleQQRoutes(req,res,url,{rootDir, getConfig, setConfig:()=>{}, scheduler, qqChannel:{} as never,
+          readJsonBody, sendJson:respond} as never)) return;
       const handled = await handleMediaRoutes(req,res,url,{
         audioInput:input, getConfig, readJsonBody, sendJson:respond, mediaService:service, marketStickers:{} as never,
-        scheduler:{getActiveSourceScope:()=>channel.scope,getActiveTrustTier:()=>'external'} as never,
+        scheduler,lifeStore:{getDelegateTask:(id:number)=>id===task.id ? task : null} as never,
+        lifeRunner:{taskPhase:()=>task.status} as never,
       });
       if (!handled) respond(res,404,{error:'模拟端没有该接口'});
     } catch (e) { respond(res,400,{error:(e as Error).message}); }
@@ -84,13 +98,16 @@ export async function audioFixture(opts: {
   const address = server.address();
   if (!address || typeof address === 'string') throw Error('模拟端启动失败');
   const port = address.port;
+  const serverId = opts.taskId ? 'system' : 'qq';
   const brain = new NativeApiBrain({
-    rootDir, slot:'foreground', systemPrompt:'匿名听音测试，只使用给出的合成场景。', roleName:'测试',
+    rootDir, slot:opts.taskId ? 'delegate-'+opts.taskId : 'foreground', systemPrompt:'匿名听音测试，只使用给出的合成场景。', roleName:'测试',
     coreBytes:0,roleBytes:0,coreOverBudget:false,evalStore,fetchImpl:opts.fetchImpl,
-    model:opts.model,providerId:opts.provider.id,getProvider:()=>cfg.llmProviders.providers[0],
-    reasoningEffort:cfg.brain.foreground.reasoningEffort,audioInput:input,maxSteps:6,
-    mcpServers:{qq:{command:process.execPath,args:[path.resolve('src/qq/mcp-server.ts')],
-      env:{QQ_COMPANION_ROOT:rootDir, QQ_COMPANION_PORT:String(port)}}},
+    model:opts.model,providerId:opts.provider.id,getProvider:id=>cfg.llmProviders.providers.find(p=>p.id===id),
+    reasoningEffort:profile.reasoningEffort,audioInput:input,maxSteps:6,
+    mcpServers:{[serverId]:{command:process.execPath,args:[path.resolve('src/'+serverId+'/mcp-server.ts')],
+      env:{QQ_COMPANION_ROOT:rootDir, QQ_COMPANION_PORT:String(port), ...(opts.taskId ? {
+        SYSTEM_MCP_ACTOR:'delegate', LIFE_TASK_ID:String(opts.taskId), LIFE_TARGET:key, LIFE_ORIGIN:'external',
+      } : {})}}},
   });
   for (const name of ['tool_call','tool_update','turn_start','turn_end','text_delta','thought_delta']) {
     brain.on(name, event => events.push(event));
@@ -103,6 +120,6 @@ export async function audioFixture(opts: {
     fs.rmSync(rootDir,{recursive:true,force:true,maxRetries:3});
   }
   try { await brain.start(); } catch (e) { close(); throw e; }
-  return { rootDir, port, cfg, key, channel, sent, events, nonces, input, brain, put, close,
-    send:(prompt = '按需听语音') => brain.sendPrompt(prompt,{trigger:'qq-p1',sourceScope:key,trustTier:'external'}) };
+  return { rootDir, port, cfg, key, channel, task, sent, events, nonces, input, brain, put, close,
+    send:(prompt = '按需听语音') => brain.sendPrompt(prompt,{trigger:opts.taskId?'delegate':'qq-p1',sourceScope:key,trustTier:'external'}) };
 }

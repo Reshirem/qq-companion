@@ -518,11 +518,29 @@ export class QQMediaService {
     return { key, messageId:'id:' + id, bytes, verify };
   }
 
-  async getMessageWav(params: {key:string; messageId:string | number}, account: string, signal?: AbortSignal) {
+  // Keep the verified source private so a rejected upload can use the same bytes for ASR.
+  async prepareVoice(params: {key:string; messageId:string | number}, account: string, signal?: AbortSignal) {
     const { key, messageId, bytes, verify } = await this.loadVoice(params, account, signal);
-    const wav = await decodeQQVoice(this.rootDir ?? process.cwd(), bytes, signal);
-    verify();
-    return { key, messageId, wav, verify };
+    return {
+      key, messageId, verify,
+      decode: async () => {
+        verify();
+        const wav = await decodeQQVoice(this.rootDir ?? process.cwd(), bytes, signal);
+        verify();
+        return wav;
+      },
+      transcribe: async () => {
+        verify();
+        const text = await transcribeVoice(voiceCommand(this.rootDir), bytes, signal);
+        verify();
+        return text;
+      },
+    };
+  }
+
+  async getMessageWav(params: {key:string; messageId:string | number}, account: string, signal?: AbortSignal) {
+    const source = await this.prepareVoice(params,account,signal);
+    return { key:source.key, messageId:source.messageId, wav:await source.decode(), verify:source.verify };
   }
 
   async getMessageAudio({key, messageId}: {key:string; messageId:string | number}) {
