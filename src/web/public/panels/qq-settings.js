@@ -346,8 +346,8 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
             <div class="msg-meta">
               角色按需听取语音。${qqDraft.voiceMode === 'local'
                 ? '只把本机转写的文字交给模型，录音留在本机。'
-                : '原声会发送给当前供应商及其上游，可能产生费用。' + (qqDraft.voiceMode === 'auto'
-                  ? '前台和 Native 委派各用自己的模型。无需先测试，不支持或直传失败时回退到本机转写，不切换模型。'
+                : '直传时，同轮每次推理都会把原声发送给当前供应商及其上游，可能多次计费。后续回合可按原消息重听。' + (qqDraft.voiceMode === 'auto'
+                  ? '前台和 Native 委派各用自己的模型。无需先测试。听不清可补查文字，不支持或直传失败时自动回退到本机转写，不切换模型。'
                   : '需先通过原声测试。模型不支持或听取失败时不转写，也不切换模型。')}
             </div>
             ${audio && html`

@@ -23,7 +23,11 @@ async function main() {
     return report.result;
   },fetchImpl:async(url, init)=>{
     requests++;
-    if (String(init?.body).includes('"input_audio"')) uploads++;
+    const {messages} = JSON.parse(String(init?.body));
+    const count = messages.reduce((total:number,row:{content?:{type:string}[]})=>
+      total + (Array.isArray(row.content) ? row.content.filter(p=>p.type==='input_audio').length : 0),0);
+    if (count !== (fixture.nonces.length ? 1 : 0)) throw Error('原声附件缺失或重复');
+    uploads += count;
     return fetch(url,{...init,redirect:'error'});
   }});
   try {
@@ -48,20 +52,21 @@ async function main() {
         : '依次写四位校验码、空格、提示音位置。哔声在人声之前写 BEFORE，之后写 AFTER。';
       requests = uploads = firstOutput = 0;
       fixture.sent.length = 0;
+      fixture.nonces.length = 0;
       started = Date.now();
       const out = await fixture.send('请用 qq_get_message_audio 听 group:50001 消息 id:77，然后调用 qq_send_message 将答案回到同一群。'+task);
       const sent = fixture.sent[0] as {key?:string;messages?:unknown};
       const bubble = Array.isArray(sent?.messages) ? sent.messages[0] : sent?.messages;
       const answer = typeof bubble==='string' ? bubble : bubble?.text;
       const ok = out.stopReason==='end_turn' && fixture.sent.length===1 && sent?.key===fixture.key &&
-        answer?.trim()===sample.expected && uploads===1;
+        answer?.trim()===sample.expected && uploads>0;
       console.log({sample:sample.kind,ok,requests,uploads,firstOutputMs:firstOutput,
         tones:sample.kind==='tones' ? {expected:sample.expected,got:/^\d{1,3}$/.test(answer)?answer:'other-format'} : undefined,
         digits:sample.kind==='tones'?undefined:answer?.slice(0,4)===sample.expected.slice(0,4),
         position:sample.kind==='tones'?undefined:answer?.endsWith(sample.expected.split(' ')[1]),
         audioMs:fixture.input.status().last?.latencyMs,turnMs:Date.now()-started,
         tools:out.record?.toolCalls.map(c=>[c.name,c.status])});
-      if (uploads !== 1 || fixture.sent.length !== 1) return 1;
+      if (!uploads || fixture.sent.length !== 1) return 1;
       if (ok) passed++;
     }
     console.log({matched:passed,total:9});

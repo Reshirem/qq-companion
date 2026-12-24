@@ -134,12 +134,14 @@ test('QQ 设置面板按需测试匿名音频，切换模式单独保存，刷�
   await radios()[1].fire('change');
   assert.deepEqual(radios().map(el => el.checked), [false, true, false]);
   assert.match(root.text, /优先直传.*回退到本机转写/s);
+  assert.match(root.text, /同轮.*多次计费.*重听.*听不清可补查文字/s);
   await button('保存并应用 QQ 配置').fire('click');
   assert.equal(requests.shift()?.body.voiceMode, 'auto');
   refreshes = 0;
   await radios()[2].fire('change');
   assert.deepEqual(radios().map(el => el.checked), [false, false, true]);
   assert.match(root.text, /按需.*供应商.*不转写.*不切换模型/s);
+  assert.doesNotMatch(root.text, /补查文字/);
   await button('测试原声').fire('click');
   assert.deepEqual([...requests], [{ url: '/api/qq/audio-test', method: 'POST', body: {} }]);
   assert.equal(refreshes, 1);

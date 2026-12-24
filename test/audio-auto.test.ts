@@ -24,11 +24,11 @@ function reply(chat:boolean, ...calls:Call[]) {
     {headers:{'content-type':'text/event-stream'}});
 }
 
-async function setup(t:TestContext,{chat=false,taskId=0,model=chat?'mimo-v2.6-flash':'gpt-6.3-astra',mode='auto'}:
-  {chat?:boolean;taskId?:number;model?:string;mode?:'auto'|'direct'|'local'}={}) {
+async function setup(t:TestContext,{chat=false,taskId=0,model=chat?'mimo-v2.6-flash':'gpt-6.3-astra',mode='auto',withSystem=false}:
+  {chat?:boolean;taskId?:number;model?:string;mode?:'auto'|'direct'|'local';withSystem?:boolean}={}) {
   const requests:string[]=[];
   const responses: Array<Response | ((init?:RequestInit)=>Promise<Response>)> = [];
-  const fixture=await audioFixture({mode,model,taskId,provider:{
+  const fixture=await audioFixture({mode,model,taskId,withSystem,provider:{
     id:'anon',name:'anon',apiKey:'sample',apiKeyEnv:'',baseUrl:'https://mock.invalid/v1',systemOneUrl:'',
     preset:'custom',wireApi:chat?'openai-completions':'openai-responses',
   }, runProbe:async()=>'passed', fetchImpl:async(_url,init)=>{
@@ -51,10 +51,161 @@ async function setup(t:TestContext,{chat=false,taskId=0,model=chat?'mimo-v2.6-fl
     count:()=>fs.existsSync(marker)?fs.readFileSync(marker,'utf8').length:0};
 }
 
-for (const taskId of [0,42]) test('优先直传 Responses 单独附原声，保留工具回执，后续不重发 '+(taskId?'委派':'前台'),async t=>{
-  const f=await setup(t,{taskId});
-  f.responses.push(f.reply(listen()),f.reply(),f.reply());
+const inspect = (taskId=0,id='call_check') => ({id,name:taskId?'sys_introspect':'qq_status',args:{}});
+function attachments(body:string) {
+  return JSON.parse(body).input.flatMap((row:{content?:{type:string;audio_url?:string}[]})=>
+    Array.isArray(row.content) ? row.content.filter(p=>p.type==='input_audio').map(p=>p.audio_url) : []);
+}
+const audioUrl = (bytes:Buffer) => 'data:audio/wav;base64,'+bytes.toString('base64');
+const transcribe = (id:string,messageId='id:77',scope=key) =>
+  ({...listen(id),args:{key:scope,messageId,transcribe:true}});
+function audioTool(body:string) {
+  const parsed=JSON.parse(body);
+  const tools=[...(parsed.tools ?? []),...(parsed.input ?? []).flatMap((row:{tools?:unknown[]})=>row.tools ?? [])];
+  return tools.map(t=>t.function ?? t).findLast(t=>t.name==='qq_get_message_audio');
+}
+
+for (const {chat,taskId} of [{chat:false,taskId:0},{chat:true,taskId:0},{chat:false,taskId:51}]) {
+  test('收到原声后才显示同一工具的补查选项，按原消息取转写 · '+(taskId?'委派':chat?'Chat':'Responses'),async t=>{
+    const f=await setup(t,{chat,taskId});
+    f.responses.push(f.reply({...listen(),args:{key,messageId:'seq:77'}}),f.reply(inspect(taskId)),
+      f.reply(transcribe('asr')),f.reply(),f.reply());
+    const result=await f.send();
+    assert.deepEqual(result.record?.toolCalls.map(c=>c.status),['done','done','done']);
+    assert.equal(f.count(),1);
+    assert.equal(f.channel.reads,1);
+    assert.equal(new Set(f.nonces).size,2);
+    assert.equal(audioTool(f.requests[0]).parameters.properties.transcribe,undefined);
+    assert.doesNotMatch(audioTool(f.requests[0]).description,/转写|transcribe/);
+    for (const request of f.requests.slice(1,3)) {
+      assert.ok(audioTool(request).parameters.properties.transcribe);
+      assert.match(request,/qq_get_message_audio.{0,48}transcribe=true/);
+      assert.match(request,/input_audio/);
+      assert.doesNotMatch(request,/匿名转写/);
+    }
+    assert.match(f.requests[3],/本机补充转写.*匿名转写/);
+    assert.match(f.requests[3],/input_audio/);
+    assert.equal(audioTool(f.requests[3]).parameters.properties.transcribe,undefined);
+    assert.doesNotMatch(f.requests[3],/transcribe=true/);
+    assert.match(f.input.status().last?.outcome??'',/原声.*补充转写/);
+    await f.send('下一轮');
+    assert.equal(audioTool(f.requests[4]).parameters.properties.transcribe,undefined);
+    assert.doesNotMatch(f.requests[4]+JSON.stringify(f.events),/data:audio|UklGR|transcribe=true/);
+  });
+}
+
+test('补查只使用本轮已听到的录音，不能跳过原声读取其他消息或场合',async t=>{
+  const f=await setup(t);
+  f.put('78',wav);
+  f.responses.push(f.reply(listen()),f.reply(transcribe('new','id:78'),transcribe('other','id:77','group:59999')),f.reply());
+  const out=await f.send();
+  assert.deepEqual(out.record?.toolCalls.map(c=>c.status),['done','failed','failed']);
+  assert.match(f.requests[2],/先.*qq_get_message_audio/);
+  assert.match(f.requests[2],/来源会话/);
+  assert.equal(f.channel.reads,1);
+  assert.equal(f.count(),0);
+  assert.deepEqual(attachments(f.requests[2]),[audioUrl(wav)]);
+});
+
+test('补查遇到临时直传故障，已取得的转写可复用，后续步骤不再自动上传',async t=>{
+  const f=await setup(t);
+  f.responses.push(f.reply(listen()),f.reply(transcribe('asr')),Response.json({error:{code:'busy'}},{status:503}),
+    f.reply(inspect()),f.reply());
   assert.equal((await f.send()).stopReason,'end_turn');
+  assert.equal(f.channel.reads,1);
+  assert.equal(f.count(),1);
+  assert.match(f.requests[2],/匿名转写/);
+  for (const request of f.requests.slice(3)) {
+    assert.match(request,/本机转写.*匿名转写/);
+    assert.doesNotMatch(request,/input_audio|UklGR|持续附带原声|本机补充转写/);
+    assert.equal(audioTool(request).parameters.properties.transcribe,undefined);
+  }
+});
+
+test('补查失败时仍可听原声，不泄露本机错误，也不会自动重试转写',async t=>{
+  const f=await setup(t);
+  process.env.QQ_VOICE_COMMAND=JSON.stringify([process.execPath,'-e',
+    'require("node:fs").appendFileSync(process.argv[1],"1"); console.error("mock-private"); process.exit(1)',
+    path.join(f.rootDir,'asr-count')]);
+  f.responses.push(f.reply(listen()),f.reply(transcribe('asr')),f.reply(inspect()),f.reply());
+  const out=await f.send();
+  assert.deepEqual(out.record?.toolCalls.map(c=>c.status),['done','failed','done']);
+  assert.equal(f.channel.reads,1);
+  assert.equal(f.count(),1);
+  for (const request of f.requests.slice(2)) {
+    assert.deepEqual(attachments(request),[audioUrl(wav)]);
+    assert.match(request,/补充转写失败.*原声仍/);
+    assert.doesNotMatch(request,/mock-private|transcribe=true/);
+    assert.equal(audioTool(request).parameters.properties.transcribe,undefined);
+  }
+  assert.match(f.input.status().last?.outcome??'',/原声.*补充转写失败/);
+});
+
+test('补查多条原声只识别选中的那条，重查沿用已有文字',async t=>{
+  const f=await setup(t);
+  const other=pcmToWav(Buffer.alloc(6000,26));
+  f.put('78',other);
+  f.responses.push(f.reply(listen(),{...listen('second'),args:{key,messageId:'id:78'}}),
+    f.reply(transcribe('check','id:78')),f.reply(transcribe('repeat','id:78')),f.reply());
+  const out=await f.send();
+  assert.deepEqual(out.record?.toolCalls.map(c=>c.status),['done','done','done','done']);
+  assert.equal(f.channel.reads,2);
+  assert.equal(f.count(),1);
+  for (const request of f.requests.slice(2)) {
+    assert.deepEqual(attachments(request),[audioUrl(wav),audioUrl(other)]);
+    const [first,,second]=JSON.parse(request).input.at(-1).content;
+    assert.ok(audioTool(request).parameters.properties.transcribe);
+    assert.match(first.text,/id:77.*transcribe=true/);
+    assert.doesNotMatch(second.text,/transcribe=true/);
+  }
+});
+
+test('补查不能跨回合沿用，重新听取时能按提示恢复',async t=>{
+  const f=await setup(t);
+  f.responses.push(f.reply(listen()),f.reply(transcribe('asr')),f.reply());
+  await f.send();
+  f.responses.push(f.reply(transcribe('stale')),f.reply(listen('listen_again')),f.reply());
+  const out=await f.send('再听同一条');
+  assert.deepEqual(out.record?.toolCalls.map(c=>c.status),['failed','done']);
+  assert.equal(f.channel.reads,2);
+  assert.equal(f.count(),1);
+  assert.match(f.requests[4],/先.*qq_get_message_audio/);
+  assert.doesNotMatch(f.requests[3]+f.requests[4],/input_audio|transcribe=true/);
+  assert.match(f.requests[5],/transcribe=true/);
+  assert.deepEqual(attachments(f.requests[5]),[audioUrl(wav)]);
+});
+
+test('仅原声模式不会显示或执行补查，主动补查失败也不重跑工具',async t=>{
+  const f=await setup(t,{mode:'direct'});
+  await f.input.test();
+  f.responses.push(f.reply(listen()),f.reply(transcribe('asr')),f.reply());
+  const out=await f.send();
+  assert.equal(audioTool(f.requests[1]).parameters.properties.transcribe,undefined);
+  assert.doesNotMatch(f.requests[1],/transcribe=true/);
+  assert.equal(out.record?.toolCalls.at(-1)?.status,'failed');
+  assert.equal(f.count(),0);
+  assert.equal(f.channel.reads,1);
+});
+
+test('补查时语音已撤回，拒绝转写和继续上传',async t=>{
+  const f=await setup(t);
+  f.responses.push(f.reply(listen()),f.reply(transcribe('asr')),f.reply());
+  f.brain.on('tool_call',({tool})=>{
+    if (tool.id.startsWith('asr')) f.channel.recalled=true;
+  });
+  await assert.rejects(f.send(),NonRetryableTurnError);
+  assert.equal(f.count(),0);
+  assert.equal(f.requests.length,2);
+  assert.equal(f.channel.reads,1);
+});
+
+for (const taskId of [0,42]) test('Responses 听音后查状态仍有原声，下一轮可按原消息重听 · '+(taskId?'委派':'前台'),async t=>{
+  const f=await setup(t,{taskId,withSystem:true});
+  f.responses.push(f.reply(listen()),f.reply({id:'call_check',name:'sys_introspect',args:{}}),
+    f.reply(),f.reply(listen('again')),f.reply());
+  const out=await f.send();
+  assert.equal(out.stopReason,'end_turn');
+  assert.deepEqual(out.record?.toolCalls.map(c=>c.status),['done','done']);
   assert.equal(f.count(),0);
   assert.equal(f.channel.reads,1);
   assert.equal(f.nonces.length,1);
@@ -62,11 +213,67 @@ for (const taskId of [0,42]) test('优先直传 Responses 单独附原声，保�
   assert.equal(request.input.at(-2).type,'function_call_output');
   assert.equal(request.input.at(-2).call_id,'call_a');
   assert.equal(request.input.at(-1).role,'user');
-  assert.deepEqual(request.input.at(-1).content[1],{type:'input_audio',audio_url:'data:audio/wav;base64,'+wav.toString('base64')});
-  await f.send('下一轮');
-  assert.doesNotMatch(f.requests[0]+f.requests[2]+JSON.stringify(f.events),/data:audio|UklGR|匿名转写/);
+  assert.deepEqual(request.input.at(-1).content[1],{type:'input_audio',audio_url:audioUrl(wav)});
+  assert.equal(JSON.parse(f.requests[2]).input.at(-2).call_id,'call_check');
+  assert.match(JSON.parse(f.requests[2]).input.at(-2).output,/native.*ready/);
+  assert.deepEqual(attachments(f.requests[2]),[audioUrl(wav)]);
+  await f.send('再听一下刚才的 id:77');
+  assert.equal(f.channel.reads,2);
+  assert.equal(new Set(f.nonces).size,2);
+  assert.deepEqual(attachments(f.requests[4]),[audioUrl(wav)]);
+  assert.doesNotMatch(f.requests[0]+f.requests[3]+JSON.stringify(f.events),/data:audio|UklGR|匿名转写/);
   assert.equal(f.input.status().state,'unverified');
   if (taskId) assert.doesNotMatch(f.requests[0],/qq_send_message/);
+});
+
+test('多步取音合并新旧语音，同一消息的 seq 和 id 在单次请求中只附一份',async t=>{
+  const f=await setup(t);
+  const other=pcmToWav(Buffer.alloc(6000,26));
+  f.put('78',other);
+  f.responses.push(f.reply(listen()),f.reply({...listen('next'),args:{key,messageId:'id:78'}}),
+    f.reply({...listen('alias'),args:{key,messageId:'seq:77'}}),f.reply(inspect()),f.reply());
+  assert.equal((await f.send()).stopReason,'end_turn');
+  assert.equal(f.requests.length,5);
+  assert.deepEqual(attachments(f.requests[1]),[audioUrl(wav)]);
+  for (const request of f.requests.slice(2)) assert.deepEqual(attachments(request),[audioUrl(wav),audioUrl(other)]);
+  assert.equal(f.count(),0);
+  assert.equal(f.sent.length,0);
+});
+
+for (const status of [400,503]) test('续听失败只回退一次，替换旧回执，后续工具不再上传 · '+status,async t=>{
+  const f=await setup(t);
+  f.responses.push(f.reply(listen(),listen('duplicate')),f.reply(inspect()),
+    Response.json({error:{code:status===400?'input_type_unsupported':'busy'}},{status}),
+    f.reply(inspect(0,'after_asr')),f.reply());
+  assert.equal((await f.send()).stopReason,'end_turn');
+  assert.equal(f.requests.length,5);
+  assert.equal(f.channel.reads,1);
+  assert.equal(f.count(),1);
+  for (const request of f.requests.slice(1,3)) assert.deepEqual(attachments(request),[audioUrl(wav)]);
+  for (const request of f.requests.slice(3)) {
+    assert.equal((request.match(/匿名转写/g)??[]).length,2);
+    assert.doesNotMatch(request,/durationMs|input_audio|UklGR/);
+  }
+  assert.equal(f.input.status().state,status===400?'unsupported':'unverified');
+  assert.equal(f.sent.length,0);
+});
+
+for (const reason of ['撤回','账号变化','场合变化','委派结束','模型变化']) test('第一次听取成功后'+reason+'不再附原声',async t=>{
+  const taskId=reason==='委派结束'?89:0;
+  const f=await setup(t,{taskId});
+  f.responses.push(f.reply(listen()),f.reply(inspect(taskId)),f.reply());
+  f.brain.on('tool_update',({tool})=>{
+    if (tool.name!==inspect(taskId).name || tool.status!=='done') return;
+    if (reason==='撤回') f.channel.recalled=true;
+    if (reason==='账号变化') f.channel.account='10002';
+    if (reason==='场合变化') f.channel.scope='group:59999';
+    if (reason==='委派结束') f.task.status='canceled';
+    if (reason==='模型变化') { f.cfg.brain.foreground.model='different'; f.input.configChanged(); }
+  });
+  await assert.rejects(f.send(),NonRetryableTurnError);
+  assert.equal(f.requests.length,2);
+  assert.equal(f.count(),0);
+  assert.equal(f.sent.length,0);
 });
 
 for (const chat of [false,true]) test('不支持原声时同一步回退一次，后续按当前接口记忆拒收结果 '+(chat?'Chat':'Responses'),async t=>{
@@ -81,7 +288,8 @@ for (const chat of [false,true]) test('不支持原声时同一步回退一次�
   assert.equal(f.requests.length,3);
   assert.match(f.requests[1],/input_audio/);
   assert.match(f.requests[2],/匿名转写/);
-  assert.doesNotMatch(f.requests[2]+JSON.stringify(f.events),/mock-private|UklGR|data:audio|原声仅随/);
+  assert.equal(audioTool(f.requests[2]).parameters.properties.transcribe,undefined);
+  assert.doesNotMatch(f.requests[2]+JSON.stringify(f.events),/mock-private|UklGR|data:audio|持续附带原声/);
   assert.match(f.input.status().last?.outcome??'',/转写/);
   f.responses.push(f.reply(listen('call_again')),f.reply());
   await f.send();
@@ -144,7 +352,7 @@ for (const fault of ['断网','响应中断','上游繁忙']) test('临时故障
   assert.equal(f.requests.length,4);
   for (const request of f.requests.slice(2)) {
     assert.match(request,/本机转写.*匿名转写/);
-    assert.doesNotMatch(request,/原声仅随|data:audio|UklGR/);
+    assert.doesNotMatch(request,/持续附带原声|data:audio|UklGR/);
   }
   assert.doesNotMatch(JSON.stringify([f.events,out]),/未完成的回答|mock-private|UklGR|data:audio/);
   f.responses.push(f.reply(listen('next')),f.reply());
@@ -172,7 +380,7 @@ for (const fault of ['本机转写失败','回退请求失败']) test(fault+'时
   f.responses.length=0;
   f.responses.push(f.reply());
   await f.send('下次');
-  assert.doesNotMatch(f.requests.at(-1)!,/匿名转写|原声仅随|input_audio|mock-private/);
+  assert.doesNotMatch(f.requests.at(-1)!,/匿名转写|持续附带原声|input_audio|mock-private/);
 });
 
 test('明确拒收只记到当前凭据，不影响更换后的接口',async t=>{

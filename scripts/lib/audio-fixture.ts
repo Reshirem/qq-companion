@@ -17,7 +17,7 @@ export async function audioFixture(opts: {
   runProbe?: () => Promise<string>; decoderRoot?:string; effort?:ReasoningEffort;
   mode?: 'local' | 'direct' | 'auto'; taskId?:number;
   shared?: { cfg:ReturnType<typeof loadConfig>; input:AudioInput };
-  groupId?:string;
+  groupId?:string; withSystem?:boolean;
 }) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(),'qq-audio-'));
   const cfg = opts.shared?.cfg ?? loadConfig(rootDir);
@@ -78,6 +78,7 @@ export async function audioFixture(opts: {
         return respond(res,200,{ok:true});
       }
       if (url.pathname === '/api/qq/status') return respond(res,200,{online:true});
+      if (url.pathname === '/api/system/introspect') return respond(res,200,{engine:'native',state:'ready'});
       if (url.pathname === '/api/qq/media/images') return respond(res,200,{images:[
         {kind:'image', index:1, data:'aW1hZ2U=', mimeType:'image/png'},
       ]});
@@ -104,7 +105,10 @@ export async function audioFixture(opts: {
     coreBytes:0,roleBytes:0,coreOverBudget:false,evalStore,fetchImpl:opts.fetchImpl,
     model:opts.model,providerId:opts.provider.id,getProvider:id=>cfg.llmProviders.providers.find(p=>p.id===id),
     reasoningEffort:profile.reasoningEffort,audioInput:input,maxSteps:6,
-    mcpServers:{[serverId]:{command:process.execPath,args:[path.resolve('src/'+serverId+'/mcp-server.ts')],
+    mcpServers:{...(opts.withSystem && !opts.taskId ? {system:{
+      command:process.execPath,args:[path.resolve('src/system/mcp-server.ts')],
+      env:{QQ_COMPANION_ROOT:rootDir, QQ_COMPANION_PORT:String(port)},
+    }} : {}),[serverId]:{command:process.execPath,args:[path.resolve('src/'+serverId+'/mcp-server.ts')],
       env:{QQ_COMPANION_ROOT:rootDir, QQ_COMPANION_PORT:String(port), ...(opts.taskId ? {
         SYSTEM_MCP_ACTOR:'delegate', LIFE_TASK_ID:String(opts.taskId), LIFE_TARGET:key, LIFE_ORIGIN:'external',
       } : {})}}},

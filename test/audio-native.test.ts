@@ -38,7 +38,7 @@ async function setup(t:TestContext) {
   return {...f, requests, responses};
 }
 
-test('Native → QQ stdio → exact cache → MiMo Chat sends one batch after all tool results then only sends text',async t=>{
+test('MiMo Chat keeps one copy per recording after intervening tools and forgets audio on restart',async t=>{
   const f = await setup(t);
   await f.input.test();
   f.responses.push(reply(listen('call_a'),{id:'call_image',name:'qq_get_message_images',args:{key,messageId:'id:78'}},
@@ -61,7 +61,11 @@ test('Native → QQ stdio → exact cache → MiMo Chat sends one batch after al
   assert.equal(new Set(f.nonces).size,3);
   assert.match(f.requests[0],/按需听取/);
   assert.match(f.requests[2],/call_status/);
-  assert.doesNotMatch(f.requests[0]+f.requests[2],/input_audio|UklGR/);
+  assert.doesNotMatch(f.requests[0],/input_audio|UklGR/);
+  const continued = JSON.parse(f.requests[2]).messages;
+  assert.equal(continued.at(-2).tool_call_id,'call_status');
+  assert.equal((f.requests[2].match(/"input_audio":/g) ?? []).length,2);
+  assert.deepEqual(continued.at(-1),audio);
   assert.equal(f.sent.length,0);
   assert.equal(f.input.status().last?.outcome,'已收到模型响应');
   const state = path.join(f.rootDir,'state');
@@ -101,7 +105,7 @@ test('unverified, stale, cross-scope and forged audio calls never read or upload
   assert.equal(f.channel.reads,0);
 });
 
-test('voluntary listening can repeat a clip only in a later step and can end with one reply',async t=>{
+test('explicit re-listening gets a fresh ticket and never duplicates the clip in a request',async t=>{
   const f = await setup(t);
   await f.input.test();
   f.responses.push(reply());
@@ -112,6 +116,7 @@ test('voluntary listening can repeat a clip only in a later step and can end wit
   await f.send();
   assert.equal(f.requests.length,4);
   assert.equal(f.requests.filter(body=>body.includes('input_audio')).length,2);
+  assert.equal((f.requests[3].match(/"input_audio":/g) ?? []).length,1);
   assert.equal(f.channel.reads,2);
   assert.deepEqual(f.sent,[{key,messages:'听到了'}]);
   const replay = await fetch('http://127.0.0.1:'+f.port+'/api/qq/media/audio',{
@@ -239,7 +244,7 @@ test('the Chat parser rejects ambiguous arguments for duplicate IDs without load
   assert.doesNotMatch(f.requests[1],/input_audio/);
 });
 
-test('near-digital silence carries a measured peak once, retaining the exact waveform even for quiet clips',async t=>{
+test('near-digital silence keeps the measured peak and exact waveform through subsequent tools',async t=>{
   const f = await setup(t);
   await f.input.test();
   const silence = pcmToWav(Buffer.alloc(67200));
@@ -255,5 +260,22 @@ test('near-digital silence carries a measured peak once, retaining the exact wav
   assert.doesNotMatch(data[2].text,/静音/);
   assert.ok(data[1].input_audio.data.endsWith(silence.toString('base64')));
   assert.ok(data[3].input_audio.data.endsWith(quiet.toString('base64')));
-  assert.doesNotMatch(f.requests[2]+JSON.stringify(f.events),/数字静音/);
+  assert.deepEqual(JSON.parse(f.requests[2]).messages.at(-1).content,data);
+  assert.doesNotMatch(JSON.stringify(f.events),/数字静音/);
+});
+
+test('a later direct upload failure does not rewrite a successful listen or replay the turn',async t=>{
+  const f = await setup(t);
+  await f.input.test();
+  f.responses.push(reply(listen('heard')),reply({id:'check',name:'qq_status',args:{}}),
+    Response.json({error:{message:'mock-private'}},{status:503}));
+  await assert.rejects(f.send(),/原声请求失败/);
+  assert.equal(f.requests.length,3);
+  assert.equal(f.channel.reads,1);
+  const last = f.events.at(-1) as {record:{toolCalls:{status:string}[]}};
+  assert.deepEqual(last.record.toolCalls.map(c=>c.status),['done','done']);
+  assert.doesNotMatch(JSON.stringify(f.events),/mock-private|data:audio|UklGR/);
+  f.responses.push(reply());
+  await f.send('文字');
+  assert.doesNotMatch(f.requests[3],/input_audio|UklGR|mock-private/);
 });

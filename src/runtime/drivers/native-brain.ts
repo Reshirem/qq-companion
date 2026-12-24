@@ -873,7 +873,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         name: toolName,
         label: toolName,
         description: listen ? audio.description : mapped.spec.description,
-        parameters: rawSchema,
+        parameters: listen ? audio.parameters(rawSchema) : rawSchema,
         prepareArguments: (raw) => stripNullOptionalArgs(rawSchema, raw),
         execute: async (callId, params, signal) => {
           const cleaned = stripNullOptionalArgs(rawSchema, params);
