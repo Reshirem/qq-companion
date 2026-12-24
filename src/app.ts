@@ -1,3 +1,4 @@
+import { AudioInput } from './runtime/audio-input.ts';
 import { resolveProviderModelMeta } from './runtime/llm-providers.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,7 +124,11 @@ const evolutionStore = new EvolutionStore(dbPath, ROOT);
 const memoryStore = new MemoryStore({ rootDir: ROOT, dbPath, getConfig: () => config, getSecrets });
 const cardTemplateStore = new CardTemplateStore(dbPath);
 
+const audioInput = new AudioInput({
+  rootDir: ROOT, getConfig: () => config, getAccount: () => qqChannel.getMediaHost().getAccount(),
+});
 const runtime = new BrainManager({
+  audioInput,
   rootDir: ROOT,
   getConfig: () => config,
   getMcpSnapshot,
@@ -270,10 +275,11 @@ const evolutionRunner = new EvolutionRunner({
 });
 
 const server = createWebServer({
+  audioInput,
   rootDir: ROOT,
   dryRun: DRY_RUN,
   getConfig: () => config,
-  setConfig: (next) => { config = next; },
+  setConfig: (next) => { config = next; audioInput.configChanged(); },
   consoleToken,
   runtime,
   evalStore,

@@ -1,9 +1,13 @@
 import { h } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
-import { apiFetch } from '../api.js';
+import { apiFetch, fmtDateTime } from '../api.js';
 
 const html = htm.bind(h);
+
+const AUDIO_TEST_STATES = {
+  unverified: '未验证', testing: '进行中', passed: '已通过', unsupported: '不支持', failed: '失败',
+};
 
 const REMINDER_ITEMS = [
   ['private', '私聊直通 (P1)'],
@@ -38,8 +42,29 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const qq = statusData?.qq;
+  const audio = statusData?.audioInput;
+  const testing = audio?.state === 'testing';
   const sched = statusData?.scheduler;
   const backoffActive = Boolean(sched?.consecutiveErrors > 0 && sched?.backoffUntil > nowMs);
+
+  const refresh = useRef(onRefresh);
+  refresh.current = onRefresh;
+  useEffect(() => {
+    if (!testing) return;
+    let pending = false;
+    const id = setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await refresh.current();
+      } catch (err) {
+        onError(err.message);
+      } finally {
+        pending = false;
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [testing]);
 
   useEffect(() => {
     if (!sched?.backoffUntil || sched.backoffUntil <= Date.now()) return undefined;
@@ -53,6 +78,7 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
     if (cfgQQ) {
       setQqDraft({
         enabled: Boolean(cfgQQ.enabled),
+        voiceMode: cfgQQ.voiceMode ?? 'local',
         ntqqStateDir: cfgQQ.ntqqStateDir || './state',
         ownerQQ: cfgQQ.ownerQQ || '',
         allowGroups: joinIds(cfgQQ.allow?.groups),
@@ -88,6 +114,7 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
         method: 'POST',
         body: {
           enabled: qqDraft.enabled,
+          voiceMode: qqDraft.voiceMode,
           ntqqStateDir: qqDraft.ntqqStateDir,
           ownerQQ: qqDraft.ownerQQ,
           allow: { groups: qqDraft.allowGroups, private: qqDraft.allowPrivate },
@@ -100,6 +127,20 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
       });
       await onRefresh();
       setNotice(res.warning ? `配置已保存，通道提示：${res.warning}` : 'QQ 配置已保存并立即生效');
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testAudio() {
+    if (!audio?.canTest || testing || busy) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await apiFetch('/api/qq/audio-test', { method: 'POST', body: {} });
+      await onRefresh();
     } catch (err) {
       onError(err.message);
     } finally {
@@ -193,7 +234,7 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
           <div class="msg-meta mono">登录账号：${qq?.account || '—'} · 已载入会话：${qq?.conversations ?? 0}</div>
           ${qq?.hint ? html`<div class="msg-meta">${qq.hint}</div>` : null}
           ${statusData?.voice && html`<div class="msg-meta">
-            <span class="pill ${statusData.voice.ready ? 'ok' : ''}">语音 · ${statusData.voice.model}</span>
+            <span class="pill ${statusData.voice.ready ? 'ok' : ''}">本机转写 · ${statusData.voice.model}</span>
             ${statusData.voice.hint}
           </div>`}
           ${qq?.readerError ? html`<div class="msg-meta" style="color:var(--warn)">${qq.readerError}</div>` : null}
@@ -283,6 +324,44 @@ export function QQSettingsPanel({ statusData, onRefresh, onError }) {
                 <input class="mono" type="number" min="0" max="500" value=${qqDraft.sendDelayPerCharMs} onInput=${(e) => setQqDraft({ ...qqDraft, sendDelayPerCharMs: e.target.value })} />
               </label>
             </div>
+            <h3>QQ 语音</h3>
+            <div class="check-row" role="radiogroup" aria-label="QQ 语音模式">
+              <label>
+                <input type="radio" name="voiceMode" value="local" checked=${qqDraft.voiceMode === 'local'}
+                  onChange=${() => setQqDraft({ ...qqDraft, voiceMode: 'local' })} />
+                仅本机转写
+              </label>
+              <label>
+                <input type="radio" name="voiceMode" value="direct" checked=${qqDraft.voiceMode === 'direct'}
+                  onChange=${() => setQqDraft({ ...qqDraft, voiceMode: 'direct' })} />
+                仅当前模型听原声
+              </label>
+              ${audio && audio.mode !== qqDraft.voiceMode && html`<span class="pill warn">保存 QQ 配置后生效</span>`}
+            </div>
+            <div class="msg-meta">
+              角色按需听取语音。原声模式会将所选录音发送给当前供应商及其上游，可能产生费用。模型不支持或听取失败时不转写，也不切换模型。
+            </div>
+            ${audio && html`
+              <div class="msg-meta" aria-live="polite">
+                <span class="pill ${audio.decoder ? 'ok' : 'warn'}">SILK 解码${audio.decoder ? '就绪' : '未就绪'}</span>
+                <span class="mono">${audio.provider} · ${audio.model} · ${audio.protocol}</span>
+                <span class="pill ${audio.state === 'passed' ? 'ok' : 'warn'}">原声测试 · ${AUDIO_TEST_STATES[audio.state] || '未验证'}</span>
+                ${audio.testedAt && fmtDateTime(audio.testedAt)}
+              </div>
+              ${audio.hint && html`<div class="msg-meta">${audio.hint}</div>`}
+              ${audio.last && html`<div class="msg-meta">
+                上次听取 · ${audio.last.outcome} · ${fmtDateTime(audio.last.at)}
+                ${audio.last.durationMs != null && ` · ${(audio.last.durationMs / 1000).toFixed(1)} 秒`}
+                ${audio.last.bytes != null && ` · ${(audio.last.bytes / 1024).toFixed(1)} KiB`}
+                ${audio.last.latencyMs != null && ` · 模型耗时 ${(audio.last.latencyMs / 1000).toFixed(1)} 秒`}
+              </div>`}
+              <div class="topbar-group">
+                <button class="btn" disabled=${busy || testing || !audio.canTest} onClick=${testAudio}>
+                  ${testing ? '测试中…' : '测试原声'}
+                </button>
+                <span class="msg-meta">仅发送匿名合成音，最多 33 次模型请求，使用已配额度，预计需 2–4 分钟。测试不改变语音模式。</span>
+              </div>
+            `}
             <div style="font-size:12px;color:var(--muted);margin-top:4px">提醒触发开关</div>
             <div class="check-row">
               ${REMINDER_ITEMS.map(([key, label]) => html`

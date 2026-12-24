@@ -1,8 +1,13 @@
-param([string]$Archive)
+param([string]$Archive, [switch]$DecoderOnly)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '../state/voice'
 $model = 'sherpa-onnx-paraformer-zh-small-2024-03-09'
 New-Item -ItemType Directory -Force -Path $root | Out-Null
+if ($DecoderOnly) {
+    npm.cmd install --prefix $root --ignore-scripts --no-audit --no-fund --save-exact silk-wasm@3.7.1
+    if ($LASTEXITCODE) { throw 'SILK decoder install failed' }
+    return
+}
 if (!$Archive) {
     $Archive = Join-Path $root 'model.tar.bz2'
     Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" -OutFile $Archive

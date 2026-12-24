@@ -20,7 +20,7 @@ export interface StdioMcpServerOptions {
   name: string;
   version?: string;
   tools: readonly McpToolDef[] | (() => readonly McpToolDef[]);
-  executeTool: (name: string, args: Record<string, unknown>) => Promise<McpToolResult | unknown>;
+  executeTool: (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) => Promise<McpToolResult | unknown>;
   errorPrefix?: string;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
@@ -171,7 +171,8 @@ export function startStdioMcpServer(options: StdioMcpServerOptions): { close: ()
       try {
         const tools = typeof options.tools === 'function' ? options.tools() : options.tools;
         if (!tools.some(t => t.name === toolName)) throw Error('当前会话无此工具');
-        const res = await options.executeTool(toolName, toolArgs);
+        const meta = params._meta && typeof params._meta === 'object' ? params._meta as Record<string, unknown> : undefined;
+        const res = await options.executeTool(toolName, toolArgs, meta);
         sendFrame({ jsonrpc: '2.0', id, result: normalizeToolResult(res) });
       } catch (err) {
         sendFrame({

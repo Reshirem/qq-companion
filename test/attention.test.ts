@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { LifeRunner } from '../src/life/runner.ts';
 import type { BrainManager } from '../src/runtime/brain-manager.ts';
 import type { BrainTurnOptions } from '../src/runtime/brain.ts';
+import { NonRetryableTurnError } from '../src/runtime/brain.ts';
 import { handleLifeRoutes } from '../src/web/life-routes.ts';
 import { handleQQRoutes } from '../src/web/qq-routes.ts';
 import path from 'node:path';
@@ -486,6 +487,22 @@ test('Passive gate only fetches unread image/sticker media and skips stale wakes
   assert.equal(gateCalls, 2);
   assert.equal(runtime.prompts.length, 2);
   sched.stop();
+});
+
+test('a strong wake is not automatically replayed after an audio request fails', async t => {
+  const cfg = loadConfig(ROOT);
+  const channel = new FakeChannel();
+  const runtime = new FakeRuntime();
+  runtime.sendPrompt = async () => { throw new NonRetryableTurnError('原声请求中断，未重试'); };
+  const scheduler = new AttentionScheduler({getConfig:()=>cfg,channel,runtime,p1MergeMs:10,
+    decisionGate:new DecisionGate({getConfig:()=>cfg})});
+  scheduler.start();
+  t.after(()=>scheduler.stop());
+  channel.emit('incoming', makeEvent({directWakeReason:'atMention'}));
+  assert.equal(await scheduler.flush(),false);
+  assert.equal(scheduler.getStatus().pendingCount,0);
+  assert.equal(scheduler.getStatus().backoffUntil,0);
+  assert.match(scheduler.getStatus().lastFailureReason,/原声/);
 });
 
 test('Model request failures back off exponentially, block bypasses/gate, and reset on clearBackoff or healthy turn_end', async () => {

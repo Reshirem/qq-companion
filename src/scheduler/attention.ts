@@ -10,7 +10,7 @@ import type { RecallEvent, IncomingQQEvent, QQChannel, SocialRequestEvent } from
 import { summarizeFailures } from '../runtime/failure-review.ts';
 import { foregroundEvent, localTime } from '../runtime/foreground-event.ts';
 import { AUTO_HISTORY_MAX_BYTES, describeAge, serializeModelData } from '../qq/model-view.ts';
-import type { BrainTurnOptions, TrustTier } from '../runtime/brain.ts';
+import { NonRetryableTurnError, type BrainTurnOptions, type TrustTier } from '../runtime/brain.ts';
 import type { EvalTrigger } from '../runtime/eval-store.ts';
 import type { AcpStatusSnapshot } from '../runtime/grok-acp.ts';
 import type { DecisionGate, DecisionGateImage } from './decision-gate.ts';
@@ -949,6 +949,10 @@ export class AttentionScheduler extends EventEmitter {
     } catch (err) {
       failed = true;
       const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof NonRetryableTurnError) {
+        this.lastFailureReason = msg.slice(0, 200);
+        return false;
+      }
       const isCanceled = msg.toLowerCase().includes('cancel');
       if (!isCanceled) {
         // Requeue P1 strong wakes (explicit @, role name/alias, reply, poke, DM) on transient error/timeout:

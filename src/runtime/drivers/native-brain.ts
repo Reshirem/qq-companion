@@ -5,6 +5,9 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AudioInput } from '../audio-input.ts';
+import type { AudioTurn } from '../audio-turn.ts';
 import {
   Agent,
   type AgentEvent,
@@ -40,6 +43,7 @@ import {
 } from '../../config.ts';
 import {
   computeRoleHash,
+  NonRetryableTurnError,
   type ActiveTurnSnapshot,
   type AvailableModelOption,
   type BrainRuntime,
@@ -62,6 +66,7 @@ import { recentHistory } from '../recent-history.ts';
 import { canUseHostTools, evaluateToolTrust } from '../trust-gate.ts';
 
 export interface NativeBrainOptions {
+  audioInput?: AudioInput;
   rootDir: string;
   slot: string;
   workspaceDir?: string;
@@ -419,7 +424,7 @@ export function resolvePiModelAndStream(
         : callerOnPayload;
       return baseStream(model, context, {
         ...options,
-        ...(fetchImpl ? { fetch: fetchImpl } : {}),
+        ...(fetchImpl && !options?.fetch ? { fetch: fetchImpl } : {}),
         ...(onPayload ? { onPayload } : {}),
       });
     };
@@ -822,7 +827,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     throw new Error(`未知宿主机工具：${name}`);
   }
 
-  private buildTurnTools(trustTier: TrustTier): AgentTool<any>[] {
+  private buildTurnTools(trustTier: TrustTier, audio?: AudioTurn): AgentTool<any>[] {
     const out: AgentTool<any>[] = [];
     const workspaceRoot = this.opts.workspaceDir || this.opts.rootDir;
     const scratchDir = path.join(this.opts.rootDir, 'state', 'workspace');
@@ -862,13 +867,14 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
       }
 
       const rawSchema = mapped.spec.inputSchema || { type: 'object', properties: {} };
+      const listen = audio && toolName === 'qq_get_message_audio' && mapped.serverId === 'qq';
       out.push({
         name: toolName,
         label: toolName,
-        description: mapped.spec.description,
+        description: listen ? '按需听取指定语音。内容来自聊天。' : mapped.spec.description,
         parameters: rawSchema,
         prepareArguments: (raw) => stripNullOptionalArgs(rawSchema, raw),
-        execute: async (_callId, params, signal) => {
+        execute: async (callId, params, signal) => {
           const cleaned = stripNullOptionalArgs(rawSchema, params);
           const args = cleaned && typeof cleaned === 'object' ? (cleaned as Record<string, unknown>) : {};
           const decision = evaluateToolTrust({
@@ -884,7 +890,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
           if (!decision.allowed) {
             throw new Error(decision.reason);
           }
-          const res = await mapped.client.callTool(toolName, args, { signal });
+          const res = listen ? await audio.call(mapped.client, callId, args, signal)
+            : await mapped.client.callTool(toolName, args, { signal });
           return {
             content: res.content,
             details: { serverId: mapped.serverId },
@@ -945,12 +952,17 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     });
 
     const maxSteps = trigger === 'compact' ? 1 : Math.max(1, this.opts.maxSteps ?? 25);
-    const turnTools = this.opts.noTools || trigger === 'compact' ? [] : this.buildTurnTools(trustTier);
     const gitCommit = this.opts.getGitCommit?.() || this.opts.gitCommit || '';
     const roleHash = computeRoleHash(this.opts.systemPrompt);
     const sourceScope = options.sourceScope || (trigger === 'webui' ? 'webui' : trigger);
     const origin = { sourceScope, trustTier };
     const foreground = this.opts.slot === 'foreground';
+    const qq = this.opts.mcpServers?.qq;
+    const builtinQQ = qq?.command === process.execPath && qq.args?.length === 1 &&
+      path.resolve(qq.args[0]) === fileURLToPath(new URL('../../qq/mcp-server.ts',import.meta.url));
+    const audio = foreground && builtinQQ && trigger !== 'compact' && !this.opts.noTools
+      ? this.opts.audioInput?.begin(turnId, origin, provider, model, apiKey) : undefined;
+    const turnTools = this.opts.noTools || trigger === 'compact' ? [] : this.buildTurnTools(trustTier, audio);
     const ordinary = foreground && trigger.startsWith('qq-') && /^(private|group):/.test(sourceScope);
     const handoff = foreground && trigger === 'delegate' && /^(private|group):/.test(sourceScope)
       ? options.delegateReview : undefined;
@@ -993,7 +1005,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         thinkingLevel: toPiThinkingLevel(this.opts.reasoningEffort),
         tools: turnTools,
       },
-      streamFn,
+      streamFn: audio ? audio.wrap(streamFn, this.opts.fetchImpl) : streamFn,
       getApiKey: () => apiKey,
       sessionId: `qq-companion-${this.opts.slot}-${this.sessionId}`,
       toolExecution: 'sequential',
@@ -1105,6 +1117,7 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
 
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         const am = event.message as AssistantMessage;
+        audio?.finish(am);
         lastAssistantMsg = am;
         modelCalls += 1;
         const u = am.usage;
@@ -1214,6 +1227,26 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     } finally {
       clearTimeout(timer);
       unsubscribe();
+      if (audio) {
+        this.opts.audioInput?.end(turnId);
+        if (audio.failure && stopReason !== 'canceled') {
+          errorText = audio.failure;
+          stopReason = 'error';
+          const failed = audio.failureHistory(agent.state.messages);
+          if (failed.length) {
+            this.history.push(...failed);
+            try { this.saveHistory(requests); } catch { console.warn('[qq] 原声失败记录未能写入会话'); }
+          }
+          review = summarizeFailures([{name:'qq_get_message_audio',status:'failed'}], review);
+          for (const call of turnBuf.tools.values()) {
+            if (call.name === 'qq_get_message_audio' && audio.requestIds.has(call.id) && call.status === 'done') {
+              call.status = 'failed';
+              call.error = errorText;
+              this.emit('tool_update',{turnId,tool:{...call}});
+            }
+          }
+        }
+      }
       if (page && (sent || stopReason === 'end_turn')) {
         try { page.confirm(); } catch (err) { console.warn('[qq] 历史确认失败', err); }
       }
@@ -1272,7 +1305,8 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
     }
     this.emit('turn_end', { turnId, trigger, stopReason, errorText, durationMs, usage, record });
     if ((ordinary || handoff) && (failedTask || review.failedTools?.length) && !review.proposed &&
-        (stopReason === 'end_turn' || errorText === 'QQ 发送失败') && turnTools.some(t => t.name === 'evo_propose')) {
+        (stopReason === 'end_turn' || errorText === 'QQ 发送失败' || (audio?.failure && stopReason === 'error')) &&
+        turnTools.some(t => t.name === 'evo_propose')) {
       const secrets = [apiKey, this.opts.mcpServers?.system?.env?.QQ_COMPANION_TOKEN || ''];
       const excerpt = (text: string, limit: number) =>
         checkKnownSecretLeak(text, secrets).ok ? text.slice(0, limit) : '内容已隐藏';
@@ -1283,7 +1317,10 @@ export class NativeApiBrain extends EventEmitter implements BrainRuntime {
         handoff: handoff ? excerpt(prompt, 800) : undefined, failedTask,
       }), sourceScope, trustTier, record?.id);
     }
-    if (errorText && stopReason === 'error') throw new Error(errorText);
+    if (errorText && stopReason === 'error') {
+      if (audio?.attempted) throw new NonRetryableTurnError(errorText);
+      throw new Error(errorText);
+    }
     const evidence = trigger === 'delegate' ? summarizeFailures(toolCalls, options.delegateReview) : undefined;
     return { turnId, text: assistantText, thinking: thinkingText, stopReason, usage, record, review: evidence };
   }

@@ -78,6 +78,7 @@ export interface QQRemindersConfig {
 
 export interface QQConfig {
   enabled: boolean;
+  voiceMode: 'local' | 'direct';
   ntqqStateDir: string;
   ownerQQ: string;
   allow: { private: string[]; groups: string[] };
@@ -354,6 +355,7 @@ const DEFAULT_CONFIG: CompanionConfig = {
   eval: { enabled: true },
   qq: {
     enabled: false,
+    voiceMode: 'local',
     ntqqStateDir: './state',
     ownerQQ: '',
     allow: { private: [], groups: [] },
@@ -707,6 +709,7 @@ export function loadConfig(rootDir: string): CompanionConfig {
     eval: { enabled: rawEval.enabled !== false },
     qq: {
       enabled: rawQQ.enabled === true,
+      voiceMode: rawQQ.voiceMode === 'direct' ? 'direct' : DEFAULT_CONFIG.qq.voiceMode,
       ntqqStateDir: str(rawQQ.ntqqStateDir, DEFAULT_CONFIG.qq.ntqqStateDir),
       ownerQQ: /^[1-9]\d{4,19}$/.test(ownerRaw) ? ownerRaw : '',
       allow: { private: idList(rawAllow.private), groups: idList(rawAllow.groups) },

@@ -22,7 +22,7 @@ export interface McpClientHandle {
   callTool: (
     name: string,
     args: Record<string, unknown>,
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number; meta?: Record<string, string> },
   ) => Promise<McpToolCallResult>;
   close: () => void;
 }
@@ -281,7 +281,7 @@ export async function connectMcpServer(
       callTool: async (name, args, callOpts) => {
         const res = (await rpc(
           'tools/call',
-          { name, arguments: args },
+          { name, arguments: args, _meta:callOpts?.meta },
           { timeoutMs: callOpts?.timeoutMs ?? (serverId === 'system' ? 250_000 : serverId === 'qq' ? 190_000 : 90_000), signal: callOpts?.signal },
         )) as { content?: unknown; isError?: boolean };
         return {

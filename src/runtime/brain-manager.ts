@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { AudioInput } from './audio-input.ts';
 import {
   resolveActiveGrokModelId,
   type CompanionConfig,
@@ -35,6 +36,7 @@ export interface BrainMcpSnapshot {
 }
 
 export interface BrainManagerOptions {
+  audioInput?: AudioInput;
   rootDir: string;
   getConfig: () => CompanionConfig;
   getMcpSnapshot: (actor: 'foreground' | 'delegate' | 'evolution') => BrainMcpSnapshot;
@@ -159,6 +161,7 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
         rootDir: this.opts.rootDir,
         slot: 'foreground',
         workspaceDir: this.opts.rootDir,
+        audioInput: this.opts.audioInput,
         getProvider: (pid) => this.opts.getConfig().llmProviders.providers.find((p) => p.id === pid),
         providerId: profile.providerId || cfg.llmProviders.providers[0]?.id || '',
         model: profile.model,

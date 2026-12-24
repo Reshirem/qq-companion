@@ -58,7 +58,7 @@ const TOOLS: readonly McpToolDef[] = [
   {
     name: 'qq_send_message',
     description:
-      '发 QQ 纯文本消息（禁 Markdown）。群聊传 replyToMessageId 默认自动 @ 对方；仅显式点名他人时传 atUserIds（≤3 人，禁 @全体）。',
+      '用 messages 发 QQ 纯文本（禁 Markdown）。群聊传 replyToMessageId 默认自动 @ 对方；仅显式点名他人时传 atUserIds（≤3 人，禁 @全体）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -405,11 +405,12 @@ function getConsoleToken(): string {
   return '';
 }
 
-async function callApi(apiPath: string, init: RequestInit = {}, timeoutMs = 20_000): Promise<Record<string, unknown>> {
+async function callApi(apiPath: string, init: RequestInit = {}, timeoutMs = 20_000, audioId?: string): Promise<Record<string, unknown>> {
   const token = getConsoleToken();
   const res = await fetch(`${getApiBase()}${apiPath}`, {
     ...init,
-    headers: { 'x-mcp-actor': 'foreground', 'content-type': 'application/json', ...(token ? { 'x-console-token': token } : {}) },
+    headers: { 'x-mcp-actor': 'foreground', 'content-type': 'application/json', ...(token ? { 'x-console-token': token } : {}),
+      ...(audioId ? { 'x-qq-audio':audioId } : {}) },
     signal: AbortSignal.timeout(timeoutMs),
   });
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -442,7 +443,7 @@ function formatImageBlocks(images: Array<Record<string, unknown>>, header: strin
   return blocks;
 }
 
-async function executeTool(name: string, args: Record<string, unknown>): Promise<{ content: McpContentBlock[]; isError?: boolean }> {
+async function executeTool(name: string, args: Record<string, unknown>, meta?: Record<string, unknown>): Promise<{ content: McpContentBlock[]; isError?: boolean }> {
   if (name === 'qq_status') {
     return { content: [{ type: 'text', text: serializeModelData(await callApi('/api/qq/status')) }] };
   }
@@ -500,7 +501,10 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     return { content: formatImageBlocks(images, '图片原图/裁剪详情：') };
   }
   if (name === 'qq_get_message_audio') {
-    const data = await callApi('/api/qq/media/audio', { method:'POST', body:JSON.stringify(args) }, 120_000);
+    const id = typeof meta?.qqAudio === 'string' ? meta.qqAudio : undefined;
+    const data = await callApi('/api/qq/media/audio', { method:'POST', body:JSON.stringify({
+      key:args.key, messageId:args.messageId,
+    }) }, 120_000, id);
     return { content: [{ type:'text', text:JSON.stringify(data) }] };
   }
   if (name === 'qq_get_message_video') {

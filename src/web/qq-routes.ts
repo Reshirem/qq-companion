@@ -134,6 +134,18 @@ export async function handleQQRoutes(
       const body = await ctx.readJsonBody(req);
       const cfg = ctx.getConfig();
       const prevQQ = cfg.qq;
+      let voiceMode = prevQQ.voiceMode;
+      if (body.voiceMode !== undefined) {
+        if (actor !== 'webui') {
+          ctx.sendJson(res, 403, { error: '仅控制台可设置语音模式' });
+          return true;
+        }
+        if (body.voiceMode !== 'local' && body.voiceMode !== 'direct') {
+          ctx.sendJson(res, 400, { error: 'voiceMode 仅支持 local 或 direct' });
+          return true;
+        }
+        voiceMode = body.voiceMode;
+      }
       const ownerRaw = body.ownerQQ !== undefined ? String(body.ownerQQ ?? '').trim() : prevQQ.ownerQQ;
       if (ownerRaw && !/^[1-9]\d{4,19}$/.test(ownerRaw)) {
         ctx.sendJson(res, 400, { error: `ownerQQ 格式无效：${ownerRaw}` });
@@ -150,6 +162,7 @@ export async function handleQQRoutes(
 
       const nextQQ = {
         ...prevQQ,
+        voiceMode,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : prevQQ.enabled,
         ntqqStateDir: typeof body.ntqqStateDir === 'string' && body.ntqqStateDir.trim()
           ? body.ntqqStateDir.trim()

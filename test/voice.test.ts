@@ -9,6 +9,77 @@ import { createHash } from 'node:crypto';
 import { extractSegmentsSummary } from '../src/qq/model-view.ts';
 import { QQMediaService } from '../src/qq/media-service.ts';
 import { handleMediaRoutes } from '../src/web/media-routes.ts';
+import { pcmToWav } from '../src/media/voice-audio.ts';
+
+test('direct voice uses the exact record without ASR and rechecks account, scope and recall up to upload', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'direct-voice-'));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const wav = pcmToWav(Buffer.from([0, 0, 1, 0, 2, 0]));
+  const md5 = createHash('md5').update(wav).digest('hex');
+  const file = path.join(root, 'Ptt', '2026-12', 'Ori', md5 + '.amr');
+  fs.mkdirSync(path.dirname(file), { recursive:true });
+  fs.writeFileSync(file, wav);
+  let allowed = true, recalled = false, reads = 0, live = 0;
+  const row = {self_id:'12345', group_id:'50001', message_id:'77', message:[{type:'record',data:{md5}}]};
+  const bridge = {
+    account:'12345', closed:false, read:async () => { reads++; return [row]; },
+    resolvePeer:async () => ({peerUid:'50001', chatType:2}),
+    call:async (action:string, params:unknown) => {
+      live++;
+      assert.equal(action,'local_voice');
+      assert.deepEqual(params,{peer:{peerUid:'50001',chatType:2},messageId:'77'});
+      return {file,md5};
+    },
+  };
+  const native = { mediaRoot:root, getMediaBridge:()=>bridge };
+  const service = new QQMediaService({rootDir:root,marketStickers:{},channel:{
+    getMediaHost:()=>({resolveRef:()=> '77',isAllowed:()=>allowed,getAccount:()=>bridge.account,getNativeQQ:()=>native}),
+    isRecalled:()=>recalled,
+  }} as never);
+  const request = {key:'group:50001', messageId:'seq:2'};
+  const load = (signal?:AbortSignal) => service.getMessageWav(request, '12345', signal);
+  await assert.rejects(service.getMessageWav(request, '12346'),/账号/);
+  await assert.rejects(load(AbortSignal.abort()),/取消/);
+  assert.equal(reads,0);
+  const clip = await load();
+  assert.deepEqual(clip.wav,wav);
+  assert.equal(clip.messageId,'id:77');
+  assert.equal(live,0);
+  clip.verify();
+  recalled = true;
+  assert.throws(clip.verify,/撤回/);
+  await assert.rejects(load(),/撤回/);
+  assert.equal(reads,1);
+  recalled = false;
+  allowed = false;
+  assert.throws(clip.verify,/权限|允许/);
+  allowed = true;
+  row.group_id='50002';
+  await assert.rejects(load(),/来源/);
+  row.group_id='50001';
+  row.self_id='12346';
+  await assert.rejects(load(),/来源/);
+  row.self_id='12345';
+  assert.equal(live,0);
+  row.message_id='78';
+  assert.deepEqual((await load()).wav,wav);
+  assert.equal(live,1);
+  bridge.read=async () => { recalled = true; return [row]; };
+  await assert.rejects(load(),/撤回/);
+  recalled = false;
+  bridge.read=async () => { bridge.account = '12346'; return [row]; };
+  await assert.rejects(load(),/账号|切换/);
+  assert.equal(live,1);
+  assert.throws(clip.verify,/账号|切换/);
+  bridge.account = '12345';
+  bridge.read = async()=>[];
+  bridge.call = async()=>{ throw Error('QQ: ENOENT ' + file); };
+  await assert.rejects(load(),error=>{
+    assert.doesNotMatch(String(error), /a\.amr|Ptt|direct-voice-/);
+    assert.match(String(error),/语音/);
+    return true;
+  });
+});
 
 test('voice stays a placeholder until exact message is requested with local transcription configured', async t => {
   assert.equal(extractSegmentsSummary([{type:'record',data:{duration:7}}]).text,'[语音 7秒]');
@@ -57,7 +128,7 @@ test('voice stays a placeholder until exact message is requested with local tran
   const server = http.createServer(async (req, res) => {
     try {
       const handled = await handleMediaRoutes(req, res, new URL(req.url!, 'http://localhost'), {
-        mediaService: service, marketStickers: {} as never, getConfig: () => { throw Error('unexpected config'); },
+        mediaService: service, marketStickers: {} as never, getConfig: () => ({qq:{voiceMode:'local'}} as never),
         scheduler: { getActiveTrustTier: () => 'external', getActiveSourceScope: () => request.key } as never,
         readJsonBody: async input => {
           let text = '';
@@ -89,6 +160,19 @@ test('voice stays a placeholder until exact message is requested with local tran
   assert.equal(calls,1);
   fs.writeFileSync(file,'#!AMR\nchanged');
   await assert.rejects(service.getMessageAudio(request),/校验/);
+});
+
+test('direct mode without an audio handoff never starts local transcription',async()=>{
+  let code = 0, transcriptions = 0;
+  await handleMediaRoutes({method:'POST',headers:{'x-mcp-actor':'foreground'}} as never,{} as never,
+    new URL('http://localhost/api/qq/media/audio'),{
+      getConfig:()=>({qq:{voiceMode:'direct'}}), marketStickers:{},
+      mediaService:{getMessageAudio:()=>{transcriptions++;}},
+      scheduler:{getActiveTrustTier:()=> 'external',getActiveSourceScope:()=> 'group:12345'},
+      readJsonBody:async()=>({key:'group:12345',messageId:'id:2'}),sendJson:(_:unknown,status:number)=>{code=status;},
+    } as never);
+  assert.equal(transcriptions,0);
+  assert.equal(code,403);
 });
 
 test('voice segments favor pauses and preserve continuous speech across boundaries', async () => {

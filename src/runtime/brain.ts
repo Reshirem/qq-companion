@@ -14,6 +14,9 @@ import type {
 export type BrainEngineId = 'grok' | 'agy' | 'native';
 export type TrustTier = 'trusted' | 'external';
 
+/** Repeating this turn could repeat a completed external action. */
+export class NonRetryableTurnError extends Error {}
+
 export interface BrainProfileConfig {
   engine: BrainEngineId;
   providerId: string;

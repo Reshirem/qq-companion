@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { cachedVoice, readVoice, transcribeVoice, voiceCommand } from './voice.ts';
+import { decodeQQVoice } from '../media/voice-audio.ts';
 import path from 'node:path';
 import { checkKnownSecretLeak } from '../runtime/outbound-guard.ts';
 import { prepareImageDetail, type NormalizedCropRect } from '../media/detail.ts';
@@ -460,41 +461,75 @@ export class QQMediaService {
     }
   }
 
-  async getMessageAudio({key, messageId}: {key:string; messageId:string | number}) {
-    const command = voiceCommand(this.rootDir);
-    const { kind, peerId } = parseQQKey(key);
+  private async loadVoice(params: {key:string; messageId:string | number}, account?: string, signal?: AbortSignal) {
+    const { key, kind, peerId } = parseQQKey(params.key);
     const host = this.channel.getMediaHost();
     if (!host.isAllowed(kind, peerId)) throw Error('会话不在允许名单内');
-    const id = host.resolveRef(key,messageId);
+    const id = host.resolveRef(key, params.messageId);
     if (!id) throw Error('请指定语音消息 id: 或 seq:');
     const qq = host.getNativeQQ();
     const bridge = qq?.getMediaBridge();
     if (!qq || !bridge?.call) throw Error('QQ 未连接');
-    const ensureSame = () => {
+    const owner = bridge.account;
+    const root = qq.mediaRoot;
+    const verify = () => {
+      if (signal?.aborted) throw Error('语音读取已取消');
       const current = qq.getMediaBridge();
-      if (host.getNativeQQ() !== qq || current.closed || current.call !== bridge.call || current.account !== bridge.account) {
-        throw Error('语音读取期间 QQ 连接已切换');
+      if (host.getNativeQQ() !== qq || current.closed || current.call !== bridge.call || current.account !== owner ||
+          root !== qq.mediaRoot || (account !== undefined && (!account || account !== owner || host.getAccount() !== account))) {
+        throw Error('语音读取期间 QQ 账号或连接已切换');
       }
+      if (!host.isAllowed(kind, peerId)) throw Error('语音读取权限已变化');
+      if (this.channel.isRecalled?.(key, id)) throw Error('语音已撤回');
+      if (host.resolveRef(key, params.messageId) !== id) throw Error('语音消息引用已变化');
     };
+    verify();
     let bytes: Buffer | null = null;
+    let digest: string | undefined;
     if (bridge.read) {
       const rows = await bridge.read('history', {kind, peer:peerId, anchor:id, count:1, older:true}).catch(() => []) as RawQQMessage[];
-      ensureSame();
+      verify();
       const row = rows.find(m => String(m.message_id) === id);
-      const data = row?.message?.find(s => s.type === 'voice')?.data;
-      if (data) bytes = await cachedVoice(qq.mediaRoot, data);
+      if (row && !matchesQQSource(row, owner, kind, peerId)) throw Error('语音消息来源不匹配');
+      const data = row?.message?.find(s => s.type === 'voice' || s.type === 'record')?.data;
+      if (data) {
+        if (/^[a-f0-9]{32}$/i.test(String(data.md5))) digest = String(data.md5).toLowerCase();
+        bytes = await cachedVoice(root, data);
+      }
     }
     if (!bytes) {
-      ensureSame();
-      const peer = await bridge.resolvePeer(kind,peerId);
-      ensureSame();
-      const item = await bridge.call('local_voice',{peer,messageId:id}) as {file?:string; md5?:string};
-      ensureSame();
-      bytes = await readVoice(qq.mediaRoot,item);
+      verify();
+      const peer = await bridge.resolvePeer(kind,peerId).catch(error => {
+        if (account === undefined) throw error;
+        throw Error('无法定位语音所属会话');
+      });
+      verify();
+      const item = await bridge.call('local_voice',{peer,messageId:id}).catch(() => {
+        throw Error('QQ 原消息没有可用语音，请检查消息或在 QQ 中加载');
+      }) as {file?:string; md5?:string};
+      verify();
+      if (digest && item.md5 && digest !== item.md5.toLowerCase()) throw Error('语音消息校验失败');
+      bytes = await readVoice(root, {file:item.file, md5:digest ?? item.md5}).catch(error => {
+        if (error?.code) throw Error('无法读取本机语音缓存');
+        throw error;
+      });
     }
-    ensureSame();
+    verify();
+    return { key, messageId:'id:' + id, bytes, verify };
+  }
+
+  async getMessageWav(params: {key:string; messageId:string | number}, account: string, signal?: AbortSignal) {
+    const { key, messageId, bytes, verify } = await this.loadVoice(params, account, signal);
+    const wav = await decodeQQVoice(this.rootDir ?? process.cwd(), bytes, signal);
+    verify();
+    return { key, messageId, wav, verify };
+  }
+
+  async getMessageAudio({key, messageId}: {key:string; messageId:string | number}) {
+    const command = voiceCommand(this.rootDir);
+    const { bytes, verify } = await this.loadVoice({key, messageId});
     const transcript = await transcribeVoice(command,bytes);
-    ensureSame();
+    verify();
     return {key,messageId,transcript};
   }
 

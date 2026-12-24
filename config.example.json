@@ -40,6 +40,7 @@
   },
   "qq": {
     "enabled": false,
+    "voiceMode": "local",
     "ntqqStateDir": "./state",
     "ownerQQ": "",
     "allow": {

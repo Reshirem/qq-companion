@@ -24,6 +24,7 @@ import type { QQChannel } from '../qq/channel.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
 import type { BrainManager } from '../runtime/brain-manager.ts';
+import type { AudioInput } from '../runtime/audio-input.ts';
 import type { EvalStore } from '../runtime/eval-store.ts';
 import {
   restoreManagedGrokConfig,
@@ -41,6 +42,7 @@ import { handleSystemRoutes } from './system-routes.ts';
 import { handleWebSearchRoutes } from './web-search-routes.ts';
 
 export interface WebServerDeps {
+  audioInput?: AudioInput;
   rootDir: string;
   dryRun?: boolean;
   getConfig: () => CompanionConfig;
@@ -276,6 +278,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           activeTurn: deps.runtime.getActiveTurn?.() ?? null,
           qq: deps.qqChannel?.getStatus() ?? null,
           voice: deps.mediaService?.voiceStatus?.() ?? null,
+          audioInput: deps.audioInput?.status() ?? null,
           scheduler: deps.scheduler?.getStatus() ?? null,
           decisionBaseRole: deps.decisionGate?.getBaseRoleSnapshot() ?? null,
           memory: deps.memoryStore?.getStatus() ?? null,
@@ -658,6 +661,7 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (
         await handleMediaRoutes(req, res, url, {
+          audioInput: deps.audioInput,
           scheduler: deps.scheduler,
           lifeStore: deps.lifeStore,
           lifeRunner: deps.lifeRunner,

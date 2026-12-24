@@ -8,6 +8,7 @@ import type { NormalizedCropRect } from '../media/detail.ts';
 import type { MarketStickerStore } from '../qq/market-stickers.ts';
 import type { QQCardService, SendQQCardParams } from '../qq/card-service.ts';
 import type { QQMediaService } from '../qq/media-service.ts';
+import type { AudioInput } from '../runtime/audio-input.ts';
 
 import { resolveRequestTrust } from './mcp-context.ts';
 
@@ -15,6 +16,7 @@ export interface MediaRouteContext {
   scheduler?: Parameters<typeof resolveRequestTrust>[1];
   getConfig: () => CompanionConfig;
   mediaService?: QQMediaService;
+  audioInput?: AudioInput;
   lifeStore?: LifeStore;
   lifeRunner?: LifeRunner;
   qqChannel?: QQChannel;
@@ -79,6 +81,20 @@ export async function handleMediaRoutes(
   ctx: MediaRouteContext,
 ): Promise<boolean> {
   const { pathname } = url;
+
+  if (req.method === 'POST' && pathname === '/api/qq/audio-test') {
+    if (resolveRequestTrust(req, ctx.scheduler).actor !== 'webui') {
+      ctx.sendJson(res, 403, { error:'仅控制台可发起原声测试' });
+    } else if (Object.keys(await ctx.readJsonBody(req)).length) {
+      ctx.sendJson(res, 400, { error:'只支持内置合成样本' });
+    } else if (!ctx.audioInput?.status().canTest) {
+      ctx.sendJson(res, 409, { error:'当前模型不可测试或已有测试运行中' });
+    } else {
+      void ctx.audioInput.test();
+      ctx.sendJson(res, 202, ctx.audioInput.status());
+    }
+    return true;
+  }
 
   if (pathname.startsWith('/api/market-stickers/')) {
     if (!ctx.marketStickers) {
@@ -264,7 +280,18 @@ export async function handleMediaRoutes(
         ctx.sendJson(res,403,{error:'仅可听取来源会话语音'});
         return true;
       }
-      ctx.sendJson(res,200,await ctx.mediaService.getMessageAudio({key,messageId:String(body.messageId ?? '')}));
+      const params = {key,messageId:String(body.messageId ?? '')};
+      const id = String(req.headers['x-qq-audio'] || '');
+      if (id || (actor === 'foreground' && ctx.getConfig().qq.voiceMode === 'direct')) {
+        if (actor !== 'foreground' || !id || !ctx.audioInput) {
+          ctx.sendJson(res,403,{error:'当前客户端不支持原声交接'});
+          return true;
+        }
+        const data = await ctx.audioInput.receive(id, params, () => resolveRequestTrust(req,ctx.scheduler), ctx.mediaService);
+        ctx.sendJson(res,200,data);
+      } else {
+        ctx.sendJson(res,200,await ctx.mediaService.getMessageAudio(params));
+      }
       return true;
     }
     if (req.method === 'POST' && pathname === '/api/qq/media/video') {
