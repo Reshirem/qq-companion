@@ -393,10 +393,13 @@ export async function handleQQRoutes(
     ctx.setConfig(nextCfg);
     saveConfig(ctx.rootDir, nextCfg);
     clearProviderModelsCache(id);
-    if (nextCfg.grok.providerId === id && nextCfg.grok.model) {
+    const foreground = nextCfg.brain.foreground;
+    if (foreground.engine === 'grok' && foreground.providerId === id && foreground.model) {
       try {
-        const meta = await resolveProviderModelMeta(nextEntry, nextCfg.grok.model);
-        syncManagedGrokModelConfig({ provider: nextEntry, modelId: nextCfg.grok.model, meta });
+        const meta = await resolveProviderModelMeta(nextEntry, foreground.model);
+        if (ctx.getConfig().brain.foreground === foreground) {
+          syncManagedGrokModelConfig({ provider: nextEntry, modelId: foreground.model, meta });
+        }
       } catch (err) {
         console.warn(`[providers] 同步主会话 ~/.grok/config.toml 模型块失败：${err instanceof Error ? err.message : String(err)}`);
       }

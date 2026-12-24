@@ -137,6 +137,14 @@ export async function handleSystemRoutes(
     };
 
     const nextFg = parseProfile(body.foreground, cfg.brain.foreground);
+    if (body.foreground && nextFg.engine === 'native') {
+      nextFg.providerId ||= cfg.llmProviders.providers[0]?.id ?? '';
+      if (!cfg.llmProviders.providers.some(p => p.id === nextFg.providerId)) {
+        ctx.sendJson(res, 400, { error: `未找到供应商「${nextFg.providerId}」` });
+        return true;
+      }
+    }
+    if (body.foreground && nextFg.engine === 'agy') nextFg.providerId = '';
     const nextEvo = parseProfile(body.evolution, cfg.brain.evolution);
     let nextDelegate = cfg.brain.delegate;
     if (body.delegate === null) {
@@ -167,11 +175,19 @@ export async function handleSystemRoutes(
       );
     }
 
+    const before = ctx.brainManager.getStatus();
     const fgChanged =
       nextFg.engine !== cfg.brain.foreground.engine ||
       nextFg.providerId !== cfg.brain.foreground.providerId ||
       nextFg.model !== cfg.brain.foreground.model ||
-      nextFg.reasoningEffort !== cfg.brain.foreground.reasoningEffort;
+      nextFg.reasoningEffort !== cfg.brain.foreground.reasoningEffort ||
+      (body.foreground && nextFg.engine === 'native' &&
+        (before.engine !== nextFg.engine || before.providerId !== nextFg.providerId ||
+          before.model !== nextFg.model || before.reasoningEffort !== nextFg.reasoningEffort));
+    if (fgChanged && (before.state === 'busy' || before.state === 'starting')) {
+      ctx.sendJson(res, 409, { error: '前台主脑正在启动或生成中，请稍后再切换' });
+      return true;
+    }
 
     const nextCfg: CompanionConfig = {
       ...cfg,
@@ -191,17 +207,28 @@ export async function handleSystemRoutes(
           : {}),
       },
     };
-    ctx.setConfig(nextCfg);
-    saveConfig(ctx.rootDir, nextCfg);
-
-    let runtimeStatus = ctx.brainManager.getStatus();
-    if (fgChanged) {
-      runtimeStatus = await ctx.brainManager.switchForegroundBrain(nextFg, {
-        resetSession: body.resetSession === true,
-        carryoverGuidance: body.carryover === true ? nextCfg.brain.compactPrompt : undefined,
-      });
-      ctx.scheduler?.clearBackoff();
+    let runtimeStatus = before;
+    // A new driver reads its CLI settings during construction. Same-engine
+    // model changes can be applied before publishing the new configuration.
+    const crossing = fgChanged && before.engine !== nextFg.engine;
+    if (crossing) ctx.setConfig(nextCfg);
+    try {
+      if (fgChanged) {
+        runtimeStatus = await ctx.brainManager.switchForegroundBrain(nextFg, {
+          resetSession: body.resetSession === true,
+          carryoverGuidance: body.carryover === true ? nextCfg.brain.compactPrompt : undefined,
+        });
+      }
+      saveConfig(ctx.rootDir, nextCfg);
+      if (!crossing) ctx.setConfig(nextCfg);
+    } catch (err) {
+      if (crossing) ctx.setConfig(cfg);
+      if (fgChanged && (crossing || runtimeStatus !== before)) {
+        await ctx.brainManager.switchForegroundBrain(cfg.brain.foreground);
+      }
+      throw err;
     }
+    if (fgChanged) ctx.scheduler?.clearBackoff();
     ctx.onEvolutionChange?.();
     ctx.sendJson(res, 200, { ok: true, brain: nextCfg.brain, runtime: runtimeStatus });
     return true;

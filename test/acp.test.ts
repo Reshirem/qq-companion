@@ -136,9 +136,12 @@ rl.on('line', (line) => {
   const evalStore = new EvalStore(':memory:');
   const deltas: string[] = [];
   const children: Promise<void>[] = [];
+  let prepared = 0;
   const rt = new GrokAcpRuntime({
     cli: process.execPath,
+    prepareInitialModel: () => { prepared++; },
     spawnProcess: (cli, _, options) => {
+      assert.equal(prepared, 1, 'prepare the initial provider before spawning, never reapply it on switch');
       const child = spawn(cli, [fakeScript], options);
       children.push(new Promise(resolve => child.once('close', () => resolve())));
       return child;
@@ -163,6 +166,7 @@ rl.on('line', (line) => {
   });
   const readPrompt = (): string => JSON.parse(fs.readFileSync(path.join(tmpDir, 'prompt.json'), 'utf8'))[0].text;
   rt.on('text_delta', (ev: { text: string }) => deltas.push(ev.text));
+  assert.equal(prepared, 0);
   await rt.start();
   assert.equal(rt.getStatus().sessionId, 'sess-fake-01');
   await rt.setModel('grok-4.6', 'medium');

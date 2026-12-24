@@ -189,13 +189,13 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       skills: mcp.skills,
       trustedExtensionIds: mcp.trustedExtensionIds,
     });
-    const effectiveModel = this.syncGrokManagedProvider(profile);
     return new GrokAcpRuntime({
       cli: cfg.brain.grokCli,
       cwd: this.opts.rootDir,
       pluginDir: bundle.pluginDir,
       providerId: profile.providerId,
-      model: effectiveModel,
+      model: resolveActiveGrokModelId(profile),
+      prepareInitialModel: () => this.syncGrokManagedProvider(profile),
       reasoningEffort: profile.reasoningEffort,
       ...this.promptBundle,
       gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,
@@ -289,13 +289,13 @@ export class BrainManager extends EventEmitter implements BrainRuntime {
       skills: params.guardMode === 'no_tools' ? [] : params.skills,
       trustedExtensionIds: params.trustedExtensionIds,
     });
-    const effectiveModel = this.syncGrokManagedProvider(params.profile);
     return new GrokAcpRuntime({
       cli: cfg.brain.grokCli,
       cwd,
       pluginDir: bundle.pluginDir,
       providerId: params.profile.providerId,
-      model: effectiveModel,
+      model: resolveActiveGrokModelId(params.profile),
+      prepareInitialModel: () => this.syncGrokManagedProvider(params.profile),
       reasoningEffort: params.profile.reasoningEffort,
       ...promptInfo,
       gitCommit: this.opts.gitCommit, getGitCommit: this.opts.getGitCommit,

@@ -223,8 +223,6 @@ function App() {
           key=${tab + '/' + view}
           view=${view} statusData=${statusData} runtime=${rt}
           providers=${statusData.config.providers || []}
-          activeProviderId=${statusData.config.grok?.providerId || ''}
-          activeConfigModel=${statusData.config.grok?.model || ''}
           turns=${turns} liveTurn=${liveTurn} liveEvoTurn=${liveEvoTurn}
           openEval=${id => { location.hash = '#/eval/' + id; }} initialId=${evalId}
           onRefresh=${refreshAll} onError=${setErrorMsg}

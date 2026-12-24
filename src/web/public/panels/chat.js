@@ -45,15 +45,21 @@ function describeModelSwitch(prevModel, prevEffort, nextModel, nextEffort, manag
 
 export function ChatPanel({
   openEval,
+  statusData,
   runtime,
-  providers = [],
-  activeProviderId = '',
-  activeConfigModel = '',
   turns,
   liveTurn,
   onRefresh,
   onError,
 }) {
+  const foreground = statusData?.config?.brain?.foreground;
+  const providers = statusData?.config?.providers || [];
+  const engine = runtime?.engine || foreground?.engine;
+  const grok = engine === 'grok';
+  const activeProviderId = engine === 'agy' ? '' : runtime?.providerId ?? foreground?.providerId ?? '';
+  // Only Grok exposes a managed profile key instead of the upstream model ID.
+  const activeModel = grok && activeProviderId ? foreground?.model : runtime?.model || foreground?.model;
+  const providerName = providers.find(p => p.id === activeProviderId)?.name || activeProviderId;
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -66,11 +72,11 @@ export function ChatPanel({
   const isBusy = runtime?.state === 'busy' || runtime?.state === 'starting' || sending || switching || resetting;
 
   const chatProviders = providers.filter((p) => p.preset !== 'custom' || Boolean(p.baseUrl));
-  const managedPrefixes = providers.map((p) => `${p.id}--`);
+  const managedPrefixes = grok ? providers.map((p) => `${p.id}--`) : [];
 
   useEffect(() => {
     setSelectedProvider(activeProviderId || '');
-  }, [activeProviderId]);
+  }, [engine, activeProviderId]);
 
   async function loadProviderModels(providerId, force = false) {
     const pid = String(providerId || '').trim();
@@ -169,9 +175,12 @@ export function ChatPanel({
     if (!cleanModel || isBusy) return;
     setSwitching(true);
     try {
-      await apiFetch('/api/runtime/model', {
+      const efforts = providerModelsMap[nextProviderId]?.models?.find(m => m.id === cleanModel)?.efforts;
+      const reasoningEffort = efforts?.length && !efforts.includes(nextEffort) ? efforts[0] : nextEffort;
+      const foreground = { providerId: nextProviderId, model: cleanModel, reasoningEffort };
+      await apiFetch(grok ? '/api/runtime/model' : '/api/brain/config', {
         method: 'POST',
-        body: { providerId: nextProviderId, model: cleanModel, reasoningEffort: nextEffort },
+        body: grok ? foreground : { foreground },
       });
       await onRefresh();
     } catch (err) {
@@ -206,13 +215,11 @@ export function ChatPanel({
   const providerChatOnly = providerAll.filter((m) => m.type === 'chat' || !m.type);
   const providerModels = providerChatOnly.length ? providerChatOnly : providerAll.filter((m) => m.type !== 'embedding');
   const isViewingActiveProvider = selectedProvider === (activeProviderId || '');
-  const currentSelectValue = isViewingActiveProvider
-    ? (selectedProvider ? (activeConfigModel || '') : (runtime?.model || 'grok-4.7'))
-    : '';
+  const currentSelectValue = isViewingActiveProvider ? activeModel || '' : '';
   const activeEffortListRaw = (() => {
     if (activeProviderId) {
       const activeList = providerModelsMap[activeProviderId]?.models || [];
-      const found = activeList.find((m) => m.id === activeConfigModel);
+      const found = activeList.find((m) => m.id === activeModel);
       if (found?.efforts?.length) return found.efforts;
     } else {
       const found = nativeModels.find((m) => m.id === runtime?.model);
@@ -243,21 +250,21 @@ export function ChatPanel({
     <div class="chat-wrap">
       <div class="topbar">
         <details class="model-picker">
-          <summary>${runtime?.roleName || '未选角色'}　·　${runtime?.model || '选择模型'}</summary>
+          <summary>${runtime?.roleName || '未选角色'}　·　${providerName ? providerName + ' / ' : ''}${activeModel || '选择模型'}</summary>
           <div class="topbar-group">
-          <select
+          ${engine !== 'agy' && html`<select
             value=${selectedProvider}
             disabled=${isBusy}
-            title="选择主会话模型渠道（切换外部供应商时自动动态写入 ~/.grok/config.toml 并重载 Grok CLI）"
+            title=${grok ? '切换外部供应商时更新 Grok CLI 配置' : '先选择供应商，再选择模型生效'}
             onChange=${(e) => setSelectedProvider(e.target.value)}
           >
-            <option value="">渠道：Grok CLI</option>
+            ${grok && html`<option value="">渠道：Grok CLI</option>`}
             ${chatProviders.map((p) => html`
               <option value=${p.id}>
                 渠道：${p.name}${p.hasApiKey ? '' : '（未配Key）'}
               </option>
             `)}
-          </select>
+          </select>`}
           <select
             value=${currentSelectValue}
             disabled=${isBusy || (Boolean(selectedProvider) && Boolean(providerEntry?.loading) && providerModels.length === 0)}
@@ -287,8 +294,8 @@ export function ChatPanel({
           ` : null}
           <select
             value=${currentEffortValue}
-            disabled=${isBusy}
-            onChange=${(e) => handleModelChange(activeProviderId || '', activeProviderId ? activeConfigModel : (runtime?.model || 'grok-4.7'), e.target.value)}
+            disabled=${isBusy || !isViewingActiveProvider}
+            onChange=${(e) => handleModelChange(activeProviderId, activeModel, e.target.value)}
           >
             ${activeEffortList.map((ef) => html`<option value=${ef}>思考：${ef}</option>`)}
           </select>

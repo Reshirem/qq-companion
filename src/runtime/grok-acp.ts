@@ -56,6 +56,8 @@ export interface AcpStatusSnapshot {
 }
 
 export interface GrokAcpOptions {
+  /** Defer user-level config writes until the CLI is actually needed. */
+  prepareInitialModel?: () => void;
   spawnProcess?: (cli: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
   cli: string;
   cwd: string;
@@ -906,6 +908,8 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
 
   private async doStart(options: { resetSession?: boolean }): Promise<void> {
     this.stop();
+    this.opts.prepareInitialModel?.();
+    this.opts.prepareInitialModel = undefined;
     if (options.resetSession) {
       this.sessionId = '';
       this.opts.onSessionIdChange?.('');
@@ -1050,6 +1054,8 @@ export class GrokAcpRuntime extends EventEmitter implements BrainRuntime {
     const modelChanged = model !== prevModel;
     const shouldRestart = Boolean(options.forceRestart || modelChanged);
     const canResumeRunning = (this.state === 'ready' && Boolean(this.sessionId)) || (this.state === 'error' && shouldRestart);
+    // A model switch has already synced its own profile, including catalog metadata.
+    if (modelChanged || options.providerId !== undefined) this.opts.prepareInitialModel = undefined;
     this.opts.model = model;
     this.opts.reasoningEffort = reasoningEffort;
     if (options.providerId !== undefined) this.opts.providerId = options.providerId;

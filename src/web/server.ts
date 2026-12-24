@@ -9,7 +9,6 @@ import {
   buildSystemPrompt,
   listRoleCards,
   normalizeEffort,
-  resolveActiveGrokModelId,
   saveConfig,
   type CompanionConfig,
 } from '../config.ts';
@@ -355,26 +354,34 @@ export function createWebServer(deps: WebServerDeps): http.Server {
 
       if (req.method === 'POST' && pathname === '/api/runtime/model') {
         const body = await readJsonBody(req);
+        const foreground = cfg.brain.foreground;
+        const before = deps.runtime.getStatus();
+        const grok = foreground.engine === 'grok';
         const providerId = body.providerId !== undefined
           ? String(body.providerId ?? '').trim().toLowerCase().slice(0, 64)
-          : cfg.grok.providerId;
-        const model = String(body.model ?? cfg.grok.model).replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
-        let effort = normalizeEffort(body.reasoningEffort, cfg.grok.reasoningEffort);
+          : foreground.providerId || before.providerId;
+        const model = String(body.model ?? foreground.model).replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+        let effort = normalizeEffort(body.reasoningEffort, foreground.reasoningEffort);
         if (!model) {
           sendJson(res, 400, { error: '模型名不能为空' });
           return;
         }
-        const rtState = deps.runtime.getStatus().state;
-        if (rtState === 'busy') {
+        if (before.state === 'busy') {
           sendJson(res, 409, { error: '当前回合正在运行，请等待结束或先中止后再切换模型' });
           return;
         }
-        if (rtState === 'starting') {
-          sendJson(res, 409, { error: 'ACP 正在启动中，请稍候完成后再切换模型' });
+        if (before.state === 'starting' || before.engine !== foreground.engine) {
+          sendJson(res, 409, { error: '前台引擎正在切换，请刷新后重试' });
           return;
         }
-
-        const prevProfileKey = resolveActiveGrokModelId(cfg.grok);
+        if (foreground.engine === 'native' && !providerId) {
+          sendJson(res, 400, { error: 'Native 需要选择供应商' });
+          return;
+        }
+        if (foreground.engine === 'agy' && providerId) {
+          sendJson(res, 400, { error: 'agy 使用 CLI 自带的模型渠道' });
+          return;
+        }
         let snapshot: ManagedGrokConfigSnapshot | null = null;
         let profileKey = model;
         try {
@@ -385,19 +392,25 @@ export function createWebServer(deps: WebServerDeps): http.Server {
               return;
             }
             const meta = await resolveProviderModelMeta(provider, model);
+            if (deps.getConfig() !== cfg || deps.runtime.getStatus().state === 'busy') {
+              sendJson(res, 409, { error: '前台或配置已变化，请刷新后重试' });
+              return;
+            }
             if (meta?.efforts?.length && !meta.efforts.includes(effort)) {
               effort = meta.efforts[0];
             }
-            snapshot = syncManagedGrokModelConfig({ provider, modelId: model, meta });
-            profileKey = snapshot.profileKey;
-          } else {
+            if (grok) {
+              snapshot = syncManagedGrokModelConfig({ provider, modelId: model, meta });
+              profileKey = snapshot.profileKey;
+            }
+          } else if (grok) {
             snapshot = syncManagedGrokModelConfig(null);
             // Native Grok models only advertise their own tier menu (low..xhigh);
             // clamp wider upstream tiers (e.g. max) back to a supported/native effort.
             const nativeMeta = deps.runtime.getStatus().availableModels.find((m) => m.id === model);
             if (nativeMeta?.efforts?.length && !nativeMeta.efforts.includes(effort)) {
-              effort = nativeMeta.efforts.includes(cfg.grok.reasoningEffort)
-                ? cfg.grok.reasoningEffort
+              effort = nativeMeta.efforts.includes(foreground.reasoningEffort)
+                ? foreground.reasoningEffort
                 : nativeMeta.efforts[0];
             }
           }
@@ -406,48 +419,41 @@ export function createWebServer(deps: WebServerDeps): http.Server {
           return;
         }
 
-        const forceRestart = Boolean(
-          snapshot.changed || providerId !== cfg.grok.providerId || profileKey !== prevProfileKey,
-        );
+        const nextProfile = { ...foreground, providerId, model, reasoningEffort: effort };
+        const forceRestart = grok && (snapshot?.changed || providerId !== before.providerId || profileKey !== before.model);
         try {
-          const status = await deps.runtime.setModel(profileKey, effort, { forceRestart });
+          const status = grok
+            ? await deps.runtime.setModel(profileKey, effort, { forceRestart, providerId })
+            : await deps.runtime.switchForegroundBrain(nextProfile);
           if (
-            providerId &&
+            grok && providerId &&
             status.state === 'ready' &&
             status.availableModels.length > 0 &&
             !status.availableModels.some((m) => m.id === profileKey)
           ) {
             throw new Error(`Grok CLI 重载后未识别模型「${profileKey}」，已回滚 ~/.grok/config.toml`);
           }
-          deps.scheduler?.clearBackoff();
           const nextCfg: CompanionConfig = {
             ...cfg,
-            brain: {
-              ...cfg.brain,
-              foreground: {
-                ...cfg.brain.foreground,
-                providerId,
-                model,
-                reasoningEffort: effort,
-              },
-            },
-            grok: { ...cfg.grok, providerId, model, reasoningEffort: effort },
+            brain: { ...cfg.brain, foreground: nextProfile },
+            grok: grok ? { ...cfg.grok, providerId, model, reasoningEffort: effort } : cfg.grok,
           };
-          deps.setConfig(nextCfg);
           saveConfig(deps.rootDir, nextCfg);
+          deps.setConfig(nextCfg);
+          deps.scheduler?.clearBackoff();
           sendJson(res, 200, {
             ok: true,
             runtime: status,
             brain: nextCfg.brain,
             grok: nextCfg.grok,
-            managedProfileKey: providerId ? profileKey : '',
-            configUpdated: snapshot.changed,
+            managedProfileKey: snapshot?.profileKey ?? '',
+            configUpdated: snapshot?.changed ?? false,
           });
         } catch (err) {
-          restoreManagedGrokConfig(snapshot);
-          if (forceRestart && rtState === 'ready' && prevProfileKey) {
+          if (snapshot) restoreManagedGrokConfig(snapshot);
+          if (before.state === 'ready' && before.model) {
             try {
-              await deps.runtime.setModel(prevProfileKey, cfg.grok.reasoningEffort, { forceRestart: true });
+              await deps.runtime.setModel(before.model, before.reasoningEffort, { providerId: before.providerId, forceRestart });
             } catch {}
           }
           sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
