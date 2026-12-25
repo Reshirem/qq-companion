@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -217,51 +215,6 @@ test('workspace file preview lists safe files and blocks path traversal', () => 
   }
 });
 
-test('life stdio MCP server responds to initialize and exposes life, drawing and delegate tools', async () => {
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'life', 'mcp-server.ts')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, QQ_COMPANION_ROOT: ROOT, LIFE_MCP_ACTOR: 'solo' },
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  const replies: Array<Record<string, unknown>> = [];
-  rl.on('line', (line) => {
-    try { replies.push(JSON.parse(line) as Record<string, unknown>); } catch {}
-  });
-
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('life MCP timeout')), 5000);
-    const check = setInterval(() => {
-      if (replies.length >= 2) {
-        clearInterval(check);
-        clearTimeout(timer);
-        resolve();
-      }
-    }, 30);
-  });
-
-  child.kill();
-  const init = replies.find((r) => r.id === 1)?.result as Record<string, unknown>;
-  assert.equal((init.serverInfo as Record<string, unknown>).name, 'life');
-  const list = replies.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> };
-  assert.deepEqual(
-    list.tools.map((t) => t.name),
-    [
-      'self_state_get',
-      'self_state_update',
-      'self_schedule_create',
-      'self_schedule_list',
-      'self_schedule_cancel',
-      'self_thought_push',
-      'self_thought_resolve',
-      'self_draw',
-      'self_delegate',
-      'self_delegate_list',
-    ],
-  );
-});
 
 test('dual-file role cards isolate .ext.md and buildSystemPrompt appends extraAppendix cleanly', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-dual-role-'));

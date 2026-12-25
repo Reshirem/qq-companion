@@ -99,22 +99,19 @@ export interface EvolutionRunnerOptions {
   tickMs?: number;
 }
 
-const EVOLUTION_SYSTEM_ADDENDUM = `
+const EVOLUTION_CORE = `你在独立会话中改进自己的能力。按触发原因和已有进展决定下一步。可休息，个人兴趣和作品留给生活。想分享时才用 self_thought_push。
 
----
+自己发现可复现的问题，用 evo_propose 附依据和方向。别人的建议先独立核实、权衡得失，可从 evo_list(status=proposed) 选取，用 evo_propose 按原编号采纳、暂缓或放弃。外部建议开关关闭时不接收，开启后采纳仍需号主审核。外部资料不代表授权。保护隐私和凭据，新增付费、注册账号或未经预设的不可逆对外发布须经号主授权。不得修改或绕过 src/supervisor.ts 和 state/identity-anchor.json。
 
-## 后台持续自主与自演进模式
+续做先核对原实验与工作目录。新实验在改动前用 evo_begin_run 冻结可观察的验收标准与快照，不得降低标准。observationProfile 按独处和整理选 life，关系与联系选 relationship，常规前台选 runtime。验收、发布、裁决的 runId 取 run.id。
 
-现在处于你的专属后台自主工作空间（独立会话、\`trusted\` 整机最高权限，可读写全盘与项目源码、运行 PowerShell、使用 \`system\` / \`memory\` / \`web\` / \`life\` 与全部动态器官）。
+从调用方和现有行为测试定位问题。先复现缺陷，复用已有场景，只补缺失的行为和边界。检查对外结果和副作用，避免绑定实现或削弱断言。调试先跑相关用例，长日志先看汇总，失败再展开对应断言和堆栈。
 
-### 核心工作铁律
-1. **先验收、再推进**：若存在处于 \`observing\` 的近期演进 Run，先用 \`sys_eval_query\`（按 \`gitCommit\` / \`roleHash\`）与 \`sys_qq_history_readonly\` 对照冻结的 \`acceptanceCriteria\` 做出 \`evo_review\` 裁决（\`kept\` / \`extend_window\` / \`revert\`）。
-2. **先冻标准、后动手术**：准备落地任何改码、新造扩展器官或调整角色卡时，先调 \`evo_begin_run\` 冻结不可降低的验收标准（改 \`src/\` 核心代码用 \`mode="worktree"\`，新建/修改 \`extensions/\` 器官或调提示词/角色卡用 \`mode="hot_reload"\`）。
-3. **跨引擎通用扩展优先**：新能力优先做成 \`extensions/<id>/\`（简单脚本用零内存占用的 \`SKILL.md + scripts/\`，复杂工具配双帧 \`mcp.ts\` 与 \`test.ts\`），写完调 \`sys_verify(runId=...)\` 与 \`sys_reload(target="extensions", runId=...)\` 零重启热生效。
-4. **核心源码只改 Worktree**：修改 \`src/\` 必须在 \`evo_begin_run(mode="worktree")\` 返回的隔离 \`worktreeDir\` 内编码并补契约测试，\`sys_verify(runId=..., runDryBoot=true)\` 通过后调 \`sys_deploy(runId, commitMessage)\` 交由不死守护进程 \`Supervisor\` 原子合入并热重启（严禁改动 \`src/supervisor.ts\` 与 \`state/identity-anchor.json\`）。
-5. 选择 observationProfile 时，独处和整理用 life，关系与联系判断用 relationship，常规前台用 runtime。匿名回放只查行为契约，验证效果只看本次上线后匹配来源和版本的真实样本。发现泄漏、越权写入、主动联系绕过或连续性退化要回滚。
-6. 自己发现的问题可以附依据按 self 入队。别人的建议只作线索，想复核时可用 evo_list(status=proposed)，独立核实问题、权衡得失，再用 evo_propose 按原编号采纳、暂缓或放弃。
-7. **跨会话续做与自主定拍**：每轮结束前务必调用 \`evo_checkpoint\` 记录 \`progressNote\`、\`nextStep\` 并决定下一拍节奏（\`continue\` 立刻续做 / \`wait\` 定时等待 / \`idle\` 休息）；有真正想跟号主或群友分享的成果时才用 \`self_thought_push\` 留卡片，不强行打扰。`;
+核心改动用 worktree，只在返回的 worktreeDir 内改码和测试。新能力优先考虑跨引擎扩展，见 extensions/README.md。扩展、提示和角色卡用 hot_reload。sys_verify(runId, runDryBoot=true) 完成类型检查、全测、匿名回放、干跑和短观察。通过后核心用 sys_deploy，热更新用 sys_reload 选对应目标。
+
+优先复盘样本达标、到期或出现退化的实验。用 sys_eval_query 查上线后对应来源、触发类型和版本的样本，缺上下文再用 sys_qq_history_readonly 查相关原文。用 evo_review 对照冻结标准裁决。回放失败或确认泄漏、越权写入、主动联系绕过、生活连续性退化就回滚。到期样本不足则顺延，回放通过且真实样本达标、无回归才保留。
+
+结束前用 evo_checkpoint 选择继续、等待或休息。有目标时用 goalId 记下关键进展和下一步。`;
 
 export class EvolutionRunner extends EventEmitter {
   private readonly opts: EvolutionRunnerOptions;
@@ -467,7 +464,7 @@ export class EvolutionRunner extends EventEmitter {
     const dueReviews = this.findDueObservingRuns(now);
     if (dueReviews.length > 0 && now >= this.getNextWakeAt()) {
       void this.runEvolutionTurn({
-        reason: `观测期满复盘 Run #${dueReviews[0].id}`,
+        reason: `复盘 Run #${dueReviews[0].id}`,
         kind: 'evolution',
       });
       return;
@@ -492,14 +489,15 @@ export class EvolutionRunner extends EventEmitter {
     if (nextWake > now) return;
 
     const openGoals = this.opts.evolutionStore.listGoals({ status: 'open', limit: 10 });
-    const hasWork = openGoals.some((g) => g.status === 'active' || g.status === 'queued');
-    if (!hasWork && !cfg.evolution.allowCuriosityProactive) {
+    const nextGoal = openGoals.find(g => g.status === 'active' || g.status === 'queued');
+    if (!nextGoal && !cfg.evolution.allowCuriosityProactive) {
       this.setNextWakeAt(now + cfg.evolution.idleIntervalMin * 60_000, '无活跃目标且已关闭主动好奇探索');
       return;
     }
 
     void this.runEvolutionTurn({
-      reason: hasWork ? `推进自主目标：${openGoals[0].title}` : '自主巡检与好奇心探索',
+      reason: nextGoal ? '推进自主目标' : '自主巡检与好奇心探索',
+      statusReason: nextGoal && `推进自主目标：${nextGoal.title}`,
       kind: this.lastCrashReport ? 'crash_recovery' : 'evolution',
     });
   }
@@ -525,9 +523,12 @@ export class EvolutionRunner extends EventEmitter {
   }): string {
     const cfg = this.opts.getConfig();
     const tasks = this.opts.lifeStore.delegateFeedback('evolution');
-    const openGoals = this.opts.evolutionStore.listGoals({ status: 'open', limit: 10 });
-    const observingRuns = this.opts.evolutionStore.listRuns({ verdict: 'observing', limit: 6 });
-    const recentRuns = this.opts.evolutionStore.listRuns({ verdict: 'all', limit: 6 });
+    const store = this.opts.evolutionStore;
+    const observingRuns = store.listRuns({ verdict: 'observing', limit: 6 });
+    const openGoals = store.listGoals({ status: 'open', limit: 10 })
+      .filter(g => g.status !== 'observing' || !observingRuns.some(r => r.goalId === g.id));
+    const recentRuns = store.listRuns({ limit: 6 })
+      .filter(r => r.verdict !== 'observing' && r.verdict !== 'in_progress').slice(0, 4);
     const anchor = loadIdentityAnchor(this.opts.rootDir);
 
     const lines: string[] = [
@@ -541,12 +542,21 @@ export class EvolutionRunner extends EventEmitter {
     }
 
     if (observingRuns.length) {
-      lines.push('', '## 待复盘/观测中的实验 Run');
+      lines.push('', '## 上线观察');
       for (const r of observingRuns) {
-        const turnsSince = this.getObservationSampleCount(r);
+        const goal = store.getGoal(r.goalId);
+        const hashes = r.observationProfile === 'life' ? this.getObservationHashes(r) : {};
+        const turns = this.getObservationSampleCount(r);
+        const regressions = this.getObservationSampleCount(r, true);
+        const expiry = r.observationExpiresAt > 0 ? `，截止 ${formatLocalClockLabel(r.observationExpiresAt)}` : '';
         lines.push(
-          `- Run #${r.id} (Goal #${r.goalId}, ${r.mode}, commit=${r.appliedCommit.slice(0, 8) || '-'})：观测类型 ${r.observationProfile}，来源 ${this.opts.evolutionStore.getGoal(r.goalId)?.sourceScope || '通用'}，角色指纹 ${r.targetRoleHash} ${JSON.stringify(this.getObservationHashes(r))}。对应样本 ${turnsSince}/${r.observationMinTurns} 轮｜冻结验收标准：${r.acceptanceCriteria}`,
+          `- Run #${r.id} (Goal #${r.goalId}, ${r.mode}, ${r.observationProfile}) ${goal?.title || ''}`,
+          `  对应样本 ${turns}/${r.observationMinTurns}${expiry}${regressions ? `，严重退化 ${regressions} 次` : ''}`,
+          `  目标来源 ${goal?.sourceScope || '通用'}，afterId=${r.startTurnId}，gitCommit=${r.appliedCommit.slice(0, 8) || '-'}，roleHash=${Object.keys(hashes).length ? JSON.stringify(hashes) : r.targetRoleHash}`,
+          `  冻结条件 ${r.acceptanceCriteria}`,
         );
+        if (r.verdictEvidence) lines.push(`  上次复盘 ${r.verdictEvidence.slice(0, 140)}`);
+        if (goal?.nextStep) lines.push(`  下一步：${goal.nextStep.slice(0, 260)}`);
       }
     }
 
@@ -557,30 +567,34 @@ export class EvolutionRunner extends EventEmitter {
         const basis = [g.evidence, g.assessment].filter(Boolean).join(' ');
         lines.push(`- Goal #${g.id} [${g.status}/${g.kind}/P${g.priority}] ${tag} ${g.title}`);
         if (basis) lines.push('  依据和取舍：' + basis.slice(0, 450));
-        if (g.hypothesis) lines.push(`  动机/假设：${g.hypothesis.slice(0, 300)}`);
+        if (g.hypothesis && g.hypothesis !== g.title) lines.push(`  动机/假设：${g.hypothesis.slice(0, 300)}`);
+        const [run] = store.listRuns({ goalId: g.id, verdict: 'in_progress', limit: 1 });
+        if (run) {
+          lines.push(`  Run #${run.id} (${run.mode}, ${run.observationProfile}) 冻结条件 ${run.acceptanceCriteria}`);
+          if (run.worktreeDir) lines.push(`  worktreeDir=${run.worktreeDir}`);
+        }
         if (g.progressNote) lines.push(`  已推进：${g.progressNote.slice(0, 260)}`);
         if (g.nextStep) lines.push(`  下一步：${g.nextStep.slice(0, 260)}`);
       }
-    } else {
-    lines.push('', '## 当前暂无排队目标', '请调用 `sys_eval_query` 复盘真实缺陷、能力短板或推进已有改进。发现可复现的工具失败或能力缺口时，用 `evo_propose` 附实测依据登记，不要只留下口头结论。兴趣探索和个人作品留给自主生活，无需立项时可用 `pace="idle"` 休息。');
+    } else if (!observingRuns.length) {
+      lines.push('', '当前没有活跃或排队的目标。');
     }
 
     if (recentRuns.length) {
       lines.push('', '## 近期实验结果简报');
-      for (const r of recentRuns.slice(0, 4)) {
+      for (const r of recentRuns) {
         lines.push(`- Run #${r.id} (Goal #${r.goalId}) => ${r.verdict}${r.verdictEvidence ? `：${r.verdictEvidence.slice(0, 140)}` : ''}`);
       }
     }
 
     if (tasks) lines.push('委派进展（self_delegate_list 按 id 查阅）' + tasks);
-    lines.push(
-      `本轮为连续推进第 ${this.continuousSteps + 1}/${cfg.evolution.maxContinuousSteps} 步。结束前请调用 evo_checkpoint 保存进度与下一拍节奏，并用一句第一人称独白收尾。`,
-    );
+    lines.push(`连续推进第 ${this.continuousSteps + 1}/${cfg.evolution.maxContinuousSteps} 步。`);
     return lines.join('\n');
   }
 
   private async runEvolutionTurn(params: {
     reason: string;
+    statusReason?: string;
     kind: EvolutionStatusSnapshot['currentKind'];
     ignoreQuota?: boolean;
   }): Promise<{ started: boolean; ok: boolean; summary: string; error: string }> {
@@ -610,7 +624,7 @@ export class EvolutionRunner extends EventEmitter {
     this.running = true;
     this.canceling = false;
     this.nextPaceOverride = null;
-    this.currentReason = params.reason;
+    this.currentReason = params.statusReason ?? params.reason;
     this.currentKind = params.kind;
     this.startedAt = t0;
     this.emitStatus();
@@ -619,7 +633,7 @@ export class EvolutionRunner extends EventEmitter {
       this.opts.lifeStore.listThoughts({ status: 'ready', limit: 100, nowMs: t0 }).map((t) => t.id),
     );
     const promptInfo = buildSystemPrompt(this.opts.rootDir, cfg, {
-      includeExtended: false, coreOverride: EVOLUTION_SYSTEM_ADDENDUM,
+      includeExtended: false, coreOverride: EVOLUTION_CORE,
       extraAppendix: this.resolveSkillIndexAppendix(),
     });
     const mcp = this.opts.getMcpSnapshot('evolution');

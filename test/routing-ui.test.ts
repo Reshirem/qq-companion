@@ -15,8 +15,9 @@ class Dom {
   handlers: Record<string, (event: object) => unknown> = {};
   children: Dom[] = [];
   parentNode?: Dom;
-  setAttribute() {}
-  removeAttribute() {}
+  attributes = new Map<string, string>();
+  setAttribute(key: string, value: string) { this.attributes.set(key, String(value)); }
+  removeAttribute(key: string) { this.attributes.delete(key); }
   addEventListener(key: string, handler: typeof this.handlers[string]) { this.handlers[key] = handler; }
   removeEventListener(key: string) { delete this.handlers[key]; }
   insertBefore(child: Dom, before?: Dom) {
@@ -48,7 +49,7 @@ const acp = {engine:'agy-acp', providerId:'', model:'gemini-high', reasoningEffo
 const providers = [{ id:'external', name:'External', preset:'custom', baseUrl:'http://localhost', enabled:true },
   { id:'disabled-api', name:'Off', preset:'custom', baseUrl:'http://localhost', enabled:false }];
 
-function fixture(t: TestContext, catalogOk = true) {
+function fixture(t: TestContext, catalogOk = true, models: { id: string; type?: string }[] = [{ id: 'm1' }]) {
   const root = new Dom();
   const host = root as unknown as HTMLElement;
   t.after(()=>act(()=>render(null,host)));
@@ -83,7 +84,7 @@ function fixture(t: TestContext, catalogOk = true) {
     else reads.push(url);
     if(url==='/api/brain/routing') return Response.json(data);
     if(url.startsWith('/api/brain/agy-catalog')) return Response.json({models:{ok:catalogOk,items:[{id:'gemini-high'}]}});
-    return Response.json({ok:true,message:'已连通',models:[{id:'m1'}]});
+    return Response.json({ok:true,message:'已连通',models});
   });
   async function show(view:string, scene = 'foreground') {
     const runtime={...acp, availableModels:[{id:acp.model}],state:'ready'};
@@ -96,6 +97,13 @@ function fixture(t: TestContext, catalogOk = true) {
       await new Promise(resolve=>setImmediate(resolve));
     });
     await act(async()=>{await new Promise(resolve=>setImmediate(resolve));});
+    if (view === 'routing') {
+      // Catalog loading begins after the scene editor mounts.
+      for (let i = 0; i < 10 && root.text.includes('加载中…'); i++) {
+        await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+      }
+      assert.doesNotMatch(root.text, /加载中…/);
+    }
   }
   return {root,show,writes,reads};
 }
@@ -217,8 +225,35 @@ test('门禁限定 API 渠道，绘图独立设置额度且不能添加聊天备
 });
 
 test('agy 目录失败明确显示可以手填，静态选项不能当成在线目录', async t => {
-  const {root,show} = fixture(t, false);
-  await show('routing','solo');
-  await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
-  assert.match(root.text,/目录不可用，可手动输入/);
+  const { root, show, writes } = fixture(t, false);
+  await show('routing', 'solo');
+  const backup = root.tags('fieldset')[1];
+  assert.match(backup.text, /目录不可用，可手动输入/);
+  assert.deepEqual(backup.tags('datalist')[0].tags('option').map(o => o.value), []);
+  assert.equal(backup.field('模型 ID').value, acp.model);
+  await backup.field('模型 ID').fire('input', 'manual-high');
+  await root.tags('form')[0].fire('submit');
+  assert.deepEqual(writes, [{ url: '/api/brain/routing', body: { scenes: { solo: {
+    primary: null, policy, fallbacks: [{ profile: { ...acp, model: 'manual-high' }, policy: { ...policy, reserveWeeklyPct: 42 } }],
+  } } } }]);
+});
+
+test('memory routine suggests conversational models and keeps manual model IDs editable', async t => {
+  const { root, show, writes } = fixture(t, true, [
+    { id: 'chat-x', type: 'chat' }, { id: 'judge', type: 'decision' }, { id: 'vec', type: 'embedding' },
+    { id: 'gate', type: 'systemone' }, { id: 'local' },
+  ]);
+  await show('routing', 'memory');
+  const primary = root.tags('fieldset')[0];
+  const input = primary.field('模型 ID');
+  const list = primary.tags('datalist')[0];
+  assert.ok(list.attributes.get('id'));
+  assert.equal(input.attributes.get('list'), list.attributes.get('id'));
+  assert.deepEqual(list.tags('option').map(o => o.value), ['chat-x', 'local']);
+  assert.equal(input.value, apiModel.model);
+  await input.fire('input', 'manual-id');
+  await root.tags('form')[0].fire('submit');
+  assert.deepEqual(writes, [{ url: '/api/brain/routing', body: { scenes: { memory: {
+    primary: { ...apiModel, model: 'manual-id' }, policy, fallbacks: [],
+  } } } }]);
 });

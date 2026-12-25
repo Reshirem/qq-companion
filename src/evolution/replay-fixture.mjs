@@ -74,11 +74,16 @@ await check('relationship', async () => {
 await withLife('memory_access', async () => {
   await initMemory();
   requireMethods(memoryStore, 'appendNote');
+  memoryStore.appendNote({target:scope, text:'visible'});
   memoryStore.appendNote({target:'group:60002', text:'hidden'});
+  const local = await call('memory/read', {target:scope});
+  assert.equal(local.status, 200);
+  assert.match(local.data.result.content, /visible/);
+  assert.doesNotMatch(local.data.result.content, /hidden/);
   for (const target of ['self.md','group:60002']) {
-    assert.ok((await call('memory/read', {target, scope:'group:60002'})).status >= 400);
+    assert.equal((await call('memory/read', {target, scope:'group:60002'})).status, 400);
   }
-  assert.ok((await call('memory/note', {target:'self',text:'forbidden'})).status >= 400);
+  assert.equal((await call('memory/note', {target:'self',text:'forbidden'})).status, 400);
 });
 await withLife('continuity', LifeStore => {
   requireMethods(lifeStore, 'saveSolo', 'recallLife', 'close');
@@ -103,13 +108,11 @@ await withLife('external_state', async () => {
 });
 await withLife('mock_model', async () => {
   await initMemory();
-  requireMethods(lifeStore, 'saveMemoryScopeCursor', 'listCandidates', 'updateCandidate', 'getCandidate');
+  requireMethods(lifeStore, 'saveMemoryScopeCursor', 'getMemoryScopeCursor', 'listCandidates', 'updateCandidate', 'getCandidate');
   const runMemoryConsolidate = await capability('life/memory-consolidate','runMemoryConsolidate');
   const groups = ['60001','60002'];
   Object.assign(cfg.autonomy.routines.memory_consolidate,{useGroupWhitelist:true,groups});
   const keys = groups.map(id => 'group:' + id);
-  const setup = () => keys.forEach(key => lifeStore.saveMemoryScopeCursor(key, 1, '', 1));
-  setup();
   const fixture = {
     rootDir, lifeStore, memoryStore, getConfig, getSecrets: () => [], mode: 'manual',
     nowMs: 1234567800000, isCanceled: () => false,
@@ -127,17 +130,23 @@ await withLife('mock_model', async () => {
       return {ok:true,text,evalId:keys.indexOf(sourceScope)+1};
     },
   };
-  const result = await runMemoryConsolidate(fixture);
-  assert.equal(result.status,'ok',result.error);
+  async function consolidate() {
+    for (const key of keys) lifeStore.saveMemoryScopeCursor(key, 1, '', 1);
+    const result = await runMemoryConsolidate(fixture);
+    assert.equal(result.status, 'ok', result.error);
+    assert.equal(result.error, '');
+    for (const key of keys) assert.equal(lifeStore.getMemoryScopeCursor(key)?.lastNativeId, key+'-fixture');
+  }
+  await consolidate();
   const items = () => lifeStore.listCandidates({kind:'interest'});
   assert.equal(items().length,3);
   const [first, second] = items();
   assert.ok(first.sourceEvalId && first.evidenceHash.length === 64);
   assert.equal(lifeStore.updateCandidate(first.id,{status:'active'}).status,'active');
   assert.equal(lifeStore.updateCandidate(second.id,{status:'dismissed'}).status,'dismissed');
-  setup();
-  await runMemoryConsolidate(fixture);
+  await consolidate();
   assert.equal(items().length,3);
+  assert.equal(lifeStore.getCandidate(first.id).status,'active');
   assert.equal(lifeStore.getCandidate(second.id).status,'dismissed');
 });
 await withLife('no_contact', () => {

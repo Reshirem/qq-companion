@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,149 +11,162 @@ import { startStdioMcpServer } from '../src/mcp/stdio-server.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('startStdioMcpServer handles both NDJSON and Content-Length (LSP) framing transparently', async () => {
-  // 1. NDJSON framing
-  const in1 = new PassThrough();
-  const out1 = new PassThrough();
-  let buf1 = '';
-  out1.on('data', (c) => { buf1 += c.toString('utf8'); });
-  const srv1 = startStdioMcpServer({
-    name: 'demo-ndjson',
-    tools: [{ name: 'echo', description: 'echo', inputSchema: { type: 'object', properties: {} } }],
-    executeTool: async (_n, a) => ({ echoed: a.msg }),
-    input: in1,
-    output: out1,
-  });
-  in1.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
-  in1.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'echo', arguments: { msg: 'hi' } } }) + '\n');
-  await new Promise((r) => setTimeout(r, 40));
-  srv1.close();
-  const lines = buf1.trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
-  assert.equal(lines.length, 2);
-  assert.ok(String(((lines[1].result as Record<string, unknown>).content as Array<{ text: string }>)[0].text).includes('"hi"'));
+type Framing = 'ndjson' | 'lsp';
+type Tool = { name: string; inputSchema: { required?: string[]; properties?: Record<string, unknown> } };
+const protocolVersion = '2024-11-05';
 
-  // 2. Content-Length LSP framing
-  const in2 = new PassThrough();
-  const out2 = new PassThrough();
-  let buf2 = '';
-  out2.on('data', (c) => { buf2 += c.toString('utf8'); });
-  const srv2 = startStdioMcpServer({
-    name: 'demo-lsp',
-    tools: [{ name: 'ping_tool', description: 'ping', inputSchema: { type: 'object', properties: {} } }],
-    executeTool: async () => 'pong',
-    input: in2,
-    output: out2,
-  });
-  const sendLsp = (obj: unknown) => {
-    const body = JSON.stringify(obj);
-    in2.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
-  };
-  sendLsp({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} });
-  sendLsp({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} });
-  await new Promise((r) => setTimeout(r, 40));
-  srv2.close();
-  assert.ok(buf2.includes('Content-Length:'));
-  assert.ok(buf2.includes('"ping_tool"'));
-});
+function requests(framing: Framing, method = 'tools/list', params = {}) {
+  return [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion } },
+    { jsonrpc: '2.0', id: 2, method, params },
+  ].map(request => {
+    const body = JSON.stringify(request);
+    return framing === 'lsp' ? `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}` : body + '\n';
+  }).join('');
+}
 
-test('system MCP server boots and advertises full self-evolution toolset over Content-Length framing', async () => {
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'system', 'mcp-server.ts')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, QQ_COMPANION_ROOT: ROOT, SYSTEM_MCP_ACTOR: 'evolution' },
-  });
-  let rawOut = '';
-  child.stdout.on('data', (c: Buffer) => { rawOut += c.toString('utf8'); });
-  const sendLsp = (obj: unknown) => {
-    const body = JSON.stringify(obj);
-    child.stdin.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
-  };
-  sendLsp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
-  sendLsp({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+function replies(data: Buffer, framing: Framing, name: string) {
+  const messages = [];
+  while (data.length) {
+    let body: Buffer;
+    if (framing === 'lsp') {
+      const end = data.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const length = /^Content-Length:\s*(\d+)$/im.exec(data.toString('ascii', 0, end));
+      assert.ok(length, 'Missing Content-Length');
+      body = data.subarray(end + 4, end + 4 + Number(length[1]));
+      if (body.length < Number(length[1])) return;
+      data = data.subarray(end + 4 + body.length);
+    } else {
+      const end = data.indexOf('\n');
+      if (end < 0) return;
+      body = data.subarray(0, end);
+      data = data.subarray(end + 1);
+    }
+    const msg = JSON.parse(body.toString('utf8'));
+    assert.equal(msg.jsonrpc, '2.0');
+    assert.equal(msg.error, undefined);
+    messages.push(msg);
+  }
+  if (messages.length < 2) return;
+  assert.deepEqual(messages.map(m => m.id).sort(), [1, 2]);
+  const init = messages.find(m => m.id === 1).result;
+  assert.equal(init.serverInfo.name, name);
+  assert.equal(init.protocolVersion, protocolVersion);
+  const result = messages.find(m => m.id === 2).result;
+  assert.ok(result, 'Missing MCP result');
+  return result;
+}
 
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('system MCP timeout')), 5000);
-      const iv = setInterval(() => {
-        if (rawOut.includes('sys_deploy') && rawOut.includes('evo_begin_run')) {
-          clearInterval(iv);
-          clearTimeout(t);
-          resolve();
-        }
-      }, 30);
+test('startStdioMcpServer handles both NDJSON and Content-Length (LSP) framing transparently', { timeout: 5000 }, async () => {
+  for (const framing of ['ndjson', 'lsp'] as const) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const tools = [{ name: 'echo', description: '回声', inputSchema: { type: 'object', properties: {} } }];
+    const server = startStdioMcpServer({
+      name: 'demo', tools, input, output,
+      executeTool: async (_name, args) => ({ echoed: args.msg }),
     });
-    assert.ok(rawOut.includes('sys_introspect'));
-    assert.ok(rawOut.includes('sys_qq_history_readonly'));
-    assert.ok(rawOut.includes('sys_rollback'));
-    assert.equal(rawOut.includes('sys_delegate'), false);
-  } finally {
-    child.kill();
+    try {
+      const msg = '你好 👋';
+      input.write(framing === 'ndjson' ? requests(framing, 'tools/call', { name: 'echo', arguments: { msg } }) : requests(framing));
+      const chunks: Buffer[] = [];
+      let received = false;
+      for await (const chunk of output) {
+        chunks.push(chunk);
+        const result = replies(Buffer.concat(chunks), framing, 'demo');
+        if (!result) continue;
+        if (framing === 'ndjson') assert.deepEqual(JSON.parse(result.content[0].text), { echoed: msg });
+        else assert.deepEqual(result.tools, tools);
+        received = true;
+        break;
+      }
+      assert.ok(received, framing);
+    } finally {
+      server.close();
+    }
   }
 });
 
-test('system MCP server scopes foreground to 3 core tools and keeps all 5 foreground MCP schemas within lean wire budget', async () => {
-  const queryTools = (scriptRel: string, extraEnv: Record<string, string> = {}) =>
-    new Promise<Array<{ name: string; inputSchema?: { required?: string[]; properties?: Record<string, unknown> } }>>((resolve, reject) => {
-      const child = spawn(process.execPath, [path.join(ROOT, scriptRel)], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, QQ_COMPANION_ROOT: ROOT, ...extraEnv },
-      });
-      let out = '';
-      child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error(`MCP timeout: ${scriptRel}`));
-      }, 5000);
-      const finish = () => {
-        const lines = out.trim().split(/\r?\n/).filter(Boolean);
-        for (const l of lines) {
-          try {
-            const msg = JSON.parse(l) as { id?: number; result?: { tools?: Array<{ name: string }> } };
-            if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
-              clearTimeout(timer);
-              child.kill();
-              resolve(msg.result.tools);
-              return;
-            }
-          } catch {}
-        }
-      };
-      child.stdout.on('data', finish);
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-    });
+// Share only the immutable tool declarations. Each distinct actor and framing starts its own real process.
+const inventories = new Map<string, Tool[]>();
+function queryTools(service: string, actor = 'foreground', framing: Framing = 'ndjson'): Tool[] {
+  const key = [service, actor, framing].join('/');
+  const cached = inventories.get(key);
+  if (cached) return cached;
+  const child = spawnSync(process.execPath, [path.join(ROOT, 'src', service, 'mcp-server.ts')], {
+    input: requests(framing), timeout: 5000, windowsHide: true,
+    env: {
+      ...process.env, QQ_COMPANION_ROOT: ROOT, SYSTEM_MCP_ACTOR: actor,
+      LIFE_MCP_ACTOR: actor === 'foreground' ? 'foreground' : 'solo', LIFE_ORIGIN: actor,
+    },
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, key + ' ' + child.stderr.toString());
+  const result = replies(child.stdout, framing, service === 'web-search' ? 'qq-companion-web' : service);
+  assert.ok(result, 'Incomplete MCP response for ' + key);
+  const { tools } = result;
+  assert.ok(Array.isArray(tools) && tools.length > 0, key);
+  inventories.set(key, tools);
+  return tools;
+}
 
-  const fgSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'foreground' });
-  assert.deepEqual(
-    fgSystem.map((t) => t.name).sort(),
-    ['evo_list', 'evo_propose', 'sys_introspect'],
-  );
+const names = (tools: Tool[]) => tools.map(t => t.name).sort();
+const evolutionTools = [
+  'sys_introspect', 'evo_propose', 'evo_list', 'sys_eval_query', 'sys_qq_history_readonly', 'evo_begin_run',
+  'evo_checkpoint', 'evo_review', 'sys_verify', 'sys_reload', 'sys_deploy', 'sys_rollback',
+].sort();
 
-  const evoSystem = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'evolution' });
-  assert.equal(evoSystem.length, 12);
-  for (const name of ['sys_reload','sys_verify']) {
-    assert.ok(evoSystem.find(tool => tool.name === name)?.inputSchema?.required?.includes('runId'), name);
+test('system MCP server boots and advertises full self-evolution toolset over Content-Length framing', () => {
+  assert.deepEqual(names(queryTools('system', 'evolution', 'lsp')), evolutionTools);
+});
+
+test('qq stdio MCP server responds to initialize and exposes QQ, media, card, and social-request MCP tools', () => {
+  assert.deepEqual(names(queryTools('qq')), [
+    'qq_status', 'qq_list_conversations', 'qq_get_conversation_history', 'qq_send_message', 'qq_view_local_image',
+    'qq_send_image', 'qq_send_poke', 'qq_get_group_members', 'qq_get_message_images', 'qq_get_image_detail',
+    'qq_get_message_audio', 'qq_get_message_video', 'qq_get_forward_msg', 'qq_list_stickers', 'qq_get_sticker_image',
+    'qq_send_sticker', 'qq_list_friend_requests', 'qq_handle_friend_request', 'qq_list_group_invites',
+    'qq_handle_group_invite', 'qq_get_card_detail', 'qq_list_card_templates', 'qq_send_card',
+  ].sort());
+});
+
+test('web stdio MCP server responds to initialize and exposes strictly web_search and web_fetch', () => {
+  assert.deepEqual(names(queryTools('web-search')), ['web_fetch', 'web_search']);
+});
+
+test('life stdio MCP server responds to initialize and exposes life, drawing and delegate tools', () => {
+  const common = [
+    'self_state_get', 'self_state_update', 'self_schedule_create', 'self_schedule_list', 'self_schedule_cancel',
+    'self_thought_push', 'self_thought_resolve', 'self_draw', 'self_delegate', 'self_delegate_list',
+  ];
+  const foreground = queryTools('life');
+  const free = queryTools('life', 'free_solo');
+  const delegate = queryTools('life', 'delegate');
+  assert.deepEqual(names(queryTools('life', 'solo')), common.toSorted());
+  assert.deepEqual(names(foreground), [...common, 'self_workspace'].sort());
+  assert.deepEqual(names(free), [...common, 'self_next_solo', 'self_candidate_list', 'self_candidate_decide'].sort());
+  assert.deepEqual(names(delegate), common.toSorted());
+  const props = (tools: Tool[], name: string) => tools.find(t => t.name === name)!.inputSchema.properties!;
+  const draw = props(foreground, 'self_draw');
+  assert.ok(draw.ack && draw.requestMessageId && draw.referencePaths);
+  assert.equal(draw.notifyTargetKey, undefined);
+  assert.ok(props(foreground, 'self_delegate').ack);
+  assert.equal(props(free, 'self_draw').ack, undefined);
+  assert.equal(props(delegate, 'self_delegate').ack, undefined);
+});
+
+test('system MCP server scopes foreground to 3 core tools and keeps all 5 foreground MCP schemas within lean wire budget', () => {
+  const system = queryTools('system');
+  assert.deepEqual(names(system), ['evo_list', 'evo_propose', 'sys_introspect']);
+  const evolution = queryTools('system', 'evolution');
+  assert.deepEqual(names(evolution), evolutionTools);
+  for (const name of ['sys_reload', 'sys_verify']) {
+    assert.ok(evolution.find(t => t.name === name)?.inputSchema.required?.includes('runId'), name);
   }
-  const background = await queryTools('src/system/mcp-server.ts', { SYSTEM_MCP_ACTOR: 'delegate' });
-  assert.deepEqual(background.map(t => t.name).sort(), ['evo_list','evo_propose','sys_introspect','sys_qq_history_readonly']);
-
-  // Verify total foreground 5-group MCP wire JSON stays lean (< 20 KB)
-  const [qq, mem, web, life] = await Promise.all([
-    queryTools('src/qq/mcp-server.ts'),
-    queryTools('src/memory/mcp-server.ts'),
-    queryTools('src/web-search/mcp-server.ts'),
-    queryTools('src/life/mcp-server.ts', { LIFE_MCP_ACTOR: 'foreground' }),
-  ]);
-  const ack = (tools: typeof life) => tools.find(t => t.name === 'self_delegate')?.inputSchema?.properties?.ack;
-  assert.ok(ack(life));
-  const draw = (tools: typeof life) => tools.find(t => t.name === 'self_draw')?.inputSchema?.properties;
-  assert.ok(draw(life)?.ack && draw(life)?.requestMessageId && draw(life)?.referencePaths);
-  assert.equal(draw(life)?.notifyTargetKey, undefined);
-  assert.equal(draw(await queryTools('src/life/mcp-server.ts',{LIFE_ORIGIN:'free_solo'}))?.ack, undefined);
-  assert.equal(ack(await queryTools('src/life/mcp-server.ts',{LIFE_MCP_ACTOR:'solo', LIFE_ORIGIN:'delegate'})),undefined);
-  const totalBytes = Buffer.byteLength(JSON.stringify([...qq, ...mem, ...web, ...life, ...fgSystem]), 'utf8');
-  const all = [...qq, ...mem, ...web, ...life, ...fgSystem];
-  const common = all.filter(t => !/^qq_(send_card|list_card_templates|list_friend_requests|handle_friend_request|list_group_invites|handle_group_invite)$/.test(t.name));
-  console.log('MCP schemas', all.length, totalBytes, 'without six tools', Buffer.byteLength(JSON.stringify(common)));
+  assert.deepEqual(names(queryTools('system', 'delegate')), ['evo_list', 'evo_propose', 'sys_introspect', 'sys_qq_history_readonly']);
+  const all = ['qq', 'memory', 'web-search', 'life', 'system'].flatMap(service => queryTools(service));
+  const totalBytes = Buffer.byteLength(JSON.stringify(all));
   assert.ok(totalBytes < 20_000, `Expected foreground MCP schema < 20KB, got ${totalBytes}B`);
 });
 

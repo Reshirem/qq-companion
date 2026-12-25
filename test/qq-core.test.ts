@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, type CompanionConfig } from '../src/config.ts';
@@ -55,7 +53,7 @@ class FakeTransport extends EventEmitter implements QQTransportLike {
   close(): void {}
   async getGroupList() { return [{ group_id: '88888', group_name: '测试群' }]; }
   async getFriendList() { return [{ user_id: '20002', nickname: '号主' }]; }
-  async getHistory(_params?: { count: number; anchorId?: string; reverseOrder?: boolean }) { return this.historyRows; }
+  async getHistory(_params?: { peerId?: string; count: number; anchorId?: string; reverseOrder?: boolean }) { return this.historyRows; }
   getHistoryRange?: QQTransportLike['getHistoryRange'];
   getGroupMemberList?: QQTransportLike['getGroupMemberList'];
   async catchup() { return { events: [], next: null }; }
@@ -292,64 +290,6 @@ test('QQChannel enforces allowlist, outbound-guard, reply ref resolution, histor
   channel.stop();
 });
 
-test('qq stdio MCP server responds to initialize and exposes the 22 QQ, media, card, and social-request MCP tools', async () => {
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'qq', 'mcp-server.ts')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  const replies: Array<Record<string, unknown>> = [];
-  rl.on('line', (line) => {
-    try { replies.push(JSON.parse(line) as Record<string, unknown>); } catch {}
-  });
-
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('MCP timeout')), 5000);
-    const check = setInterval(() => {
-      if (replies.length >= 2) {
-        clearInterval(check);
-        clearTimeout(timer);
-        resolve();
-      }
-    }, 30);
-  });
-
-  child.kill();
-  const init = replies.find((r) => r.id === 1)?.result as Record<string, unknown>;
-  assert.equal((init.serverInfo as Record<string, unknown>).name, 'qq');
-  const list = replies.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> };
-  assert.deepEqual(
-    list.tools.map((t) => t.name),
-    [
-      'qq_status',
-      'qq_list_conversations',
-      'qq_get_conversation_history',
-      'qq_send_message',
-      'qq_view_local_image',
-      'qq_send_image',
-      'qq_send_poke',
-      'qq_get_group_members',
-      'qq_get_message_images',
-      'qq_get_image_detail',
-      'qq_get_message_audio',
-      'qq_get_message_video',
-      'qq_get_forward_msg',
-      'qq_list_stickers',
-      'qq_get_sticker_image',
-      'qq_send_sticker',
-      'qq_list_friend_requests',
-      'qq_handle_friend_request',
-      'qq_list_group_invites',
-      'qq_handle_group_invite',
-      'qq_get_card_detail',
-      'qq_list_card_templates',
-      'qq_send_card',
-    ],
-  );
-});
 
 test('foreground QQ recall preserves the other conversation’s unread reminder and queued wake', async t => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-history-recall-'));
@@ -1145,57 +1085,65 @@ test('long QQ history pages keep complete messages and a usable anchor before th
   }
 });
 
-test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagination hints, pendingDirectReminders, and auto allowTrimSeen >= 20', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-budget-'));
-  try {
-    const baseCfg = loadConfig(ROOT);
-    const cfg = {
-      ...baseCfg,
-      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
-    };
-    let clock = 1_760_100_000_000;
-    const requestedCounts: number[] = [];
-    const allRowsDesc: RawQQMessage[] = [];
-    const transport = new FakeTransport();
-    transport.getHistory = async (params?: { count: number; anchorId?: string; reverseOrder?: boolean }) => {
-      const count = params?.count ?? 40;
-      requestedCounts.push(count);
-      if (params?.anchorId) {
-        const idx = allRowsDesc.findIndex((r) => String(r.message_id) === params.anchorId);
-        return idx >= 0 ? allRowsDesc.slice(idx, idx + count) : [];
-      }
-      return allRowsDesc.slice(0, count);
-    };
+function paginationFixture(now: () => number, groups = ['88888'], persistent = false) {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-pagination-'));
+  const cfg = loadConfig(rootDir);
+  cfg.qq.enabled = true;
+  cfg.qq.ownerQQ = '20002';
+  cfg.qq.allow = { private: ['20002'], groups };
+  const db = persistent ? path.join(rootDir, 'reminders.sqlite') : ':memory:';
+  const requestedCounts: number[] = [];
+  const rowsByPeer = new Map(groups.map(id => [id, [] as RawQQMessage[]]));
+  let channel: QQChannel | undefined;
 
-    const channel = new QQChannel({
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      getSecrets: () => [],
-      transport,
-      openReminders: () => openNativeReminders(':memory:'),
-      now: () => clock,
+  async function open() {
+    const transport = new FakeTransport();
+    transport.getHistory = async ({ peerId = '88888', count, anchorId } = { count: 40 }) => {
+      const rows = rowsByPeer.get(peerId) ?? [];
+      requestedCounts.push(count);
+      const start = anchorId ? rows.findIndex(r => r.message_id === anchorId) : 0;
+      return start < 0 ? [] : rows.slice(start, start + count);
+    };
+    channel = new QQChannel({
+      rootDir, transport, now, getConfig: () => cfg, getSecrets: () => [],
+      openReminders: () => openNativeReminders(db),
     });
     await channel.start();
     transport.emit('open');
+    function emitToGroup(groupId: string, id: string, sec: number, text: string, atSelf = false) {
+      const raw: RawQQMessage = {
+        self_id: '10001', group_id: groupId, user_id: '20002', message_id: id, time: sec,
+        message: [
+          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
+          { type: 'text', data: { text } },
+        ],
+      };
+      transport.emit('group', raw);
+      rowsByPeer.get(groupId)!.unshift(raw);
+    }
+    return { channel, emitToGroup, requestedCounts };
+  }
+
+  return {
+    open, rowsByPeer,
+    close() {
+      channel?.stop();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagination hints, pendingDirectReminders, and auto allowTrimSeen >= 20', async () => {
+  let clock = 1_760_100_000_000;
+  const history = paginationFixture(() => clock);
+  try {
+    const { channel, emitToGroup, requestedCounts } = await history.open();
+    const allRowsDesc = history.rowsByPeer.get('88888')!;
 
     // Emit 55 unread messages with long bodies (~900 bytes each), with message #5 being a direct @self mention
     const longFiller = '这是一段活跃群聊里的超长测试内容用来验证单页字节预算不会触发截断落盘。'.repeat(12);
     for (let i = 1; i <= 55; i++) {
-      const id = String(90000 + i);
-      const isDirect = i === 5;
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: '88888',
-        user_id: '20002',
-        message_id: id,
-        time: 1760100000 + i,
-        message: [
-          ...(isDirect ? [{ type: 'at', data: { qq: '10001' } }] : []),
-          { type: 'text', data: { text: `msg-${i} ${longFiller}` } },
-        ],
-      };
-      transport.emit('group', raw);
-      allRowsDesc.unshift(raw);
+      emitToGroup('88888', String(90000 + i), 1760100000 + i, `msg-${i} ${longFiller}`, i === 5);
     }
 
     // Suggested read count is capped at 40 (no longer 500)
@@ -1255,16 +1203,7 @@ test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagina
 
     clock += 30_000;
     for (let i = 1; i <= 20; i++) {
-      const r: RawQQMessage = {
-        self_id: '10001',
-        group_id: '88888',
-        user_id: '20002',
-        message_id: String(92000 + i),
-        time: 1760102000 + i,
-        message: [{ type: 'text', data: { text: `new-${i}` } }],
-      };
-      transport.emit('group', r);
-      allRowsDesc.unshift(r);
+      emitToGroup('88888', String(92000 + i), 1760102000 + i, `new-${i}`);
     }
     const autoTrimmed = (await channel.getHistory({ key: 'group:88888' })) as {
       count: number;
@@ -1285,67 +1224,18 @@ test('QQChannel.getHistory enforces auto page cap (40), 14KB byte budget, pagina
     });
     const singleFloor = (await channel.getHistory({ key: 'group:88888' })) as { count: number };
     assert.ok(singleFloor.count >= 1);
-
-    channel.stop();
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    history.close();
   }
 });
 
 test('QQChannel.getHistory supports multi-page auto continuation across 94 unread messages without shrinking to 8 or spoiling previousHandledAgo', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-multipage-'));
+  let clock = 1_760_200_000_000;
+  const history = paginationFixture(() => clock, ['88888', '99999']);
   try {
-    const baseCfg = loadConfig(ROOT);
-    const cfg = {
-      ...baseCfg,
-      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888', '99999'] } },
-    };
-    let clock = 1_760_200_000_000;
-    const requestedCounts: number[] = [];
-    const rowsByPeer = new Map<string, RawQQMessage[]>();
-    const transport = new FakeTransport();
-    transport.getHistory = async (params?: { peerId?: string; count: number; anchorId?: string; reverseOrder?: boolean }) => {
-      const peerId = params?.peerId ?? '88888';
-      const rows = rowsByPeer.get(peerId) ?? [];
-      const count = params?.count ?? 40;
-      requestedCounts.push(count);
-      if (params?.anchorId) {
-        const idx = rows.findIndex((r) => String(r.message_id) === params.anchorId);
-        return idx >= 0 ? rows.slice(idx, idx + count) : [];
-      }
-      return rows.slice(0, count);
-    };
-
-    const channel = new QQChannel({
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      getSecrets: () => [],
-      transport,
-      openReminders: () => openNativeReminders(':memory:'),
-      now: () => clock,
-    });
-    await channel.start();
-    transport.emit('open');
+    const { channel, emitToGroup, requestedCounts } = await history.open();
 
     // Part A: Established conversation handled 3 hours ago, then 94 unread messages arrive
-    const g88Rows: RawQQMessage[] = [];
-    rowsByPeer.set('88888', g88Rows);
-    const emitToGroup = (groupId: string, id: string, sec: number, text: string, atSelf = false) => {
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: groupId,
-        user_id: '20002',
-        message_id: id,
-        time: sec,
-        message: [
-          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
-          { type: 'text', data: { text } },
-        ],
-      };
-      transport.emit('group', raw);
-      (rowsByPeer.get(groupId) ?? []).unshift(raw);
-    };
-
     // Seed 3 prior handled messages (seq 1..3) so previousHandledAt is set 3h ago
     emitToGroup('88888', '70001', 1760189001, '旧消息1');
     emitToGroup('88888', '70002', 1760189002, '旧消息2');
@@ -1453,8 +1343,6 @@ test('QQChannel.getHistory supports multi-page auto continuation across 94 unrea
     assert.ok(afterDone.previousHandledAgo && afterDone.previousHandledAgo.endsWith('s'), `expected seconds ago, got ${afterDone.previousHandledAgo}`);
 
     // Part B: First-ever handled conversation (previousHandledAt=0) must NOT fabricate a "7s" previousHandledAgo on page 2
-    const g99Rows: RawQQMessage[] = [];
-    rowsByPeer.set('99999', g99Rows);
     for (let i = 1; i <= 55; i++) {
       emitToGroup('99999', String(80100 + i), 1760201000 + i, `首次大未读-${i}`);
     }
@@ -1487,61 +1375,17 @@ test('QQChannel.getHistory supports multi-page auto continuation across 94 unrea
     assert.equal(firstP2.olderUnreadCount, undefined);
     assert.equal(firstP2.nextAnchorMessageId, undefined);
     assert.ok(firstP2.messages.some((m) => m.messageId === 'id:80101'));
-
-    channel.stop();
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    history.close();
   }
 });
 
 test('QQChannel.getHistory preserves pendingOlderUnread across jump reads, concurrent new arrivals, small latest catch-ups, TTL expiry, and cache reset', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-pending-edge-'));
+  let clock = 1_760_300_000_000;
+  const history = paginationFixture(() => clock);
   try {
-    const baseCfg = loadConfig(ROOT);
-    const cfg = {
-      ...baseCfg,
-      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888'] } },
-    };
-    let clock = 1_760_300_000_000;
-    const requestedCounts: number[] = [];
-    const allRowsDesc: RawQQMessage[] = [];
-    const transport = new FakeTransport();
-    transport.getHistory = async (params?: { count: number; anchorId?: string; reverseOrder?: boolean }) => {
-      const count = params?.count ?? 40;
-      requestedCounts.push(count);
-      if (params?.anchorId) {
-        const idx = allRowsDesc.findIndex((r) => String(r.message_id) === params.anchorId);
-        return idx >= 0 ? allRowsDesc.slice(idx, idx + count) : [];
-      }
-      return allRowsDesc.slice(0, count);
-    };
-
-    const channel = new QQChannel({
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      getSecrets: () => [],
-      transport,
-      openReminders: () => openNativeReminders(':memory:'),
-      now: () => clock,
-    });
-    await channel.start();
-    transport.emit('open');
-
-    const emitMsg = (id: string, sec: number, text: string, atSelf = false) => {
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: '88888',
-        user_id: '20002',
-        message_id: id,
-        time: sec,
-        message: [
-          ...(atSelf ? [{ type: 'at', data: { qq: '10001' } }] : []),
-          { type: 'text', data: { text } },
-        ],
-      };
-      transport.emit('group', raw);
-      allRowsDesc.unshift(raw);
-    };
+    const { channel, emitToGroup, requestedCounts } = await history.open();
+    const emitMsg = emitToGroup.bind(null, '88888');
 
     // Baseline handled 2h ago
     emitMsg('85000', 1760292000, '基线已读');
@@ -1641,57 +1485,18 @@ test('QQChannel.getHistory preserves pendingOlderUnread across jump reads, concu
     channel.resetReadContextCache();
     await channel.getHistory({ key: 'group:88888', messageId: r2.nextAnchorMessageId });
     assert.equal(requestedCounts[requestedCounts.length - 1], 12);
-
-    channel.stop();
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    history.close();
   }
 });
 
 test('QQChannel.getHistory handles post-restart seq-less continuation (with sparse reminder seq), recalled floor message, and DB history bottom cleanly', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-companion-restart-cont-'));
+  let clock = 1_760_400_000_000;
+  const history = paginationFixture(() => clock, ['88888', '77777', '66666'], true);
   try {
-    const baseCfg = loadConfig(ROOT);
-    const cfg = {
-      ...baseCfg,
-      qq: { ...baseCfg.qq, enabled: true, ownerQQ: '20002', allow: { private: ['20002'], groups: ['88888', '77777', '66666'] } },
-    };
-    let clock = 1_760_400_000_000;
-    const reminderDbPath = path.join(tmpDir, 'reminders.sqlite');
-    const rowsByPeer = new Map<string, RawQQMessage[]>();
-    const requestedCounts: number[] = [];
-
-    const makeTransport = () => {
-      const tr = new FakeTransport();
-      tr.getHistory = async (params?: { peerId?: string; count: number; anchorId?: string; reverseOrder?: boolean }) => {
-        const peerId = params?.peerId ?? '88888';
-        const rows = rowsByPeer.get(peerId) ?? [];
-        const count = params?.count ?? 40;
-        requestedCounts.push(count);
-        if (params?.anchorId) {
-          const idx = rows.findIndex((r) => String(r.message_id) === params.anchorId);
-          return idx >= 0 ? rows.slice(idx, idx + count) : [];
-        }
-        return rows.slice(0, count);
-      };
-      return tr;
-    };
-
     // Session 1: persist 55 unread messages with #5 being @self direct reminder, plus 5 older DB rows below them
-    const tr1 = makeTransport();
-    const ch1 = new QQChannel({
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      getSecrets: () => [],
-      transport: tr1,
-      openReminders: () => openNativeReminders(reminderDbPath),
-      now: () => clock,
-    });
-    await ch1.start();
-    tr1.emit('open');
-
-    const g88Rows: RawQQMessage[] = [];
-    rowsByPeer.set('88888', g88Rows);
+    const { channel: ch1, emitToGroup } = await history.open();
+    const g88Rows = history.rowsByPeer.get('88888')!;
     // 5 pre-existing older rows in DB (not unread) so page 2 returns full 18 rows without hitting DB bottom
     for (let i = 1; i <= 5; i++) {
       g88Rows.unshift({
@@ -1704,34 +1509,12 @@ test('QQChannel.getHistory handles post-restart seq-less continuation (with spar
       });
     }
     for (let i = 1; i <= 55; i++) {
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: '88888',
-        user_id: '20002',
-        message_id: String(95000 + i),
-        time: 1760400000 + i,
-        message: [
-          ...(i === 5 ? [{ type: 'at', data: { qq: '10001' } }] : []),
-          { type: 'text', data: { text: `重启未读-${i}` } },
-        ],
-      };
-      tr1.emit('group', raw);
-      g88Rows.unshift(raw);
+      emitToGroup('88888', String(95000 + i), 1760400000 + i, `重启未读-${i}`, i === 5);
     }
     ch1.stop();
 
     // Session 2: after restart, readReferences is empty; only #5 (id:95005) has a seq in conv.unread
-    const tr2 = makeTransport();
-    const ch2 = new QQChannel({
-      rootDir: tmpDir,
-      getConfig: () => cfg,
-      getSecrets: () => [],
-      transport: tr2,
-      openReminders: () => openNativeReminders(reminderDbPath),
-      now: () => clock,
-    });
-    await ch2.start();
-    tr2.emit('open');
+    const { channel: ch2, emitToGroup: receive, requestedCounts } = await history.open();
     assert.equal(ch2.getUnreadCount('group:88888'), 55);
 
     const rp1 = (await ch2.getHistory({ key: 'group:88888' })) as {
@@ -1768,25 +1551,12 @@ test('QQChannel.getHistory handles post-restart seq-less continuation (with spar
     assert.equal(ch2.getUnreadCount('group:88888'), 0);
 
     // Part B: Recalled floorSeq message must NOT leave a phantom olderUnreadCount=1 when page crosses below floorSeq
-    const g77Rows: RawQQMessage[] = [];
-    rowsByPeer.set('77777', g77Rows);
-    const emit77 = (id: string, sec: number, text: string, keepInDb = true) => {
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: '77777',
-        user_id: '20002',
-        message_id: id,
-        time: sec,
-        message: [{ type: 'text', data: { text } }],
-      };
-      tr2.emit('group', raw);
-      if (keepInDb) g77Rows.unshift(raw);
-    };
-    for (let i = 1; i <= 5; i++) emit77(String(96000 + i), 1760401000 + i, `旧底-${i}`);
+    for (let i = 1; i <= 5; i++) receive('77777', String(96000 + i), 1760401000 + i, `旧底-${i}`);
     await ch2.getHistory({ key: 'group:77777' });
     // Emit 50 new messages (seq 6..55), where floorSeq=6 (id:96006) was recalled/deleted from DB
     for (let i = 6; i <= 55; i++) {
-      emit77(String(96000 + i), 1760401000 + i, `新消息-${i}`, i !== 6);
+      receive('77777', String(96000 + i), 1760401000 + i, `新消息-${i}`);
+      if (i === 6) history.rowsByPeer.get('77777')!.shift();
     }
     const recP1 = (await ch2.getHistory({ key: 'group:77777' })) as {
       hasMoreUnread?: boolean;
@@ -1812,21 +1582,10 @@ test('QQChannel.getHistory handles post-restart seq-less continuation (with spar
     assert.ok(recP2.messages.some((m) => m.messageId === 'id:96005'));
 
     // Part C: DB history bottom (fewer rows exist in DB than theoretical unread count) terminates without infinite pagination loop
-    const g66Rows: RawQQMessage[] = [];
-    rowsByPeer.set('66666', g66Rows);
     for (let i = 1; i <= 55; i++) {
-      const raw: RawQQMessage = {
-        self_id: '10001',
-        group_id: '66666',
-        user_id: '20002',
-        message_id: String(97000 + i),
-        time: 1760402000 + i,
-        message: [{ type: 'text', data: { text: `稀疏历史-${i}` } }],
-      };
-      tr2.emit('group', raw);
-      // Only latest 45 rows survive in DB (earliest 10 deleted/purged)
-      if (i >= 11) g66Rows.unshift(raw);
+      receive('66666', String(97000 + i), 1760402000 + i, `稀疏历史-${i}`);
     }
+    history.rowsByPeer.get('66666')!.length = 45; // earliest 10 deleted
     const botP1 = (await ch2.getHistory({ key: 'group:66666' })) as {
       hasMoreUnread?: boolean;
       olderUnreadCount?: number;
@@ -1848,10 +1607,8 @@ test('QQChannel.getHistory handles post-restart seq-less continuation (with spar
     assert.equal(botP2.hasMoreUnread, undefined);
     assert.equal(botP2.olderUnreadCount, undefined);
     assert.equal(botP2.nextAnchorMessageId, undefined);
-
-    ch2.stop();
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    history.close();
   }
 });
 

@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import path from 'node:path';
-import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { collectConfigSecrets, loadConfig, type CompanionConfig, type WebSearchConfig } from '../src/config.ts';
@@ -252,52 +250,37 @@ test('WebSearchService.fetchPage blocks local/private targets, extracts direct H
   assert.ok(blocked.content.includes('Tavily Extract'));
 });
 
-test('web_fetch exposes bounded public image candidates in page order without downloading them', async () => {
-  const cfg = makeWebConfig({tavilyApiKey:''});
-  const html = '<meta property="og:image" content="/cover.jpg"><body>' +
-    '<img src="https://localhost/local.png"><img src="./other.png?a=1&amp;b=2">' +
-    '<img src="/cover.jpg"><img src="data:image/png;base64,noise">' + 'content '.repeat(40) + '</body>';
-  let hits = 0;
-  const svc = new WebSearchService({ getConfig:()=>cfg, fetchImpl:async()=>{
-    hits++;
-    return new Response(html,{headers:{'content-type':'text/html'}});
+const imageBase = 'https://app.example/';
+const first = imageBase + 'a'.repeat(1200 - imageBase.length);
+const second = imageBase + 'b'.repeat(1200 - imageBase.length);
+for (const { title, html, expected } of [
+  {
+    title: 'web_fetch exposes bounded public image candidates in page order without downloading them',
+    html: '<meta property="og:image" content="/cover.jpg"><img src="https://localhost/local.png">' +
+      '<img src="./other.png?a=1&amp;b=2"><img src="/cover.jpg"><img src="data:image/png;base64,noise">' +
+      '<img src="/3"><img src="/4"><img src="/5"><img src="/6">',
+    expected: ['cover.jpg', 'official/other.png?a=1&b=2', '3', '4', '5'].map(p => imageBase + p),
+  },
+  {
+    title: 'picture elements provide an actual source instead of a tracking pixel or placeholder',
+    html: '<picture><source srcset="/photo-small.webp 100w, /photo.webp 400w" type="image/webp">' +
+      '<img src="/assets/artwork/1x1.gif"></picture><img srcset="tiny.png 1x, large.png 2x">' +
+      '<img src="/tracker.jpg" width="1" height="1">',
+    expected: [imageBase + 'photo.webp', imageBase + 'official/large.png'],
+  },
+  {
+    title: 'web_fetch skips an over-budget link but accepts an exact fit within 2400 URL characters',
+    html: `<img src="${first}"><img src="${second}x"><img src="${second}"><img src="/extra">`,
+    expected: [first, second],
+  },
+]) test(title, async () => {
+  const cfg = makeWebConfig({ tavilyApiKey: '' });
+  const hits: string[] = [];
+  const svc = new WebSearchService({ getConfig: () => cfg, fetchImpl: async url => {
+    hits.push(String(url));
+    return new Response(html + 'content '.repeat(40), { headers: { 'content-type': 'text/html' } });
   } });
-  const page = await svc.fetchPage({url:'https://app.example/official/index'});
-  assert.deepEqual(page.imageUrls, ['https://app.example/cover.jpg','https://app.example/official/other.png?a=1&b=2']);
-  assert.equal(hits,1);
-});
-
-test('picture elements provide an actual source instead of a tracking pixel or placeholder', async () => {
-  const cfg = makeWebConfig({tavilyApiKey:''});
-  const html = '<picture><source srcset="/photo-small.webp 100w, /photo.webp 400w" type="image/webp">' +
-    '<img src="/assets/artwork/1x1.gif"></picture><img srcset="tiny.png 1x, large.png 2x">' +
-    '<img src="/tracker.jpg" width="1" height="1">' + 'content '.repeat(40);
-  const svc = new WebSearchService({ getConfig:()=>cfg, fetchImpl:async()=>new Response(html,{headers:{'content-type':'text/html'}}) });
-  const page = await svc.fetchPage({url:'https://app.example/official/index'});
-  assert.deepEqual(page.imageUrls, ['https://app.example/photo.webp','https://app.example/official/large.png']);
-});
-
-test('web stdio MCP server responds to initialize and exposes strictly web_search and web_fetch', async () => {
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'web-search', 'mcp-server.ts')], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  const replies: Array<Record<string, unknown>> = [];
-  rl.on('line', (line) => {
-    try { replies.push(JSON.parse(line) as Record<string, unknown>); } catch {}
-  });
-
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) + '\n');
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-
-  const deadline = Date.now() + 5000;
-  while (replies.length < 2 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  child.kill();
-
-  assert.equal(replies.length, 2);
-  const tools = ((replies[1].result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
-  assert.deepEqual(tools, ['web_search', 'web_fetch']);
+  const url = imageBase + 'official/index';
+  assert.deepEqual((await svc.fetchPage({ url })).imageUrls, expected);
+  assert.deepEqual(hits, [url]);
 });

@@ -84,19 +84,26 @@ for(const group of [true,false]) test('recall removes the sole '+(group?'group':
   await assert.rejects(channel.sendMessage({key:scope,messages:'reply',replyToMessageId:'id:701'}),/撤回/);
 });
 
-test('recalling just the latest mention preserves earlier valid triggers and rejects stale history',async t=>{
-  const {channel,scheduler,receive,recall,prompts}=await setup(t);
-  receive('701');receive('702');
-  recall('702');
-  assert.equal(channel.getUnreadCount(key),1);
+for (const [title, removed, kept] of [
+  ['recalling just the latest mention preserves earlier valid triggers and rejects stale history', '702', '701'],
+  ['a recall of the original merged wake falls back to the other mention', '701', '702'],
+]) test(title, async t => {
+  const { channel, scheduler, receive, recall, prompts } = await setup(t);
+  receive('701');
+  receive('702');
+  recall(removed);
+  assert.equal(channel.getUnreadCount(key), 1);
   await scheduler.flush();
-  assert.equal(prompts.length,1);
-  assert.ok(prompts[0].includes('701'));
-  assert.ok(!prompts[0].includes('702'));
-  const page=await channel.getHistory({key});
-  assert.equal(page.count,1);
-  assert.ok(!JSON.stringify(page).includes('body-702'));
-  assert.equal(channel.getUnreadCount(key),0);
+  assert.equal(prompts.length, 1);
+  assert.equal(JSON.parse(prompts[0]).messageId, 'id:' + kept);
+  assert.ok(!prompts[0].includes('id:' + removed));
+  const page = await channel.getHistory({ key });
+  assert.equal(page.count, 1);
+  const messages = page.messages as { messageId: string; text: string }[];
+  assert.deepEqual(messages.map(m => m.messageId), ['id:' + kept]);
+  assert.ok(messages[0].text.includes('body-' + kept));
+  assert.ok(!JSON.stringify(page).includes('body-' + removed));
+  assert.equal(channel.getUnreadCount(key), 0);
 });
 
 test('a recalled direct mention among ordinary messages cannot wake the conversation',async t=>{
@@ -187,13 +194,4 @@ test('retry IDs cannot move across targets, turns or original parameters',async 
   assert.deepEqual(sent,['A','B']);
   assert.equal(receipts,1);
   await assert.rejects(channel.sendMessage({...batch,retryId}),/重试编号/);
-});
-
-test('a recall of the original merged wake falls back to the other mention',async t=>{
-  const {scheduler,receive,recall,prompts}=await setup(t);
-  receive('701');receive('702');recall('701');
-  await scheduler.flush();
-  assert.equal(prompts.length,1);
-  assert.ok(prompts[0].includes('702'));
-  assert.ok(!prompts[0].includes('701'));
 });

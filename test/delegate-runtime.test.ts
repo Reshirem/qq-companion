@@ -38,20 +38,59 @@ test('#5.2: shell drains both streams past 1 MiB without losing the exit status'
 
 test('#5.2: inherited pipes cannot block cancellation after the shell exits', windows, async t => {
   const root = folder(t);
-  const pidFile = path.join(root, 'child.txt');
-  fs.writeFileSync(path.join(root, 'child.js'), "require('fs').writeFileSync('child.txt', String(process.pid));setTimeout(()=>{},8000)");
+  const pidFile = path.join(root, 'child.json');
+  fs.writeFileSync(path.join(root, 'child.js'), `
+    const fs = require('node:fs');
+    console.log('pipe-ready');
+    fs.writeFileSync('starting.json', JSON.stringify([Number(process.argv[2]), process.pid]));
+    fs.renameSync('starting.json', 'child.json');
+    const poll = setInterval(() => { if (fs.existsSync('release')) clearInterval(poll); }, 25);
+    setTimeout(() => clearInterval(poll), 15000).unref();
+  `);
+  function alive(pid: number) {
+    try { process.kill(pid, 0); return true; }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      throw e;
+    }
+  }
   const controller = new AbortController();
-  const running = shell(root, "Start-Process -NoNewWindow -FilePath '" + process.execPath.replaceAll("'", "''") + "' -ArgumentList child.js", controller.signal);
-  for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await delay(50);
-  const pid = Number(fs.readFileSync(pidFile));
-  assert.ok(pid > 0);
-  await delay(500);
-  controller.abort();
+  // Redirecting stdin makes .NET pass the parent's stdout and stderr handles to the hidden child.
+  const command = `
+    $info = [Diagnostics.ProcessStartInfo]::new('${process.execPath.replaceAll("'", "''")}', "child.js $PID")
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.WorkingDirectory = (Get-Location).Path
+    [Diagnostics.Process]::Start($info).Dispose()
+  `;
+  const running = shell(root, command, controller.signal);
+  let child = 0;
   try {
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) await delay(25);
+    assert.ok(fs.existsSync(pidFile), 'pipe holder did not start');
+    const [parent, pid] = JSON.parse(fs.readFileSync(pidFile, 'utf8')) as [number, number];
+    child = pid;
+    assert.ok(parent > 0 && child > 0);
+    while (alive(parent) && Date.now() < deadline) await delay(25);
+    assert.ok(!alive(parent), 'PowerShell must have exited before cancellation');
+    assert.ok(alive(child), 'child must still hold the inherited pipes');
+    const start = performance.now();
+    controller.abort();
     const result = await running;
+    assert.ok(performance.now() - start < 3000, 'cancellation waited for the child to exit');
+    assert.equal(result.code, null);
+    assert.equal(result.isError, true);
+    assert.match(result.output, /pipe-ready/);
     assert.match(result.output, /取消/);
+    assert.ok(alive(child), 'caller returned while the pipe holder was still running');
   } finally {
-    try { process.kill(pid); } catch {}
+    controller.abort();
+    fs.writeFileSync(path.join(root, 'release'), '');
+    for (let i = 0; child && alive(child) && i < 100; i++) await delay(25);
+    if (child) assert.ok(!alive(child), 'pipe holder did not exit after release');
+    await running;
   }
 });
 

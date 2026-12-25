@@ -12,7 +12,7 @@ import { EvalStore } from '../src/runtime/eval-store.ts';
 
 type Block = { type: string; text?: string; data?: string };
 type Endpoint = { name: string; url: string; headers: { name: string; value: string }[] };
-type Message = { method: string; id: number; params: { sessionId: string; modelId: string; configId?: string; mcpServers: Endpoint[]; prompt: Block[] }; result?: unknown };
+type Message = { method: string; id: number; params: { sessionId: string; modelId: string; configId?: string; value?: string; mcpServers: Endpoint[]; prompt: Block[] }; result?: unknown };
 
 function setup(t: TestContext, options: Partial<AgyAcpBrainOptions> = {}) {
   const rootDir = options.rootDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'qq-acp-test-'));
@@ -49,6 +49,9 @@ function setup(t: TestContext, options: Partial<AgyAcpBrainOptions> = {}) {
             promptCapabilities: { audio: true, image: true }, sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true },
           }
         });
+        if (m.method === 'session/resume' && m.params.sessionId === 'denied') {
+          return emit({ id: m.id, error: { code: -32003, message: 'Permission denied' } });
+        }
         if (m.method === 'session/resume' && m.params.sessionId === 'resume-error') {
           return emit({ id: m.id, error: { code: -32603, message: 'Failed to read session resume-error; retry, or load it with session/load' } });
         }
@@ -282,10 +285,18 @@ test('agy ACP does not carry deliberate cross-scope lookup into the next automat
 });
 
 test('agy ACP retries session/load only after a recoverable resume error', async t => {
-  const f = setup(t, { sessionId: 'resume-error' });
-  await f.brain.start();
-  assert.ok(f.requests.some(r => r.method === 'session/load'));
-  assert.equal(f.brain.getStatus().sessionId, 'resume-error');
+  for (const sessionId of ['normal', 'resume-error', 'denied']) {
+    const f = setup(t, { sessionId });
+    if (sessionId === 'denied') {
+      await assert.rejects(f.brain.start(), /Permission denied/);
+    } else {
+      await f.brain.start();
+      assert.equal(f.brain.getStatus().sessionId, sessionId);
+    }
+    const attempts = f.requests.filter(r => ['session/resume','session/load','session/new'].includes(r.method));
+    const expected = sessionId === 'resume-error' ? ['session/resume','session/load'] : ['session/resume'];
+    assert.deepEqual(attempts.map(r => [r.method, r.params.sessionId]), expected.map(method => [method, sessionId]));
+  }
 });
 
 test('agy ACP no-tools guard disables the bridge and automatic history reads', async t => {
@@ -461,6 +472,8 @@ test('agy ACP stop while starting prevents late startup and releases the origina
 test('agy ACP models without a thought_level omit that setter', async t => {
   const f = setup(t, { model: 'gemini-pro-orchestrator', reasoningEffort: 'medium' });
   await f.brain.start();
+  const setters = f.requests.filter(r => r.method === 'session/set_config_option');
+  assert.deepEqual(setters.map(r => [r.params.configId, r.params.value]), [['model', 'gemini-pro-orchestrator']]);
   assert.equal(f.brain.getStatus().model, 'gemini-pro-orchestrator');
   assert.equal(f.brain.getStatus().reasoningEffort, 'none');
 });

@@ -25,7 +25,7 @@ import { CandidateDetails } from '../src/web/public/panels/personal-life.js';
 import { ScopePreview } from '../src/web/public/panels/memory.js';
 import { Navigation, parseRoute } from '../src/web/public/navigation.js';
 import { StatusRows } from '../src/web/public/panels/overview.js';
-import { ContactSettings, MemoryModelField, DelegateTree } from '../src/web/public/panels/life.js';
+import { ContactSettings, DelegateTree } from '../src/web/public/panels/life.js';
 import { ToolList } from '../src/web/public/panels/tool-list.js';
 
 test('life, memory and growth render scoped evidence, separate private detail and distinguish replay from live results', () => {
@@ -105,12 +105,32 @@ test('overview distinguishes growth pause and solo schedule without an active ch
 });
 
 test('tool calls expose names and statuses with each raw result collapsed independently', () => {
-  const calls = ToolList({ tools: [{ name: 'memory_read', status: 'completed', result: '正文' }, { name: 'lookup', status: 'failed' }] });
-  const items = collectByClass(calls, 'tool-item');
-  assert.equal(items.length, 2);
-  assert.ok(items.every(item => item.tag === 'details' && !item.props.open));
-  assert.match(items[0]!.text, /memory_read.*完成/);
-  assert.match(items[1]!.text, /lookup.*失败/);
+  const tools = [
+    { name: 'memory_read', status: 'completed', result: '记忆正文' },
+    { name: 'lookup', status: 'failed', error: '查询失败详情' },
+  ];
+  const entries: Array<{ group: unknown; summaries: string[]; results: unknown[] }> = [];
+  walkVNode(ToolList({ tools }), ({ tag, props }) => {
+    if (tag !== 'details') return;
+    assert.ok(!props.open);
+    const summaries: string[] = [];
+    const results: unknown[] = [];
+    walkVNode(props.children, child => {
+      if (child.tag === 'summary') summaries.push(child.text.trim());
+      if (child.tag === 'pre') {
+        assert.match(child.text, /\S/, 'missing tool result');
+        results.push(JSON.parse(child.text));
+      }
+    });
+    entries.push({ group: props.name, summaries, results });
+  });
+  assert.equal(entries.length, 2);
+  assert.ok(!entries[0].group || entries[0].group !== entries[1].group, 'opening one result must not close the other');
+  for (const [i, expected] of [/^memory_read\s*完成$/, /^lookup\s*失败$/].entries()) {
+    assert.equal(entries[i].summaries.length, 1);
+    assert.match(entries[i].summaries[0], expected);
+    assert.deepEqual(entries[i].results, [tools[i]]);
+  }
 });
 
 test('web api date helpers format local dates, compact/cross-year timestamps, headings, and date groups accurately', () => {
@@ -450,26 +470,6 @@ test('life settings distinguish autonomous contact and saved rules without claim
   assert.deepEqual(inputs, [false, '60001', 70, 3, true]);
 });
 
-test('memory routine suggests conversational models and keeps manual model IDs editable', () => {
-  const options: unknown[] = [];
-  let selected = '';
-  const field = MemoryModelField({
-    value: 'custom-id', onChange: (id: string) => { selected = id; },
-    models: [{ id: 'chat-x', type: 'chat' }, { id: 'judge', type: 'decision' },
-      { id: 'vec', type: 'embedding' }, { id: 'local' }],
-    placeholder: '', loading: false, error: '', refresh: null,
-  });
-  walkVNode(field, ({ tag, props }) => {
-    if (tag === 'option') options.push(props.value);
-    if (tag === 'input') {
-      assert.equal(props.list, 'memory-models');
-      assert.equal(props.value, 'custom-id');
-      (props.onInput as (e: unknown) => void)({ target: { value: 'manual-id' } });
-    }
-  });
-  assert.deepEqual(options, ['chat-x', 'local']);
-  assert.equal(selected, 'manual-id');
-});
 
 test('#6.5 delegate tree places parent before queued children and supports individual cancellation', () => {
   const canceled: number[] = [];

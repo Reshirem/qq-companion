@@ -1,15 +1,74 @@
 import { scenarios } from '../src/evolution/replay.ts';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
 import { loadConfig } from '../src/config.ts';
 import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
 import { LifeStore } from '../src/life/store.ts';
 import type { BrainManager } from '../src/runtime/brain-manager.ts';
 import { EvalStore, type EvalTurnInput } from '../src/runtime/eval-store.ts';
+
+test('成长续做能看到原工作树和冻结条件，每项实验和默认标题只出现一次', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-growth-prompt-'));
+  const db = path.join(root, 'state', 'companion.sqlite');
+  const store = new EvolutionStore(db, root);
+  const life = new LifeStore(db);
+  const config = loadConfig(root);
+  config.evolution.enabled = true;
+  config.brain.evolution = { engine: 'native', providerId: 'opencode-go', model: 'mock', reasoningEffort: 'low' };
+  let prompt = '';
+  const runner = new EvolutionRunner({
+    rootDir: root, getConfig: () => config, evolutionStore: store, lifeStore: life,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+    brainManager: {
+      createEphemeralBrain: () => Object.assign(new EventEmitter(), {
+        async start() {}, stop() {},
+        async sendPrompt(input: string) {
+          prompt = input;
+          return { text: '', stopReason: 'end_turn' };
+        },
+      }),
+    } as unknown as BrainManager,
+  });
+  t.after(() => {
+    runner.stop(); life.close(); store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const active = store.createGoal({ title: '恢复匿名项目', nextStep: '重试未完成的断言' });
+  const work = store.createRun({ goalId: active.id, mode: 'worktree', worktreeDir: path.join(root, 'isolated'),
+    acceptanceCriteria: '中断后仍可继续原项目' });
+  const goal = store.createGoal({ title: '核对匿名回执', nextStep: '核实新回执' });
+  const observing = store.createRun({ goalId: goal.id, mode: 'hot_reload', acceptanceCriteria: '相同消息只发送一次' });
+  store.updateRun(observing.id, { verdict: 'observing', appliedCommit: 'abcdef1234567', targetRoleHash: 'anonymous-role' });
+  store.updateGoal(goal.id, { status: 'observing' });
+
+  let statusReason = '';
+  runner.on('status', status => { if (status.running) statusReason = status.currentReason; });
+  runner.start();
+  await runner.tick();
+  await flush();
+  assert.equal(runner.getStatus().lastError, '');
+  assert.ok(statusReason.includes(active.title));
+  for (const value of [work.worktreeDir, work.acceptanceCriteria, active.title, active.nextStep,
+    goal.title, goal.nextStep, observing.acceptanceCriteria, `Run #${work.id}`, `Run #${observing.id}`]) {
+    assert.equal(prompt.split(value).length - 1, 1, value);
+  }
+
+  store.updateGoal(active.id, { status: 'queued' });
+  store.setMeta('next_wake_at', '0');
+  statusReason = '';
+  prompt = '';
+  await runner.tick();
+  await flush();
+  assert.ok(statusReason.includes(active.title));
+  assert.ok(prompt.includes(work.worktreeDir));
+});
 
 test('growth observation counts only matching trigger, source, commit and role then extends or keeps', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-observation-'));

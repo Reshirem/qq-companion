@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,7 +8,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import { loadConfig } from '../src/config.ts';
 import { prepareImageDetail } from '../src/media/detail.ts';
-import { isFfmpegAvailable } from '../src/media/ffmpeg.ts';
+import { resolveFfmpeg } from '../src/media/ffmpeg.ts';
 import { normalizeImageForModel, planAnimation, sniffImage } from '../src/media/normalize.ts';
 import { formatVideoTimestamp, planVideoStoryboard } from '../src/media/video.ts';
 import {
@@ -621,20 +622,6 @@ test('normalize, detail, and video planners handle PNG sniffing, animation grids
   const badCrop = await prepareImageDetail(TINY_PNG, { crop: { x: 0.8, y: 0, width: 0.5, height: 0.5 } });
   assert.equal(badCrop.ok, false);
 
-  if (isFfmpegAvailable()) {
-    const cropped = await prepareImageDetail(TINY_PNG, { crop: { x: 0, y: 0, width: 0.5, height: 0.5 } });
-    assert.equal(cropped.ok, true);
-    assert.equal(cropped.representation, 'crop');
-    assert.equal(cropped.width, 2);
-    assert.equal(cropped.height, 2);
-
-    // 1-frame GIF must be transcoded to JPEG/PNG rather than leaking raw image/gif to vision models
-    const singleGif = Buffer.from('R0lGODlhAgACAKEAAAD/AP///wAAAAAAACH5BAEKAAEALAAAAAACAAIAAgIChF8AOw==', 'base64');
-    const gifNorm = await normalizeImageForModel(singleGif, 'image/gif');
-    assert.equal(gifNorm.ok, true);
-    assert.notEqual(gifNorm.mimeType, 'image/gif');
-  }
-
   const anim = planAnimation({ frames: 24, durationMs: 2400 }, { gifFrames: 6 });
   assert.equal(anim.cols, 3);
   assert.equal(anim.rows, 2);
@@ -644,6 +631,26 @@ test('normalize, detail, and video planners handle PNG sniffing, animation grids
   assert.equal(sb.sheetCount, 2);
   assert.equal(sb.frames, 18);
   assert.equal(formatVideoTimestamp(75), '01:15');
+});
+
+test('FFmpeg crops a PNG and converts a single-frame GIF for vision models', async t => {
+  const probe = spawnSync(resolveFfmpeg(), ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 15_000 });
+  if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return t.skip('FFmpeg unavailable');
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, 'FFmpeg failed its version check');
+  const cropped = await prepareImageDetail(TINY_PNG, { crop: { x: 0, y: 0, width: 0.5, height: 0.5 } });
+  assert.equal(cropped.ok, true);
+  assert.equal(cropped.representation, 'crop');
+  assert.equal(cropped.width, 2);
+  assert.equal(cropped.height, 2);
+
+  // 1-frame GIF must be transcoded to JPEG/PNG rather than leaking raw image/gif to vision models
+  const singleGif = Buffer.from('R0lGODlhAgACAKEAAAD/AP///wAAAAAAACH5BAEKAAEALAAAAAACAAIAAgIChF8AOw==', 'base64');
+  const gifNorm = await normalizeImageForModel(singleGif, 'image/gif');
+  assert.equal(gifNorm.ok, true);
+  assert.ok(gifNorm.buffer);
+  assert.match(gifNorm.mimeType ?? '', /^image\/(jpeg|png)$/);
+  assert.equal('image/' + sniffImage(gifNorm.buffer)?.format, gifNorm.mimeType);
 });
 
 test('MarketStickerStore installs, searches, edits, reads bytes, and removes pure market packs', async () => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { createAssistantMessageEventStream, validateToolArguments, type AssistantMessage, type SystemMessage, type ToolResultMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, validateToolArguments, type AssistantMessage, type SystemMessage, type Tool, type ToolCall, type ToolResultMessage } from '@earendil-works/pi-ai';
 import { buildSystemPrompt, loadConfig } from '../src/config.ts';
 import type { SystemPromptBundle } from '../src/runtime/brain.ts';
 import { BrainManager, HotReloadCoordinator, mergeHotReloadTarget } from '../src/runtime/brain-manager.ts';
@@ -1170,13 +1171,13 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
     assert.doesNotMatch(inputs.at(-1)!, /内部复盘/);
   });
   await brain.start({resetSession:true});
-  const replay = async (target: string, rows: object[], answer: string) => {
+  const replay = async (target: string, rows: object[], answer: string, trustTier: 'external' | 'trusted' = 'external') => {
     action = answer;
     await brain.sendPrompt('unavailable', {
-      sourceScope: target, trigger: 'qq-p1', trustTier: 'external',
+      sourceScope: target, trigger: 'qq-p1', trustTier,
       prepareQQ: async () => ({
         text: JSON.stringify({ messages: rows }), confirm() {},
-        prompt: JSON.stringify({ event: 'qq.message', scope: target, trust: 'external' }),
+        prompt: JSON.stringify({ event: 'qq.message', scope: target, trust: trustTier }),
       }),
     });
     return inputs.at(-1)!;
@@ -1191,16 +1192,19 @@ test('Native QQ prefetch stays in a tool result, ends after send, isolates priva
   const otherWire = await replay('group:67890', [msg(1, '别处原话')], '未发送草稿');
   assert.doesNotMatch(otherWire, /外部原话/);
   await t.test('owner QQ selects its own recent history even with a shared console summary', async () => {
+    const owner = 'private:10101';
+    await replay(owner, [msg(1, '号主上次的约定')], 'done', 'trusted');
     brain.setPendingCarryover('全局接续材料');
-    action = 'done';
-    await brain.sendPrompt('号主当前问题', {sourceScope:'private:10101', trigger:'qq-p1', trustTier:'trusted'});
-    assert.doesNotMatch(inputs.at(-1)!,/外部原话|别处原话|全局接续材料/);
+    const current = await replay(owner, [msg(2, '号主当前问题')], 'done', 'trusted');
+    assert.match(current, /号主上次的约定/);
+    assert.match(current, /号主当前问题/);
+    assert.doesNotMatch(current, /外部原话|别处原话|全局接续材料/);
     assert.equal(brain.getPendingCarryover(),'全局接续材料');
     brain.setPendingCarryover('');
   });
   const a = await replay(scope, [quoted, msg(2, '下句')], '未发送草稿');
   assert.equal(a.match(/外部原话/g)?.length, 1);
-  assert.doesNotMatch(a, /别处原话|独立分享念头/);
+  assert.doesNotMatch(a, /别处原话|独立分享念头|号主上次的约定|号主当前问题/);
   await replay(scope, [msg(3, '第三句')], '未发送草稿');
   await replay(scope, [msg(4, '第四句')], '未发送草稿');
   const older = await replay(scope, [msg(5, '第五句')], '未发送草稿');
@@ -1354,25 +1358,36 @@ test('NativeApiBrain makes OpenAI wire optional tool props nullable without infl
         tools: [{ type: 'function', function: { name: 'qq_get_image_detail', parameters: imageDetailSchema } }],
       },
     ],
-  }) as Record<string, unknown>;
+  }) as {
+    tools: Array<{ parameters: unknown }>;
+    input: Array<{ tools: Array<{ function: { parameters: unknown } }> }>;
+  };
   assert.equal(JSON.stringify({ evoProposeSchema, imageDetailSchema, sendMsgSchema, sendCardSchema, memoryReadSchema }), snapshotBefore);
 
-  const patchedTopTool = ((patchedResponsesPayload.tools as Array<Record<string, unknown>>)[0]!.parameters as Record<string, unknown>)
-    .properties as Record<string, Record<string, unknown>>;
-  assert.ok(Array.isArray(patchedTopTool.proposalId.anyOf));
-  assert.deepEqual(patchedTopTool.proposalId.anyOf.at(-1), { type: 'null' });
+  // pi-ai may coerce null to a string or drop an optional key. Only a literal null qualifies.
+  function acceptsUnchanged(schema: unknown, args: ToolCall['arguments']) {
+    try {
+      const result = validateToolArguments(
+        { name: 'check', description: '', parameters: schema as Tool['parameters'] },
+        { type: 'toolCall', id: 'check', name: 'check', arguments: args },
+      );
+      return isDeepStrictEqual(result, args);
+    } catch (error) {
+      assert.match(String(error), /Validation failed/);
+      return false;
+    }
+  }
+  const proposal = patchedResponsesPayload.tools[0].parameters;
+  assert.ok(acceptsUnchanged(proposal, { proposalId: null }));
+  assert.ok(acceptsUnchanged(proposal, { proposalId: 1 }));
+  assert.ok(!acceptsUnchanged(proposal, { proposalId: -1 }));
 
-  const patchedInputTool = (
-    (((patchedResponsesPayload.input as Array<Record<string, unknown>>)[0]!.tools as Array<Record<string, unknown>>)[0]!
-      .function as Record<string, unknown>).parameters as Record<string, unknown>
-  ).properties as Record<string, Record<string, unknown>>;
-  assert.equal(patchedInputTool.key.anyOf, undefined, 'required property must not become nullable');
-  assert.ok(Array.isArray(patchedInputTool.crop.anyOf), 'optional crop object must allow null');
-  assert.deepEqual(
-    (((makeOpenAiOptionalPropsNullable(memoryReadSchema) as Record<string, unknown>).properties as Record<string, Record<string, unknown>>)
-      .recallScope.anyOf as unknown[] | undefined)?.at(-1),
-    { type: 'null' },
-  );
+  const image = patchedResponsesPayload.input[0].tools[0].function.parameters;
+  const ref = { key: 'group:123', imageRef: 'qqimg:abc' };
+  assert.ok(acceptsUnchanged(image, { ...ref, crop: null }));
+  assert.ok(!acceptsUnchanged(image, { ...ref, key: null }));
+  assert.ok(!acceptsUnchanged(image, { imageRef: ref.imageRef }));
+  assert.ok(acceptsUnchanged(makeOpenAiOptionalPropsNullable(memoryReadSchema), { target: 'self', recallScope: null }));
 
   // Required null must NOT be stripped and must still fail pi-ai validation
   const badRequired = stripNullOptionalArgs(sendCardSchema, { key: 'group:123', mode: null, xml: null });
@@ -1576,10 +1591,11 @@ test('NativeApiBrain makes OpenAI wire optional tool props nullable without infl
   await anthropicBrain.start();
   const anthTurn = await anthropicBrain.sendPrompt('hi', { trigger: 'webui', trustTier: 'trusted', sourceScope: 'webui' });
   anthropicBrain.stop();
-  const anthEvoTool = (anthropicPayloadTools as Array<{ name: string; input_schema: { properties: Record<string, Record<string, unknown>> } }>).find(
-    (item) => item.name === 'evo_propose',
+  const anthEvoTool = (anthropicPayloadTools as Array<{ name: string; input_schema: unknown }>).find(
+    item => item.name === 'evo_propose',
   )!;
-  assert.equal(anthEvoTool.input_schema.properties.proposalId.anyOf, undefined, 'Anthropic schema must remain unpatched');
+  assert.ok(acceptsUnchanged(anthEvoTool.input_schema, { proposalId: 1 }));
+  assert.ok(!acceptsUnchanged(anthEvoTool.input_schema, { proposalId: null }));
 
   const evalStore = new EvalStore(':memory:');
   const brain = new NativeApiBrain({
@@ -1626,15 +1642,15 @@ test('NativeApiBrain makes OpenAI wire optional tool props nullable without infl
   assert.equal(turn.record?.toolFailCount, 0);
   assert.equal(receivedCalls.length, 5);
 
-  const wireEvo = wireToolSchemas.find((w) => w.name === 'evo_propose')!;
-  const wireEvoProps = (wireEvo.parameters as Record<string, unknown>).properties as Record<string, Record<string, unknown>>;
-  assert.ok(Array.isArray(wireEvoProps.proposalId.anyOf));
-  assert.ok(Array.isArray(wireEvoProps.decision.anyOf));
+  const wireEvo = wireToolSchemas.find(w => w.name === 'evo_propose')!;
+  assert.ok(acceptsUnchanged(wireEvo.parameters, { proposalId: null, decision: null }));
+  assert.ok(acceptsUnchanged(wireEvo.parameters, { proposalId: 3, decision: 'adopt' }));
+  assert.ok(!acceptsUnchanged(wireEvo.parameters, { decision: 'invalid' }));
 
   // Verify toolsBytes matches unpatched Anthropic brain byte-for-byte (zero MCP schema inflation)
   assert.equal(turn.record?.usage.requests?.toolsBytes, anthTurn.record?.usage.requests?.toolsBytes);
   assert.ok((turn.record?.usage.requests?.toolsBytes ?? 0) > 0);
-  assert.equal((evoProposeSchema.properties.proposalId as Record<string, unknown>).anyOf, undefined);
+  assert.equal(JSON.stringify({ evoProposeSchema, imageDetailSchema, sendMsgSchema, sendCardSchema, memoryReadSchema }), snapshotBefore);
 
   assert.deepEqual(receivedCalls.find((c) => c.name === 'evo_propose')?.args, {
     title: '修复严格中转可选空参',

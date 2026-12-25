@@ -188,7 +188,15 @@ test('只创建主脑或临时 Grok 驱动不会删除或改写用户正在使�
   assert.equal(f.grokFile(), previous);
 });
 
-test('切换失败或忙碌时两个入口均保留已应用的 Native 渠道', async t => {
+function failConfigWrite(t: TestContext, rootDir: string) {
+  const rename = fs.renameSync;
+  return t.mock.method(fs, 'renameSync', (source: fs.PathLike, dest: fs.PathLike) => {
+    if (dest === path.join(rootDir, 'config.json')) throw Error('模拟配置保存失败');
+    return rename(source, dest);
+  });
+}
+
+test('切换失败或忙碌时三个入口均保留已应用的 Native 渠道', async t => {
   const f = await setup(t);
   const initial = f.runtime.getStatus();
   const original = f.getConfig().brain.foreground;
@@ -198,13 +206,14 @@ test('切换失败或忙碌时两个入口均保留已应用的 Native 渠道', 
     ['/api/brain/routing', { scenes:{foreground:{primary:{...original,providerId:to}}} }],
   ] as const;
   const busy = t.mock.method(f.runtime, 'getStatus', () => ({ ...initial, state: 'busy' }));
-  for (const [route, body] of endpoints) assert.equal((await f.post(route, body)).status, 409);
+  for (const [route, body] of endpoints) {
+    assert.equal((await f.post(route, body)).status, 409);
+    assert.deepEqual(f.getConfig().brain.foreground, original);
+    assert.deepEqual(loadConfig(f.rootDir).brain.foreground, original);
+  }
   busy.mock.restore();
-  const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (source: fs.PathLike, dest: fs.PathLike) => {
-    if (dest === path.join(f.rootDir, 'config.json')) throw Error('模拟配置保存失败');
-    return rename(source, dest);
-  });
+  assert.deepEqual(f.runtime.getStatus(), initial);
+  failConfigWrite(t, f.rootDir);
   for (const [route, body] of endpoints) {
     assert.equal((await f.post(route, body)).status, 500);
     assert.deepEqual(f.runtime.getStatus(), initial);
@@ -327,11 +336,7 @@ test('写盘失败保留实际备用和保持策略，供应商启停也不可�
   const session = f.runtime.getStatus().sessionId;
   let resets = 0;
   f.runtime.on('context_reset', () => { resets++; });
-  const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (source: fs.PathLike, dest: fs.PathLike) => {
-    if (dest === path.join(f.rootDir, 'config.json')) throw Error('模拟写盘失败');
-    return rename(source, dest);
-  });
+  const writeFailure = failConfigWrite(t, f.rootDir);
   for (const [url, body] of [
     ['/api/brain/config', { foreground: p }],
     ['/api/runtime/model', { model }],
@@ -347,7 +352,7 @@ test('写盘失败保留实际备用和保持策略，供应商启停也不可�
     assert.deepEqual(f.publishedSessions, [session]);
     assert.equal((await f.runtime.router.plan('foreground')).index, 1);
   }
-  t.mock.restoreAll();
+  writeFailure.mock.restore();
   const replaced = await f.post(route, {resetSession:true, scenes:{foreground:{primary:p}}});
   assert.equal(replaced.status, 200);
   assert.equal(resets, 1);

@@ -323,9 +323,11 @@ for (const reason of ['撤回','切换账号','切换场合','切换模式','取
     return Response.json({error:{code:'input_type_unsupported'}},{status:400});
   });
   if(reason==='取消') assert.equal((await f.send()).stopReason,'canceled');
-  else await assert.rejects(f.send());
-  assert.equal(f.count(),0);
+  else await assert.rejects(f.send(), NonRetryableTurnError);
   assert.equal(f.requests.length,2);
+  assert.deepEqual(attachments(f.requests[1]), [audioUrl(wav)]);
+  assert.equal(f.channel.reads,1);
+  assert.equal(f.count(),0);
   assert.equal(f.sent.length,0);
 });
 
@@ -411,15 +413,24 @@ for(const mode of ['local','auto'] as const) test('任务已停止或来源不�
   assert.equal(f.count(),0);
 });
 
-test('上游拒收期间委派被取消，不能回退或发送转写结果',async t=>{
-  const f=await setup(t,{taskId:82});
-  f.responses.push(f.reply(listen()),async()=>{
-    f.task.status='canceled';
-    return Response.json({code:'input_type_unsupported'},{status:400});
+for (const [title, change] of [
+  ['上游拒收期间委派被取消，不能回退或发送转写结果', 'cancel'],
+  ['直传处理中切换委派模型，拒绝继续请求', 'switch'],
+] as const) test(title, async t => {
+  const f = await setup(t, { taskId: 82 });
+  f.responses.push(f.reply(listen()), async () => {
+    if (change === 'cancel') f.task.status = 'canceled';
+    else {
+      f.cfg.brain.delegate!.model = 'another';
+      f.input.configChanged();
+    }
+    return Response.json({ code: 'input_type_unsupported' }, { status: 400 });
   });
-  await assert.rejects(f.send(),NonRetryableTurnError);
-  assert.equal(f.count(),0);
-  assert.equal(f.requests.length,2);
+  await assert.rejects(f.send(), NonRetryableTurnError);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(attachments(f.requests[1]), [audioUrl(wav)]);
+  assert.equal(f.count(), 0);
+  assert.deepEqual(f.sent, []);
 });
 
 test('委派临时指定的实际模型与默认配置不同，仍可按所用接口听原声',async t=>{
@@ -431,18 +442,6 @@ test('委派临时指定的实际模型与默认配置不同，仍可按所用�
   assert.match(f.requests[1],/input_audio/);
   assert.equal(f.count(),0);
   assert.equal(f.input.status().last?.actor,'delegate');
-});
-
-test('直传处理中切换委派模型，拒绝继续请求',async t=>{
-  const f=await setup(t,{taskId:55});
-  f.responses.push(f.reply(listen()),async()=>{
-    f.cfg.brain.delegate!.model='another';
-    f.input.configChanged();
-    return Response.json({code:'input_type_unsupported'},{status:400});
-  });
-  await assert.rejects(f.send(),NonRetryableTurnError);
-  assert.equal(f.count(),0);
-  assert.equal(f.requests.length,2);
 });
 
 test('工具返回后撤回或切换场合，已在本机转写的内容也不能交给模型',async t=>{

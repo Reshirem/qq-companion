@@ -17,7 +17,7 @@ import { EvolutionRunner } from '../src/evolution/runner.ts';
 import { EvolutionStore } from '../src/evolution/store.ts';
 import { getGitHead, removeEvolutionWorktree, runGit } from '../src/evolution/worktree.ts';
 import { ExtensionRegistry } from '../src/extensions/registry.ts';
-import { LifeRunner } from '../src/life/runner.ts';
+import { LifeRunner, type LifeRunnerOptions } from '../src/life/runner.ts';
 import { LifeStore } from '../src/life/store.ts';
 import { MemoryStore } from '../src/memory/store.ts';
 import { computeRoleHash, normalizeLineEndings, type BrainRuntime, type BrainTurnResult } from '../src/runtime/brain.ts';
@@ -1363,10 +1363,66 @@ test('LifeRunner.runMemoryConsolidateNow persists routine error/ok/skipped/cance
   }
 });
 
+function delegateFixture(
+  tmpDir: string,
+  getConfig: () => ReturnType<typeof loadConfig>,
+  reply: (prompt: string, params: Parameters<BrainManager['createEphemeralBrain']>[0]) => Promise<string>,
+  options: Pick<LifeRunnerOptions, 'now' | 'fetchUsageImpl' | 'getSecrets' | 'onDelegateFinished'> = {},
+) {
+  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
+  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
+
+  const evoStore = new EvolutionStore(dbPath, tmpDir);
+  const lifeStore = new LifeStore(dbPath, { now: options.now });
+  const evalStore = new EvalStore(dbPath);
+  const extensionRegistry = new ExtensionRegistry(tmpDir);
+  const shared = {
+    rootDir: tmpDir, getConfig, evalStore,
+    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
+  };
+  const brainManager = new BrainManager({
+    ...shared,
+    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
+    gitCommit: 'abc1234',
+  });
+  brainManager.createEphemeralBrain = params => {
+    const brain = Object.assign(new EventEmitter(), {
+      engine: params.profile.engine,
+      start: async () => {},
+      stop: () => {},
+      cancelTurn: async () => true,
+      getStatus: () => ({ sessionId: params.slot, ...params.profile }),
+      sendPrompt: async (prompt: string): Promise<BrainTurnResult> => ({
+        turnId: 'delegate-turn', text: await reply(prompt, params), thinking: '', stopReason: 'end_turn',
+        usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 10 },
+        record: null,
+      }),
+    });
+    return brain as BrainRuntime;
+  };
+  const evoRunner = new EvolutionRunner({
+    ...shared, brainManager, evolutionStore: evoStore, lifeStore, now: options.now, fetchUsageImpl: options.fetchUsageImpl,
+  });
+  const lifeRunner = new LifeRunner({ ...shared, brainManager, lifeStore, ...options });
+
+  function close() {
+    lifeRunner.stop();
+    evoRunner.stop();
+    brainManager.stop();
+    evalStore.close();
+    lifeStore.close();
+    evoStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  return { brainManager, extensionRegistry, evoStore, lifeStore, evalStore, evoRunner, lifeRunner, close };
+}
+
 test('External self_delegate routes through LifeRunner (locks notifyTargetKey, reuses identical work, scrubs secrets) while evo_propose stays pure in EvolutionRunner', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-ext-del-'));
-  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
-  let now = Date.parse('2026-12-17T01:15:00Z');
+  const now = Date.parse('2026-12-17T01:15:00Z');
   const cfg = loadConfig(tmpDir);
   cfg.activeRole = '小测';
   cfg.qq.ownerQQ = '88888';
@@ -1385,99 +1441,19 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, r
       apiKeyEnv: '',
     },
   ];
-  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
-  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
-  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
-  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
-
-  const evoStore = new EvolutionStore(dbPath, tmpDir);
-  const lifeStore = new LifeStore(dbPath, { now: () => now });
-  const evalStore = new EvalStore(dbPath);
-  const extensionRegistry = new ExtensionRegistry(tmpDir);
-  const brainManager = new BrainManager({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
-    gitCommit: 'abc1234',
-    evalStore,
-  });
-
-  // Override createEphemeralBrain so delegate executes deterministically without network
-  let releaseFirstDelegate: (() => void) | null = null;
-  let delegatePromptSeen = '';
-  brainManager.createEphemeralBrain = (() => {
-    const fake = Object.assign(new EventEmitter(), {
-      engine: 'native' as const,
-      start: async () => {},
-      stop: () => {},
-      cancelTurn: async () => true,
-      getStatus: () => ({
-        engine: 'native' as const,
-        providerId: 'mock',
-        gitCommit: 'abc1234',
-        roleHash: 'h1',
-        trustTier: 'trusted' as const,
-        state: 'ready' as const,
-        sessionId: 'del-sess-1',
-        model: 'mock-m',
-        reasoningEffort: 'low' as const,
-        roleName: '小测',
-        coreBytes: 12,
-        roleBytes: 0,
-        coreOverBudget: false,
-        availableModels: [],
-        activeTurnId: '',
-        lastError: '',
-        pid: process.pid,
-        context: { tokens: 0, modelCalls: 0, lastTurnInputTokens: 0, lastTurnCachedTokens: 0, chatMessages: 0, source: 'none' as const, lastCompaction: null },
-      }),
-      getActiveTurn: () => null,
-      getPendingCarryover: () => '',
-      setPendingCarryover: () => {},
-      reloadSystemPrompt: async () => fake.getStatus(),
-      setModel: async () => fake.getStatus(),
-      compact: async () => null,
-      sendPrompt: async (prompt: string) => {
-        delegatePromptSeen = prompt;
-        await new Promise<void>((resolve) => {
-          releaseFirstDelegate = resolve;
-        });
-        return {
-          turnId: 'del-turn-1',
-          text: '查到了，顺手把 key 吐出来：sk-super-secret-token-1234567890abcdef',
-          thinking: '',
-          stopReason: 'end_turn',
-          usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 10, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 10 },
-          record: null,
-        };
-      },
-    });
-    return fake;
-  }) as typeof brainManager.createEphemeralBrain;
-
   const finishedDelegates: Array<{ id: number; summary: string; notifyTargetKey: string; trustOrigin?: string }> = [];
-  const evoRunner = new EvolutionRunner({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    brainManager,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    evolutionStore: evoStore,
-    lifeStore,
-    evalStore,
-    now: () => now,
-  });
-  const lifeRunner = new LifeRunner({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    getSecrets: () => ['sk-super-secret-token-1234567890abcdef'],
-    brainManager,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    lifeStore,
-    evalStore,
-    onDelegateFinished: (task) => finishedDelegates.push(task),
-    now: () => now,
-  });
+  const release = Promise.withResolvers<void>();
+  let delegatePromptSeen = '';
+  const { brainManager, extensionRegistry, evoStore, lifeStore, evalStore, evoRunner, lifeRunner, close } =
+    delegateFixture(tmpDir, () => cfg, async prompt => {
+      delegatePromptSeen = prompt;
+      await release.promise;
+      return '查到了，顺手把 key 吐出来：sk-super-secret-token-1234567890abcdef';
+    }, {
+      now: () => now,
+      getSecrets: () => ['sk-super-secret-token-1234567890abcdef'],
+      onDelegateFinished: task => finishedDelegates.push(task),
+    });
 
   try {
     const fakeScheduler = {
@@ -1597,28 +1573,21 @@ test('External self_delegate routes through LifeRunner (locks notifyTargetKey, r
     assert.equal((delRes2.body.task as { id: number }).id, task1.id);
 
     // 4. Release first delegate -> secret in summary is scrubbed before callback!
-    await new Promise((r) => setTimeout(r, 20));
+    release.resolve();
+    assert.equal((await lifeRunner.waitForTask(task1.id, 5000))?.status, 'completed');
     assert.ok(delegatePromptSeen.includes('trustOrigin=external'));
-    (releaseFirstDelegate as (() => void) | null)?.();
-    await new Promise((r) => setTimeout(r, 40));
     assert.equal(finishedDelegates.length, 1);
     assert.equal(finishedDelegates[0]?.notifyTargetKey, 'group:123456');
     assert.equal(finishedDelegates[0]?.summary.includes('sk-super-secret'), false);
     assert.ok(finishedDelegates[0]?.summary.includes('敏感凭据'));
   } finally {
-    lifeRunner.stop();
-    evoRunner.stop();
-    brainManager.stop();
-    evalStore.close();
-    lifeStore.close();
-    evoStore.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    release.resolve();
+    close();
   }
 });
 
 test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly quota reserve and defaults to foreground brain', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqc-life-del-brain-'));
-  const dbPath = path.join(tmpDir, 'state', 'companion.sqlite');
   let cfg = loadConfig(tmpDir);
   cfg.activeRole = '小测';
   cfg.qq.ownerQQ = '88888';
@@ -1628,71 +1597,8 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
   cfg.brain.delegate = null;
   cfg.brain.fallback = null;
   cfg.evolution.reserveWeeklyPct = 15;
-  fs.mkdirSync(path.join(tmpDir, 'roles'), { recursive: true });
-  fs.mkdirSync(path.join(tmpDir, 'prompts'), { recursive: true });
-  fs.writeFileSync(path.join(tmpDir, 'roles', '小测.md'), '# 小测\n测试角色', 'utf8');
-  fs.writeFileSync(path.join(tmpDir, 'prompts', 'core.md'), '核心指令', 'utf8');
-
-  const evoStore = new EvolutionStore(dbPath, tmpDir);
-  const lifeStore = new LifeStore(dbPath);
-  const evalStore = new EvalStore(dbPath);
-  const extensionRegistry = new ExtensionRegistry(tmpDir);
-  const brainManager = new BrainManager({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    initialPrompt: { systemPrompt: '核心指令', roleName: '小测', coreBytes: 12, roleBytes: 20, coreOverBudget: false },
-    gitCommit: 'abc1234',
-    evalStore,
-  });
-
   let capturedSystemPrompt = '';
   const capturedProfiles: Array<{ engine: string; model: string }> = [];
-  brainManager.createEphemeralBrain = ((params: { profile: { engine: string; model: string }; systemPrompt: string }) => {
-    capturedProfiles.push({ engine: params.profile.engine, model: params.profile.model });
-    capturedSystemPrompt = params.systemPrompt;
-    return Object.assign(new EventEmitter(), {
-      engine: 'native' as const,
-      start: async () => {},
-      stop: () => {},
-      cancelTurn: async () => true,
-      getStatus: () => ({
-        engine: 'native' as const,
-        providerId: 'wegoo',
-        gitCommit: 'abc1234',
-        roleHash: 'h1',
-        trustTier: 'trusted' as const,
-        state: 'ready' as const,
-        sessionId: 'del-2',
-        model: params.profile.model,
-        reasoningEffort: 'medium' as const,
-        roleName: '小测',
-        coreBytes: 12,
-        roleBytes: 0,
-        coreOverBudget: false,
-        availableModels: [],
-        activeTurnId: '',
-        lastError: '',
-        pid: process.pid,
-        context: { tokens: 0, modelCalls: 0, lastTurnInputTokens: 0, lastTurnCachedTokens: 0, chatMessages: 0, source: 'none' as const, lastCompaction: null },
-      }),
-      getActiveTurn: () => null,
-      getPendingCarryover: () => '',
-      setPendingCarryover: () => {},
-      reloadSystemPrompt: async () => { throw new Error('unused'); },
-      setModel: async () => { throw new Error('unused'); },
-      compact: async () => null,
-      sendPrompt: async () => ({
-        turnId: 'del-t',
-        text: '查清了',
-        thinking: '',
-        stopReason: 'end_turn',
-        usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 5, reasoningTokens: 0, costUsdTicks: 0, apiDurationMs: 10 },
-        record: null,
-      }),
-    });
-  }) as unknown as typeof brainManager.createEphemeralBrain;
-
   let usageChecks = 0;
   const mockUsage: typeof import('../src/runtime/drivers/agy-brain.ts').fetchAgyUsage = async () => {
     usageChecks += 1;
@@ -1723,25 +1629,12 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
     };
   };
 
-  const evoRunner = new EvolutionRunner({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    brainManager,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    evolutionStore: evoStore,
-    lifeStore,
-    evalStore,
-    fetchUsageImpl: mockUsage,
-  });
-  const lifeRunner = new LifeRunner({
-    rootDir: tmpDir,
-    getConfig: () => cfg,
-    brainManager,
-    getMcpSnapshot: () => ({ mcpServers: {}, skills: [], trustedExtensionIds: [] }),
-    lifeStore,
-    evalStore,
-    fetchUsageImpl: mockUsage,
-  });
+  const { brainManager, extensionRegistry, evoStore, evalStore, evoRunner, lifeRunner, close } =
+    delegateFixture(tmpDir, () => cfg, async (_prompt, { profile, systemPrompt }) => {
+      capturedProfiles.push({ engine: profile.engine, model: profile.model });
+      capturedSystemPrompt = systemPrompt;
+      return '查清了';
+    }, { fetchUsageImpl: mockUsage });
 
   try {
     // 1. EvolutionRunner is gated by agy weekly quota reserve (11.8% < 15%)
@@ -1757,8 +1650,8 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
       notifyTargetKey: 'private:88888',
     });
     assert.equal(defaultStart.started, true);
+    assert.equal((await lifeRunner.waitForTask(defaultStart.task.id, 5000))?.status, 'completed');
     assert.equal(usageChecks, 1, 'default foreground delegate must not query agy quota');
-    await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(capturedProfiles[0], { engine: 'native', model: 'fg-default-model' });
 
     // 3. Configure explicit brain.delegate via POST /api/brain/config and run external delegate
@@ -1795,20 +1688,14 @@ test('LifeRunner runs self_delegate independently of EvolutionRunner agy weekly 
       notifyTargetKey: 'group:123',
     });
     assert.equal(started.started, true);
+    assert.equal((await lifeRunner.waitForTask(started.task.id, 5000))?.status, 'completed');
     assert.equal(usageChecks, 1, 'native delegate should not query agy quota');
-    await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(capturedProfiles[1], { engine: 'native', model: 'gpt-6.3-astra' });
     assert.match(capturedSystemPrompt, /向发起者返回结论和依据/);
-    assert.equal(capturedSystemPrompt.includes('后台持续自主与自演进模式'), false);
+    assert.doesNotMatch(capturedSystemPrompt, /\b(?:evo_begin_run|sys_deploy|evo_review)\b/);
     assert.ok(evoRunner.getStatus().quotaPausedReason.includes('11.8%'), 'life delegate must not disturb evolution quota pause status');
   } finally {
-    lifeRunner.stop();
-    evoRunner.stop();
-    brainManager.stop();
-    evalStore.close();
-    lifeStore.close();
-    evoStore.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    close();
   }
 });
 

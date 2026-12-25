@@ -192,13 +192,14 @@ test('generated images retain the observed reference status without exposing pri
       'invoke();',
       'const logDir=path.join(root,sub,".system_generated","logs");fs.mkdirSync(logDir,{recursive:true});',
       'const paths='+argument+';',
-      'if(paths)fs.writeFileSync(path.join(logDir,"transcript.jsonl"),JSON.stringify({tool_calls:[{name:"generate_image",args:{Prompt:"hidden",ImagePaths:JSON.stringify(paths)}}]}));',
+      'if(paths)fs.writeFileSync(path.join(logDir,"transcript.jsonl"),JSON.stringify({tool_calls:[{name:"generate_image",args:{Prompt:"private-generator-sentinel",ImagePaths:JSON.stringify(paths)}}]}));',
       'done(write(sub));',
     ].join('\n');
     const checks:string[]=[];
     const result=await generateAgyImage({...opts,onReferenceCheck:status=>checks.push(status)},command(script));
     assert.deepEqual(checks,[expected]);
     assert.ok(fs.existsSync(result.path));
+    assert.doesNotMatch(JSON.stringify(result), /private-generator-sentinel/);
   }
 });
 

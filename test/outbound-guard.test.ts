@@ -21,10 +21,9 @@ test('checkQQOutboundText blocks Markdown and replacement characters while allow
 
 test('redactText scrubs secrets, PEM blocks, and inline base64 images', () => {
   const out = redactText(
-    'key=secret-token-99999999 img=data:image/png;base64,iVBORw0KGgoAAA',
+    'before key=secret-token-99999999 img=data:image/png;base64,iVBORw0KGgoAAA\n' +
+    '-----BEGIN PRIVATE KEY-----\nsynthetic-pem-body\n-----END PRIVATE KEY-----\nafter',
     ['secret-token-99999999'],
   );
-  assert.ok(!out.includes('secret-token-99999999'));
-  assert.ok(out.includes('[REDACTED]'));
-  assert.ok(out.includes('[IMAGE_DATA_OMITTED]'));
+  assert.equal(out, 'before key=[REDACTED] img=[IMAGE_DATA_OMITTED]\n[PEM_REDACTED]\nafter');
 });
